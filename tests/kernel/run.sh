@@ -1,0 +1,178 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# run.sh: boot a test kernel in QEMU with our static init (spec 008 T005).
+# KVM through /dev/kvm, or through "sg kvm" in a session started before
+# the user joined the kvm group, else TCG. The console goes to a log;
+# checked for the init's end marker, oopses, KASAN/UBSAN reports and the
+# KUnit totals.
+#
+# Usage: tests/kernel/run.sh BZIMAGE [IMAGE[::OPT...]|ZERO...]
+# The images are attached read-only as /dev/vda, /dev/vdb, ... (.vhd as
+# VHD, others raw); ZERO is a 64 MiB empty disk that must be refused. The
+# init walks every image; listing-check.py compares each with the
+# image's manifest. OPT: manifest=FILE (another manifest), refused=N
+# (exactly N files refused as not supported), damaged=PATH (that file
+# must fail with EIO, every other file read), extra_hashes=META (files
+# the manifest lacks, named in META with their SHA-256), hostile (a
+# fault-injected volume: mounted and walked, no manifest; only a kernel
+# report, hang or write counts), nocsum (mounted with nocsum: with damaged=,
+# that file must read, only its content differs; spec 009 FR-041).
+# REFS_NO_KUNIT=1: no KUnit results expected (campaign boots, spec 010).
+# REFS_MODULE=FILE: the driver as a module (the module variant), loaded
+# and unloaded by the init; REFS_APPEND: more kernel arguments (the KASAN
+# variant: panic_on_warn=1).
+# (LOGDIR from REFS_LOG_DIR, default /mnt/vm/linux-refs-logs; the initramfs
+# and the output disk in a temporary folder under /mnt/vm/linux-refs-work)
+# Exit status: 0 the VM ran and everything passed, 1 not.
+set -uo pipefail
+bz=${1:?usage: run.sh BZIMAGE [IMAGE...]}
+shift
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+logdir=${REFS_LOG_DIR:-/mnt/vm/linux-refs-logs}
+mkdir -p /mnt/vm/linux-refs-work
+work=$(mktemp -d -p /mnt/vm/linux-refs-work run.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+disks=()
+serials=()
+# the init sees vda to vdz, one of them the output disk
+(($# <= 25)) || { echo "run: $# images, at most 25 per VM"; exit 1; }
+i=0
+for arg in "$@"; do
+	img=${arg%%::*}
+	# every disk gets a serial (img<N>, or zero): the guest names its
+	# listing by it, so the device order does not matter
+	serial=img$i
+	[[ $arg == *::hostile* ]] && serial=hostile$i
+	[[ $arg == *::nocsum* ]] && serial=img${i}nocsum
+	serials[i]=$serial
+	if [[ $img == ZERO ]]; then
+		img=$work/zero.img
+		truncate -s 64M "$img"
+		serial=zero
+	fi
+	fmt=raw
+	[[ $img == *.vhd ]] && fmt=vpc
+	dev="virtio-blk-pci,drive=d$i,serial=$serial"
+	# 4096-byte logical sectors (F-VBR-008)
+	[[ $img == */4kn/* ]] && dev+=",logical_block_size=4096,physical_block_size=4096"
+	disks+=(-drive "file=$img,format=$fmt,if=none,id=d$i,readonly=on" -device "$dev")
+	i=$((i + 1))
+done
+# the output disk (serial out): the init's listing, NUL-padded
+truncate -s 1G "$work/out.img"
+disks+=(-drive "file=$work/out.img,format=raw,if=none,id=dout"
+	-device "virtio-blk-pci,drive=dout,serial=out")
+mkdir -p "$logdir" "$work/root"
+log=$logdir/vm-$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$bz")")")")").log
+
+gcc -static -O2 -I"$repo/fs/refs" -I"$repo/userspace" -o "$work/root/init" \
+	"$repo/tests/kernel/init.c" "$repo/userspace/refs_sha256.c" ||
+	{ echo "run: cannot build init"; exit 1; }
+if [[ -n ${REFS_MODULE:-} ]]; then
+	cp "$REFS_MODULE" "$work/root/refs.ko" ||
+		{ echo "run: no module $REFS_MODULE"; exit 1; }
+	# the other modules of that build (the CRC library Kconfig selects)
+	mkdir -p "$work/root/deps"
+	find "${REFS_MODULE%/fs/refs/refs.ko}" -name '*.ko' ! -name refs.ko \
+		-exec cp {} "$work/root/deps/" \;
+fi
+(cd "$work/root" && find . | cpio -o -H newc --quiet) >"$work/initramfs.cpio"
+
+# VirtualBox (the lab VMs) and KVM corrupt each other's VMX state when
+# both run (host "kvm_intel: vmread failed", the guest loses interrupts
+# and hangs): one exclusive lock for both, held for each VM's lifetime
+# A second lock, held while waiting, makes the waiting take turns: the
+# RE session takes it briefly before each run (flock QUEUE true && flock
+# LOCK command), so its next run cannot jump ahead of a waiting batch
+# QEMU VMs only clash with VirtualBox, not with each other: run.sh takes
+# the lock shared (several test VMs side by side, spec 010 clarification
+# 5), the RE session exclusive
+vmlock=${REFS_VM_LOCK:-/run/user/$(id -u)/linux-refs-vm.lock}
+exec 8>>"${vmlock%.lock}.queue" 9>>"$vmlock"
+flock 8
+if ! flock -s -n 9; then
+	echo "run: waiting for $vmlock (a lab VM is running)"
+	flock -s 9
+fi
+flock -u 8
+ps -C VBoxHeadless >/dev/null &&
+	{ echo "run: a VirtualBox VM runs without holding $vmlock"; exit 1; }
+accel=(-accel tcg)
+# 4 vCPUs on the performance cores (default CPUs 0 to 7: four P-cores
+# with their siblings; REFS_VM_CPUS for another list, for example
+# 0,2,4,6,8,10: every P-core without its hyperthread sibling); the init
+# walks up to four disks at once; 2 GiB for four walkers
+qemu=(taskset -c "${REFS_VM_CPUS:-0-7}" qemu-system-x86_64 -m 2048 -smp 4 -nographic -no-reboot
+	-kernel "$bz" -initrd "$work/initramfs.cpio"
+	-append "console=ttyS0 panic=-1 oops=panic ${REFS_APPEND:-}"
+	-serial "file:$log" -monitor none "${disks[@]}")
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+	timeout "${VM_TIMEOUT:-300}" "${qemu[@]}" -accel kvm -cpu host >"$log.qemu" 2>&1
+elif sg kvm -c 'test -w /dev/kvm' 2>/dev/null; then
+	printf -v cmd '%q ' "${qemu[@]}" -accel kvm -cpu host
+	timeout "${VM_TIMEOUT:-300}" sg kvm -c "$cmd" >"$log.qemu" 2>&1
+else
+	timeout 900 "${qemu[@]}" "${accel[@]}" >/dev/null 2>&1
+fi
+
+tr -d '\000' <"$work/out.img" >"$log.listing"
+fail=0
+grep -q 'REFS-INIT: done' "$log" || { echo "run: the init did not finish"; fail=1; }
+# the walkers must run in parallel: a guest on one CPU never tests the
+# driver under SMP (the lab passes up to spec 010 T011 did, see
+# tests/kernel/config/base.config)
+grep -q 'smp: Brought up 1 node, 4 CPUs' "$log" ||
+	{ echo "run: the guest did not bring up 4 CPUs"; fail=1; }
+tests=$(grep -c '^REFS-TEST: ok' "$log")
+if grep -q '^REFS-TEST: FAIL' "$log"; then
+	grep '^REFS-TEST: FAIL' "$log"
+	fail=1
+fi
+((tests)) && echo "run: $tests init checks passed"
+if grep -qE 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only' "$log"; then
+	echo "run: kernel report:"
+	grep -E -m5 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only' "$log"
+	fail=1
+fi
+suites=$(grep -cE '^\[ *[0-9.]+\] ok [0-9]+ refs_' "$log")
+bad=$(grep -cE '^\[ *[0-9.]+\] not ok [0-9]+ refs_' "$log")
+echo "run: KUnit: $suites suites passed, $bad failed (console: $log)"
+((bad)) && fail=1
+# REFS_NO_KUNIT=1: campaign boots run with kunit.enable=0
+if [[ -z ${REFS_NO_KUNIT:-} ]]; then
+	((suites)) || { echo "run: no KUnit results"; fail=1; }
+fi
+# every image's tree against its manifest
+i=0
+for arg in "$@"; do
+	d=${serials[i]}
+	i=$((i + 1))
+	img=${arg%%::*}
+	[[ $img == ZERO || $arg == *::hostile* ]] && continue
+	man=${img%.*}.manifest.json
+	extra=()
+	rest=${arg#"$img"}
+	while [[ $rest == ::* ]]; do
+		rest=${rest#::}
+		opt=${rest%%::*}
+		rest=${rest#"$opt"}
+		case $opt in
+		manifest=*) man=${opt#manifest=} ;;
+		refused=* | damaged=*) extra+=("--${opt%%=*}" "${opt#*=}") ;;
+		extra_hashes=*) extra+=(--extra-hashes "${opt#*=}") ;;
+		nocsum) extra+=(--nocsum) ;;
+		*) echo "run: unknown option $opt"; exit 1 ;;
+		esac
+	done
+	[[ -f $man ]] || { echo "run: $d: no manifest for $img"; fail=1; continue; }
+	if ! python3 -I "$repo/tests/kernel/listing-check.py" --disk "$d" \
+		"${extra[@]}" "$man" "$log.listing" >"$work/lc" 2>&1; then
+		echo "run: FAIL $d ($(basename "$img")):"
+		sed 's/^/    /' "$work/lc" | head -10
+		fail=1
+	else
+		echo "run: $d ($(basename "$img")): $(cat "$work/lc")"
+	fi
+done
+exit $fail

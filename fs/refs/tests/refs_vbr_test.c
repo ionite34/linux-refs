@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_vbr_test.c - KUnit tests for the VBR checks and geometry
+ * (F-VBR-001 to F-VBR-025, spec 003 FR-010 to FR-013). Test data is
+ * invented.
+ */
+#include <kunit/test.h>
+
+#include "../refs_format.h"
+#include "../refs_le.h"
+#include "../refs_util.h"
+#include "../refs_vbr.h"
+#include "refs_build.h"
+
+static const struct refs_bparams l314 = { 14, 4096, 128 };
+static const struct refs_bparams l34 = { 4, 4096, 128 };
+
+static int parse(const u8 *s, const struct refs_bparams *bp, bool force,
+		 struct refs_vbr *v)
+{
+	return refs_vbr_parse(s, REFS_VBR_SECTOR_SIZE, rb_bytes(bp), force, v);
+}
+
+static void vbr_valid_layouts(struct kunit *test)
+{
+	u8 s[REFS_VBR_SECTOR_SIZE];
+	struct refs_vbr v;
+	unsigned int i;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		const struct refs_bparams *bp = &rb_layouts[i];
+		bool k4 = bp->cluster_size == 4096;
+
+		rb_vbr(s, bp);
+		KUNIT_ASSERT_EQ(test, parse(s, bp, false, &v), 0);
+		KUNIT_EXPECT_EQ(test, v.minor, bp->minor);
+		KUNIT_EXPECT_EQ(test, v.cluster_size, bp->cluster_size);
+		KUNIT_EXPECT_EQ(test, v.clusters, bp->clusters);
+		KUNIT_EXPECT_TRUE(test, v.exact_clusters);
+		KUNIT_EXPECT_EQ(test, v.page_size, k4 ? 0x4000 : 0x10000);
+		KUNIT_EXPECT_EQ(test, v.clusters_per_page, k4 ? 4 : 1);
+		/* the builder uses small containers; lab values in itest */
+		KUNIT_EXPECT_EQ(test, v.clusters_per_container,
+				RB_CONT_CLUSTERS);
+		KUNIT_EXPECT_TRUE(test, v.serial == 0x1122334455667788ULL);
+	}
+}
+
+/* Not ReFS: name, signature, length, checksum (FR-010) */
+static void vbr_not_refs(struct kunit *test)
+{
+	u8 s[REFS_VBR_SECTOR_SIZE];
+	struct refs_vbr v;
+
+	rb_vbr(s, &l314);
+	s[REFS_VBR_FSNAME_OFF] = 'X';
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EINVAL);
+
+	rb_vbr(s, &l314);
+	s[REFS_VBR_SIG_OFF + 3] = 'X';
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EINVAL);
+
+	rb_vbr(s, &l314);
+	rb_put16(s + REFS_VBR_LEN_OFF, REFS_VBR_MIN_LEN - 1);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EINVAL);
+	rb_put16(s + REFS_VBR_LEN_OFF, REFS_VBR_SECTOR_SIZE + 8);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EINVAL);
+
+	/* the minimum length is accepted when the checksum covers it */
+	rb_vbr(s, &l314);
+	rb_put16(s + REFS_VBR_LEN_OFF, REFS_VBR_MIN_LEN);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), 0);
+
+	rb_vbr(s, &l314);
+	s[REFS_VBR_SERIAL_OFF] ^= 1;	/* covered by the checksum */
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EINVAL);
+
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, 511, rb_bytes(&l314), false,
+					     &v), -EINVAL);
+}
+
+/* Geometry outside the verified values (FR-011) */
+static void vbr_geometry(struct kunit *test)
+{
+	static const u32 spcs[] = { 1, 4, 16, 32, 64, 256, 512 };
+	u8 s[REFS_VBR_SECTOR_SIZE];
+	struct refs_vbr v;
+	unsigned int i;
+
+	/* 4096-byte sectors: one per cluster on 3.14 only (F-VBR-008) */
+	rb_vbr(s, &l314);
+	rb_put32(s + REFS_VBR_SECTOR_SIZE_OFF, 4096);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
+	rb_put32(s + REFS_VBR_SECT_PER_CLUS_OFF, 1);
+	rb_put64(s + REFS_VBR_SECTORS_OFF,
+		 refs_le64(s + REFS_VBR_SECTORS_OFF) / 8);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v.sector_size, 4096);
+	KUNIT_EXPECT_EQ(test, v.cluster_size, 4096);
+	KUNIT_EXPECT_EQ(test, v.clusters, l314.clusters);
+	rb_put32(s + REFS_VBR_SECT_PER_CLUS_OFF, 16);	/* 64 KiB: not seen */
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
+	rb_vbr(s, &l34);				/* 3.4: D, refused */
+	rb_put32(s + REFS_VBR_SECTOR_SIZE_OFF, 4096);
+	rb_put32(s + REFS_VBR_SECT_PER_CLUS_OFF, 1);
+	rb_put64(s + REFS_VBR_SECTORS_OFF,
+		 refs_le64(s + REFS_VBR_SECTORS_OFF) / 8);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l34, false, &v), -EOPNOTSUPP);
+
+	for (i = 0; i < ARRAY_SIZE(spcs); i++) {
+		rb_vbr(s, &l314);
+		rb_put32(s + REFS_VBR_SECT_PER_CLUS_OFF, spcs[i]);
+		rb_vbr_fix_csum(s);
+		KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
+	}
+}
+
+/* Versions (FR-012, F-VBR-021) */
+static void vbr_versions(struct kunit *test)
+{
+	u8 s[REFS_VBR_SECTOR_SIZE];
+	struct refs_vbr v;
+
+	rb_vbr(s, &l314);
+	s[REFS_VBR_MINOR_OFF] = 15;
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, true, &v), 0);
+	KUNIT_EXPECT_EQ(test, v.minor, 15);
+
+	s[REFS_VBR_MINOR_OFF] = 3;
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
+
+	s[REFS_VBR_MAJOR_OFF] = 2;
+	s[REFS_VBR_MINOR_OFF] = 14;
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, true, &v), -EOPNOTSUPP);
+
+	/*
+	 * flag 0x04 clear (and 0x08 set, flags 0x0A) on every version, as
+	 * on volumes upgraded from 3.1: accepted (F-VBR-029, F-VBR-033)
+	 */
+	rb_vbr(s, &l34);
+	rb_put32(s + REFS_VBR_FLAGS_OFF, 0x0A);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l34, false, &v), 0);
+	rb_vbr(s, &l314);
+	rb_put32(s + REFS_VBR_FLAGS_OFF, 0x02);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), 0);
+}
+
+/* Container size and volume length (FR-010, FR-013) */
+static void vbr_sizes(struct kunit *test)
+{
+	u8 s[REFS_VBR_SECTOR_SIZE];
+	struct refs_vbr v;
+	u64 bytes = rb_bytes(&l314);
+
+	rb_vbr(s, &l314);
+	rb_put64(s + REFS_VBR_CONT_SIZE_OFF, 0);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
+	rb_put64(s + REFS_VBR_CONT_SIZE_OFF, RB_CONT_CLUSTERS * 4096 + 512);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -REFS_EFSCORRUPTED);
+
+	rb_vbr(s, &l314);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), bytes - 1, false, &v),
+			-REFS_EFSCORRUPTED);
+	rb_put64(s + REFS_VBR_SECTORS_OFF, 0);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -REFS_EFSCORRUPTED);
+	rb_put64(s + REFS_VBR_SECTORS_OFF, U64_MAX / 256);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), U64_MAX, false, &v),
+			-REFS_EFSCORRUPTED);
+
+	/* too small to hold the superblock at LCN 30 (found by fuzz_vbr) */
+	rb_vbr(s, &l314);
+	rb_put64(s + REFS_VBR_SECTORS_OFF, 2);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -REFS_EFSCORRUPTED);
+	rb_put64(s + REFS_VBR_SECTORS_OFF, REFS_SUPB_LCN * 8);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -REFS_EFSCORRUPTED);
+	rb_put64(s + REFS_VBR_SECTORS_OFF, (REFS_SUPB_LCN + 1) * 8);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), 0);
+
+	/* a volume that is not a whole number of clusters */
+	rb_vbr(s, &l314);
+	rb_put64(s + REFS_VBR_SECTORS_OFF, bytes / 512 - 1);
+	rb_vbr_fix_csum(s);
+	KUNIT_ASSERT_EQ(test, parse(s, &l314, false, &v), 0);
+	KUNIT_EXPECT_FALSE(test, v.exact_clusters);
+	KUNIT_EXPECT_EQ(test, v.clusters, l314.clusters - 1);
+}
+
+static void vbr_read_cluster_bounds(struct kunit *test)
+{
+	u8 *vol = rb_volume(&l314);
+	struct refs_dev *dev = NULL;
+	struct refs_vbr v;
+	u8 *buf = kunit_kzalloc(test, 4096, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, vol);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_EQ(test, rb_vbr_of(vol, &l314, &v), 0);
+	KUNIT_ASSERT_EQ(test, refs_memdev_create(vol, rb_bytes(&l314), &dev), 0);
+	refs_free(vol);
+	KUNIT_EXPECT_EQ(test, refs_read_cluster(dev, &v, l314.clusters - 1, buf),
+			0);
+	KUNIT_EXPECT_EQ(test, refs_read_cluster(dev, &v, l314.clusters, buf),
+			-REFS_EFSCORRUPTED);
+	refs_dev_put(dev);
+}
+
+static struct kunit_case refs_vbr_test_cases[] = {
+	KUNIT_CASE(vbr_valid_layouts),
+	KUNIT_CASE(vbr_not_refs),
+	KUNIT_CASE(vbr_geometry),
+	KUNIT_CASE(vbr_versions),
+	KUNIT_CASE(vbr_sizes),
+	KUNIT_CASE(vbr_read_cluster_bounds),
+	{}
+};
+
+static struct kunit_suite refs_vbr_test_suite = {
+	.name = "refs_vbr",
+	.test_cases = refs_vbr_test_cases,
+};
+
+kunit_test_suite(refs_vbr_test_suite);

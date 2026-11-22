@@ -1,0 +1,323 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# itest.sh: integration tests of spec 003 on the lab images (T018, T019):
+# the refs_lab KUnit suite (open, values, full walk, lookups, fallbacks)
+# and refs-info --check --json on every image. Read-only; with
+# --verify-images the SHA256 of every image is compared with its metadata
+# afterwards (FR-094).
+#
+# Usage: itest.sh [--verify-images] [cache dir]
+set -uo pipefail
+B=userspace/build
+verify=0
+[[ "${1:-}" == --verify-images ]] && { verify=1; shift; }
+cache="${1:-$HOME/Projects/linux-refs-images/cache}"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fails=0
+# spec 007: the FUSE mount pass (REFS_FUSE= another build)
+. tests/lab/fuse-lib.sh
+fuse_arg=()
+[[ -z "$FUSE_SKIP" ]] && fuse_arg=(--fuse "$REFS_FUSE")
+
+# spec 006 SC-001: the tools find the volume without --offset; the one ReFS
+# partition they would pick starts at the offset in the image's metadata
+part_ok() {	# IMAGE OFFSET
+	"$B/refs-ls" --partitions "$1" 2>/dev/null |
+		awk -v o="$2" '/ ReFS [0-9]/ { n++; if ($2 == o) f++ }
+			END { exit !(n == 1 && f == 1) }'
+}
+
+# spec 006 SC-002: the whole tree of IMAGE through refs-extract (streams,
+# links on drive D as on the lab volumes) against the manifest
+extract_ok() {	# IMAGE MANIFEST NAME
+	local x="$tmp/x-$3"
+	if ! "$B/refs-extract" --streams --driveletter D "$1" / "$x" \
+		>"$tmp/xo" 2>"$tmp/err" ||
+		! python3 -I tests/lab/extract-check.py --driveletter D --streams \
+			"$2" "$x" >"$tmp/xc"; then
+		echo "itest: FAIL refs-extract of $3:"
+		sed 's/^/    /' "$tmp/xc" "$tmp/err" | head -12
+		fails=$((fails + 1))
+	fi
+	rm -rf "$x"
+}
+
+tests/lab/itest-images.sh "$cache" >"$tmp/images.base" || exit 1
+# add each image's lookup paths (spec 004) as a sixth column and its data
+# streams (spec 005) as a seventh
+while read -r vhd off ver cs dataset; do
+	tsv="$tmp/$(basename "$vhd" .vhd).tsv"
+	dtsv="$tmp/$(basename "$vhd" .vhd).data.tsv"
+	python3 -I tests/lab/manifest-tsv.py "${vhd%.vhd}.manifest.json" >"$tsv" ||
+		exit 1
+	python3 -I tests/lab/manifest-data-tsv.py "${vhd%.vhd}.manifest.json" \
+		>"$dtsv" || exit 1
+	echo "$vhd $off $ver $cs $dataset $tsv $dtsv"
+done <"$tmp/images.base" >"$tmp/images" 
+n=$(wc -l <"$tmp/images")
+((n)) || { echo "itest: no images in $cache"; exit 1; }
+echo "itest: $n images"
+
+REFS_LAB_LIST="$tmp/images" REFS_TEST_SUITES=refs_lab "$B/refs-kunit" ||
+	fails=$((fails + 1))
+
+while read -r vhd off ver cs dataset tsv; do
+	name=$(basename "$vhd" .vhd)
+	part_ok "$vhd" "$off" ||
+		{ echo "itest: FAIL partition of $name"; fails=$((fails + 1)); }
+	# spec 004: the whole tree against the manifest, through refs-ls
+	if ! "$B/refs-ls" -R --json "$vhd" >"$tmp/ls.json" 2>"$tmp/err" ||
+		! python3 -I tests/lab/manifest-check.py "${vhd%.vhd}.manifest.json" \
+			"$tmp/ls.json" >"$tmp/mc"; then
+		echo "itest: FAIL refs-ls tree of $name:"
+		sed 's/^/    /' "$tmp/mc" "$tmp/err" | head -12
+		fails=$((fails + 1))
+	fi
+	# spec 005: refs-cat on a sample of files and every stream and snapshot
+	if ! python3 -I tests/lab/refs-cat-check.py "$B/refs-cat" \
+		"${vhd%.vhd}.manifest.json" "$vhd" auto >"$tmp/rc"; then
+		echo "itest: FAIL refs-cat on $name:"
+		sed 's/^/    /' "$tmp/rc" | head -6
+		fails=$((fails + 1))
+	fi
+	extract_ok "$vhd" "${vhd%.vhd}.manifest.json" "$name"
+	fuse_check "$vhd" "${vhd%.vhd}.manifest.json" "$name" itest ||
+		fails=$((fails + 1))
+	if ! "$B/refs-info" --check --json "$vhd" >"$tmp/j" 2>"$tmp/err"; then
+		echo "itest: FAIL refs-info --check on $name"
+		fails=$((fails + 1))
+		continue
+	fi
+	python3 -I - "$tmp/j" "$ver" "$cs" "$dataset" <<'PY' || { echo "itest: FAIL values of $name"; fails=$((fails + 1)); }
+import json, sys
+j = json.load(open(sys.argv[1]))
+ver, cs, dataset = sys.argv[2], int(sys.argv[3]), sys.argv[4]
+base = {"3.4": 71, "3.7": 72, "3.14": 74}          # F-OBJ-001
+ok = (j["version"] == ver and j["cluster_size"] == cs and
+      j["sectors"] == 4063232 and j["containers"] == 31 and
+      j["check"]["failures"] == 0 and j["check"]["warnings"] == 0 and
+      all(j["check"]["pairs_same"]) and j["check"]["backup_vbr_same"] and
+      (dataset != "base" or j["objects"] == base[ver]))
+sys.exit(0 if ok else 1)
+PY
+done <"$tmp/images"
+
+# spec 009 options of refs-fuse on one 3.14 image: streams=xattr (no
+# folder), streams=none (neither), streamdir= (another folder name)
+for vhd in "$cache"/refs-3.14/base_c4k_*.vhd; do
+	[[ -f "$vhd" && -z "$FUSE_SKIP" ]] || continue
+	for o in "streams=xattr|--mode xattr" "streams=none|--mode none" \
+		"streamdir=.alt-streams|--folder .alt-streams"; do
+		m="$tmp/fuse-opt"
+		if ! fuse_mount "$vhd" "$m" "$tmp/fuse-opt.log" -o "driveletter=D,${o%%|*}"; then
+			echo "itest: FAIL refs-fuse mount with ${o%%|*}"
+			fails=$((fails + 1))
+			continue
+		fi
+		# shellcheck disable=SC2086 # the check's options are words
+		if ! python3 -I tests/lab/mapping-check.py ${o#*|} \
+			"${vhd%.vhd}.manifest.json" "$m" >"$tmp/oc" 2>&1; then
+			echo "itest: FAIL refs-fuse with ${o%%|*}:"
+			sed 's/^/    /' "$tmp/oc" | head -6
+			fails=$((fails + 1))
+		fi
+		fuse_umount "$m" "$tmp/fuse-opt.log" || fails=$((fails + 1))
+	done
+	break
+done
+
+# spec 006 T010: a damaged integrity file is reported and removed, the
+# rest extracted (a sparse copy of a 4 KiB and a 64 KiB features image)
+for vhd in "$cache"/refs-3.14/features_c4k_*.vhd "$cache"/refs-3.7/features_c64k_*.vhd; do
+	[[ -f "$vhd" ]] || continue
+	mkdir -p "$tmp/dmg"
+	if ! python3 -I tests/lab/extract-damage.py "${fuse_arg[@]}" "$B/refs-cat" \
+		"$B/refs-extract" "$vhd" "${vhd%.vhd}.manifest.json" "$tmp/dmg" \
+		>"$tmp/dm"; then
+		echo "itest: FAIL damaged extraction of $(basename "$vhd" .vhd):"
+		sed 's/^/    /' "$tmp/dm" | head -6
+		fails=$((fails + 1))
+	fi
+	rm -rf "$tmp/dmg"
+done
+
+# spec 005 T018: volumes upgraded in place (cache/upgrade; cache/upgrade31
+# from 3.1, F-V31-013), and the 3.14
+# volume with 4096-byte sectors (cache/4kn, F-VBR-008): raw partitions,
+# the offset in each meta.json; no failures, the whole tree and every file
+# and stream equal to the manifest
+for raw in "$cache"/upgrade/*.raw "$cache"/upgrade31/*.raw "$cache"/4kn/*.raw; do
+	[[ -f "$raw" ]] || continue
+	name=$(basename "$raw" .raw)
+	off=$(jq -r .partition_offset "${raw%.raw}.meta.json")
+	# the plain 3.1 volumes of upgrade31 are release 1.1 (refused in 1.0)
+	[[ $(jq -r .refs_version "${raw%.raw}.meta.json") == 3.1 ]] && continue
+	part_ok "$raw" "$off" ||
+		{ echo "itest: FAIL partition of $name"; fails=$((fails + 1)); }
+	if ! "$B/refs-info" --check --json "$raw" >"$tmp/j" \
+		2>"$tmp/err" ||
+		! python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1]))["check"]
+sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
+		echo "itest: FAIL refs-info --check on image $name"
+		fails=$((fails + 1))
+	fi
+	if ! "$B/refs-ls" -R --json "$raw" >"$tmp/ls.json" 2>"$tmp/err" ||
+		! python3 -I tests/lab/manifest-check.py "${raw%.raw}.manifest.json" \
+			"$tmp/ls.json" >"$tmp/mc"; then
+		echo "itest: FAIL refs-ls tree of upgrade image $name:"
+		sed 's/^/    /' "$tmp/mc" "$tmp/err" | head -12
+		fails=$((fails + 1))
+	fi
+	if ! python3 -I tests/lab/refs-cat-check.py "$B/refs-cat" \
+		"${raw%.raw}.manifest.json" "$raw" auto --all >"$tmp/rc"; then
+		echo "itest: FAIL data of upgrade image $name:"
+		sed 's/^/    /' "$tmp/rc" | head -6
+		fails=$((fails + 1))
+	fi
+	extract_ok "$raw" "${raw%.raw}.manifest.json" "$name"
+	fuse_check "$raw" "${raw%.raw}.manifest.json" "$name" itest ||
+		fails=$((fails + 1))
+done
+
+# Windows 11 (cache/win11, Dev Drive, F-VBR-034): the VHDs through the
+# tools only (the lab suite's values are those of the server images; the
+# object 0xE140 is absent there, F-OBJ-017): check, partition, tree, every
+# file and stream, extraction
+for vhd in "$cache"/win11/refs-*/*.vhd; do
+	[[ -f "$vhd" ]] || continue
+	name=win11-$(basename "$vhd" .vhd)
+	off=$(jq -r .partition_offset "${vhd%.vhd}.meta.json")
+	part_ok "$vhd" "$off" ||
+		{ echo "itest: FAIL partition of $name"; fails=$((fails + 1)); }
+	if ! "$B/refs-info" --check --json "$vhd" >"$tmp/j" 2>"$tmp/err" ||
+		! python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1]))["check"]
+sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
+		echo "itest: FAIL refs-info --check on $name"
+		fails=$((fails + 1))
+	fi
+	if ! "$B/refs-ls" -R --json "$vhd" >"$tmp/ls.json" 2>"$tmp/err" ||
+		! python3 -I tests/lab/manifest-check.py "${vhd%.vhd}.manifest.json" \
+			"$tmp/ls.json" >"$tmp/mc"; then
+		echo "itest: FAIL refs-ls tree of $name:"
+		sed 's/^/    /' "$tmp/mc" "$tmp/err" | head -12
+		fails=$((fails + 1))
+	fi
+	if ! python3 -I tests/lab/refs-cat-check.py "$B/refs-cat" \
+		"${vhd%.vhd}.manifest.json" "$vhd" auto --all >"$tmp/rc"; then
+		echo "itest: FAIL data of $name:"
+		sed 's/^/    /' "$tmp/rc" | head -6
+		fails=$((fails + 1))
+	fi
+	extract_ok "$vhd" "${vhd%.vhd}.manifest.json" "$name"
+	fuse_check "$vhd" "${vhd%.vhd}.manifest.json" "$name" itest ||
+		fails=$((fails + 1))
+done
+
+# compressed data (cache/compression, Q-002, F-FEAT-022, F-FEAT-032): every
+# file reads equal to the manifest or is refused as not supported, never
+# wrong or "damaged"; on the after images exactly the 12 files with data
+# in the compressed container are refused. EFS (cache/efs, F-FEAT-041):
+# the same check, the encrypted files refused (refused_files)
+for raw in "$cache"/compression/*.raw "$cache"/efs/*.raw; do
+	[[ -f "$raw" ]] || continue
+	name=$(basename "$raw" .raw)
+	# the expected count from the metadata (F-FEAT-027: files with an
+	# extent in a container with flag 0x2 or 0x8), else by stage
+	want=$(jq -r '.refused_files // empty' "${raw%.raw}.meta.json")
+	if [[ -z "$want" ]]; then
+		want=0
+		[[ $(jq -r .stage "${raw%.raw}.meta.json") == after ]] && want=12
+	fi
+	if ! "$B/refs-info" --check --json "$raw" >"$tmp/j" 2>"$tmp/err" ||
+		! python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1]))["check"]
+sys.exit(c["failures"] != 0)' "$tmp/j"; then
+		echo "itest: FAIL refs-info --check on image $name"
+		fails=$((fails + 1))
+	fi
+	if ! python3 -I tests/lab/compression-check.py --refused "$want" \
+		"$B/refs-cat" "${raw%.raw}.manifest.json" "$raw" >"$tmp/cc"; then
+		echo "itest: FAIL refused-data image $name:"
+		sed 's/^/    /' "$tmp/cc" | head -8
+		fails=$((fails + 1))
+	fi
+done
+
+# reparse points other than links (cache/reparse, F-REC-090, spec 009
+# T011): extracted and mounted against the manifest; through the mount
+# every one has its raw buffer as system.refs_reparse
+for raw in "$cache"/reparse/*.raw; do
+	[[ -f "$raw" ]] || continue
+	name=$(basename "$raw" .raw)
+	extract_ok "$raw" "${raw%.raw}.manifest.json" "$name"
+	fuse_check "$raw" "${raw%.raw}.manifest.json" "$name" itest ||
+		fails=$((fails + 1))
+done
+
+# the versions between 3.4 and 3.14 (cache/capped, F-V3X-011, F-V3X-013):
+# 3.4 volumes upgraded by the 3.14 driver to a capped minor (3.5, 3.9,
+# 3.10, 3.12); every file reads equal, nothing refused. Images without a
+# manifest of their own (mid, the 3.5 after) use the before manifest
+for raw in "$cache"/capped/*.raw; do
+	[[ -f "$raw" ]] || continue
+	name=$(basename "$raw" .raw)
+	man=${raw%.raw}.manifest.json
+	[[ -f "$man" ]] || man=$(dirname "$raw")/${name%_*}_before.manifest.json
+	if ! "$B/refs-info" --check --json "$raw" >"$tmp/j" 2>"$tmp/err" ||
+		! python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1]))["check"]
+sys.exit(c["failures"] != 0)' "$tmp/j"; then
+		echo "itest: FAIL refs-info --check on capped image $name"
+		fails=$((fails + 1))
+	fi
+	if ! python3 -I tests/lab/compression-check.py --refused 0 \
+		"$B/refs-cat" "$man" "$raw" >"$tmp/cc"; then
+		echo "itest: FAIL capped image $name:"
+		sed 's/^/    /' "$tmp/cc" | head -8
+		fails=$((fails + 1))
+	fi
+done
+
+# volumes not shut down cleanly (cache/unclean, F-CKPT-046, F-CKPT-047):
+# refs-info --check without failures, and every path the guest wrote reads
+# as one confirmed state, the one the documented rules give
+for raw in "$cache"/unclean/*.raw; do
+	[[ -f "$raw" ]] || continue
+	name=$(basename "$raw" .raw)
+	# ReFS 1.x captures (EXP-066) are release 1.2, refused by 1.0
+	[[ $(jq -r '.refs_version // .volume.refs_version // ""' \
+		"${raw%.raw}.meta.json") == 1.* ]] && continue
+	if ! "$B/refs-info" --check --json "$raw" >"$tmp/j" 2>"$tmp/err" ||
+		! python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1]))["check"]
+sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
+		echo "itest: FAIL refs-info --check on unclean image $name"
+		fails=$((fails + 1))
+	fi
+	if ! python3 -I tests/lab/unclean-check.py "$B/refs-cat" "$raw" \
+		"${raw%.raw}.expected.json" >"$tmp/uc"; then
+		echo "itest: FAIL unclean image $name:"
+		sed 's/^/    /' "$tmp/uc" | head -6
+		fails=$((fails + 1))
+	fi
+done
+
+if ((verify)); then
+	cut -d' ' -f1 "$tmp/images" |
+		nice -n 19 ionice -c3 xargs -P "$(nproc)" -n1 sha256sum >"$tmp/sums"
+	while read -r got vhd; do
+		want=$(jq -r .image_sha256 "${vhd%.vhd}.meta.json")
+		[[ "$got" == "$want" ]] || { echo "itest: FAIL $vhd changed"; fails=$((fails + 1)); }
+	done <"$tmp/sums"
+	echo "itest: image checksums verified ($(wc -l <"$tmp/sums") images)"
+fi
+
+if ((fails)); then
+	echo "itest: $fails failed"
+	exit 1
+fi
+echo "itest: all passed"

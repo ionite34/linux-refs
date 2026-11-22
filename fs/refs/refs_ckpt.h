@@ -1,0 +1,62 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * refs_ckpt.h - checkpoint and the global table roots
+ * (docs/format/checkpoint.md).
+ */
+#ifndef REFS_CKPT_H
+#define REFS_CKPT_H
+
+#include "refs_ref.h"
+#include "refs_supb.h"
+
+/**
+ * struct refs_ckpt - a checked checkpoint copy
+ * @copy: 0 or 1, the index in the superblock's list (F-SUPB-014)
+ * @lcn: real LCN of the copy
+ * @clock: checkpoint clock (F-CKPT-008)
+ * @other_valid: the other copy is valid too
+ * @other_clock: its clock, when valid
+ * @fmt_major: format version, major (F-CKPT-004)
+ * @fmt_minor: format version, minor
+ * @major: current version, major (F-CKPT-005)
+ * @minor: current version, minor
+ * @flags: checkpoint flags (F-CKPT-011)
+ * @ref_size: size of the page references in this checkpoint (F-CKPT-007)
+ * @roots: the 13 global table roots, by index (F-CKPT-029 to F-CKPT-041)
+ */
+struct refs_ckpt {
+	int copy;
+	u64 lcn;
+	u64 clock;
+	bool other_valid;
+	u64 other_clock;
+	u16 fmt_major;
+	u16 fmt_minor;
+	u16 major;
+	u16 minor;
+	u32 flags;
+	u32 ref_size;
+	struct refs_pageref roots[REFS_CKPT_ROOT_COUNT];
+};
+
+/**
+ * struct refs_global_root - what each global table root is (F-CKPT-029 to
+ *	F-CKPT-041, all verified)
+ * @table_id: table ID in every page of the table (F-BTREE-008)
+ * @schema: schema ID of its root (F-BTREE-020)
+ * @real: addressed with real LCNs (F-CKPT-042)
+ */
+struct refs_global_root {
+	u64 table_id;
+	u32 schema;
+	bool real;
+};
+
+extern const struct refs_global_root refs_global_roots[REFS_CKPT_ROOT_COUNT];
+
+int refs_ckpt_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
+		    struct refs_ckpt *ck);
+int refs_ckpt_read(struct refs_dev *dev, const struct refs_vbr *v,
+		   const struct refs_supb *sb, struct refs_ckpt *ck);
+
+#endif /* REFS_CKPT_H */

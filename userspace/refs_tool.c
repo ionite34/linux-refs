@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_tool.c - options, partition choice and messages shared by the
+ * tools (spec 006 FR-011, FR-040, plan "Common options"). Userspace only.
+ */
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <errno.h>
+
+#include "refs_tool.h"
+#include "refs_le.h"
+#include "refs_user.h"
+#include "refs_util.h"
+#include "refs_utf.h"
+
+static const char common_help[] =
+	"  --offset BYTES     the volume starts at this byte offset (wins over\n"
+	"                     the partition choice)\n"
+	"  --partition N      use partition N of a disk image (1-based)\n"
+	"  --partitions       list the partitions of IMAGE and exit\n"
+	"  --help             show this help and exit\n"
+	"  --version          show the version and exit\n"
+	"\n"
+	"IMAGE is a partition, a raw disk image or a fixed VHD (GPT or MBR);\n"
+	"with exactly one ReFS partition it is found by itself. Expose VHDX,\n"
+	"qcow2 and dynamic VHD images with qemu-nbd --read-only first.\n"
+	"Exit status: 0 done, 1 something was not found, read or copied,\n"
+	"2 cannot start.\n";
+
+__noreturn void refs_tool_usage(const struct refs_tool *t)
+{
+	fprintf(stderr, "usage: %s\n", t->usage);
+	exit(REFS_EXIT_START);
+}
+
+enum {
+	OPT_OFFSET = 0x100,
+	OPT_PARTITION,
+	OPT_PARTITIONS,
+	OPT_HELP,
+	OPT_VERSION,
+};
+
+static const struct option common_opts[] = {
+	{ "offset", required_argument, NULL, OPT_OFFSET },
+	{ "partition", required_argument, NULL, OPT_PARTITION },
+	{ "partitions", no_argument, NULL, OPT_PARTITIONS },
+	{ "help", no_argument, NULL, OPT_HELP },
+	{ "version", no_argument, NULL, OPT_VERSION },
+};
+
+#define MAX_OPTS	32
+
+/* one of the common options; --help and --version exit 0 */
+static void common_option(struct refs_tool *t, int opt, const char *arg)
+{
+	unsigned long long v;
+	char *end;
+
+	switch (opt) {
+	case OPT_OFFSET:
+	case OPT_PARTITION:
+		errno = 0;
+		v = strtoull(arg, &end, 0);
+		if (*end || !*arg || *arg == '-' || errno ||
+		    (opt == OPT_PARTITION && (!v || v > REFS_PART_MAX)))
+			refs_tool_usage(t);
+		if (opt == OPT_OFFSET) {
+			t->offset = v;
+			t->have_offset = true;
+		} else {
+			t->partition = v;
+		}
+		break;
+	case OPT_PARTITIONS:
+		t->list = true;
+		break;
+	case OPT_HELP:
+		printf("usage: %s\n\n%s%s", t->usage, t->help ? t->help : "",
+		       common_help);
+		exit(REFS_EXIT_OK);
+	case OPT_VERSION:
+		printf("%s (linux-refs) %s\n", t->name, REFS_VERSION);
+		exit(REFS_EXIT_OK);
+	}
+}
+
+/**
+ * refs_tool_getopt() - getopt_long() with the common options added
+ * @t: the run; the common options are stored here
+ * @argc: main()'s argc
+ * @argv: main()'s argv
+ * @shortopts: the tool's short options
+ * @lopts: the tool's long options, ending with an empty entry
+ *
+ * The common options (--offset, --partition, --partitions, --help,
+ * --version) are handled here; --help and --version print and exit 0, a
+ * bad value or an unknown option prints the usage and exits 2.
+ *
+ * Return: the next option of the tool's own, or -1 at the end.
+ */
+int refs_tool_getopt(struct refs_tool *t, int argc, char **argv,
+		     const char *shortopts, const struct option *lopts)
+{
+	static struct option all[MAX_OPTS];
+	size_t n = 0, i;
+	int opt;
+
+	if (!all[0].name) {
+		while (lopts[n].name && n < MAX_OPTS - ARRAY_SIZE(common_opts) - 1)
+			n++;
+		memcpy(all, lopts, n * sizeof(*all));
+		for (i = 0; i < ARRAY_SIZE(common_opts); i++)
+			all[n + i] = common_opts[i];
+	}
+	for (;;) {
+		opt = getopt_long(argc, argv, shortopts, all, NULL);
+		if (opt < OPT_OFFSET || opt > OPT_VERSION)
+			break;
+		common_option(t, opt, optarg);
+	}
+	if (opt == '?' || opt == ':')
+		refs_tool_usage(t);
+	return opt;
+}
+
+static int list_partitions(const struct refs_tool *t, const char *image);
+
+/**
+ * refs_tool_args() - check the number of arguments after the options
+ * @t: the run
+ * @argc: main()'s argc
+ * @argv: main()'s argv
+ * @min: fewest arguments, IMAGE included
+ * @max: most arguments (INT_MAX for no limit)
+ *
+ * With --partitions only IMAGE may follow; the list is printed and the
+ * tool exits. Otherwise a wrong count prints the usage and exits 2.
+ */
+void refs_tool_args(struct refs_tool *t, int argc, char **argv, int min,
+		    int max)
+{
+	int n = argc - optind;
+
+	if (t->list) {
+		if (n != 1)
+			refs_tool_usage(t);
+		exit(list_partitions(t, argv[optind]));
+	}
+	if (n < min || n > max)
+		refs_tool_usage(t);
+}
+
+/**
+ * refs_tool_errtext() - the reason in a message, for a negative errno
+ * @err: the error
+ *
+ * Return: a short text.
+ */
+const char *refs_tool_errtext(int err)
+{
+	switch (err) {
+	case -ENOENT:
+		return "not found";
+	case -ENOTDIR:
+		return "not a directory";
+	case -EISDIR:
+		return "is a directory";
+	case -EOPNOTSUPP:
+		return "uses a form this reader does not support";
+	case -EIO:
+		return "checksum mismatch or I/O error";
+	case -REFS_EFSCORRUPTED:
+		return "is damaged";
+	case -EACCES:
+	case -EPERM:
+		return "permission denied";
+	case -ENOMEM:
+		return "out of memory";
+	}
+	return "cannot be read";
+}
+
+static void guid_text(const u8 *g, char *out)
+{
+	sprintf(out,
+		"%08" PRIX32 "-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+		refs_le32(g), refs_le16(g + 4), refs_le16(g + 6), g[8], g[9],
+		g[10], g[11], g[12], g[13], g[14], g[15]);
+}
+
+/**
+ * refs_part_print() - the partition list of --partitions and of refusals
+ * @out: stdout or stderr
+ * @image: the image path for the heading
+ * @d: what refs_part_scan() found
+ */
+void refs_part_print(FILE *out, const char *image, const struct refs_disk *d)
+{
+	u32 i;
+
+	fprintf(out, "%s: %s, %" PRIu32 "-byte sectors%s%s\n", image,
+		d->scheme == REFS_PART_NONE ? "no partition table" :
+		d->scheme == REFS_PART_GPT ? "GPT" : "MBR", d->sector,
+		d->gpt_backup ? ", backup GPT (primary damaged)" : "",
+		d->vhd ? ", fixed VHD" : "");
+	if (!d->count) {
+		fprintf(out, "  no partitions\n");
+		return;
+	}
+	fprintf(out, "  %-3s %14s %14s  %-36s  %s\n", "NR", "START", "SIZE",
+		"TYPE", "CONTENT");
+	for (i = 0; i < d->count; i++) {
+		const struct refs_part *p = &d->part[i];
+		char type[40], name[3 * REFS_PART_NAME_UNITS + 8] = "";
+
+		if (d->scheme == REFS_PART_GPT)
+			guid_text(p->type_guid, type);
+		else if (d->scheme == REFS_PART_MBR)
+			snprintf(type, sizeof(type), "0x%02X%s", p->mbr_type,
+				 p->extended ? " (extended)" : "");
+		else
+			snprintf(type, sizeof(type), "-");
+		if (p->name_len)
+			refs_utf16_to_display(p->name, p->name_len, name,
+					      sizeof(name));
+		fprintf(out, "  %-3" PRIu32 " %14" PRIu64 " %14" PRIu64
+			"  %-36s  ", p->num, p->start, p->size, type);
+		if (p->refs)
+			fprintf(out, "ReFS %u.%u", p->major, p->minor);
+		else if (p->extended)
+			fprintf(out, "not followed");
+		else
+			fprintf(out, "not ReFS");
+		fprintf(out, "%s%s\n", *name ? "  " : "", name);
+	}
+}
+
+static int scan(const struct refs_tool *t, const char *image,
+		struct refs_dev **file, struct refs_disk **d)
+{
+	int ret;
+
+	*d = NULL;
+	ret = refs_filedev_open(image, file);
+	if (ret) {
+		fprintf(stderr, "%s: %s: cannot open: %s (%d)\n", t->name,
+			image, ret == -EINVAL ? "not a file or block device" :
+			strerror(-ret), ret);
+		return ret;
+	}
+	*d = malloc(sizeof(**d));
+	ret = *d ? refs_part_scan(*file, *d) : -ENOMEM;
+	if (ret) {
+		fprintf(stderr, "%s: %s: %s (%d)\n", t->name, image,
+			ret == -EOPNOTSUPP ?
+			"dynamic or differencing VHD: expose it with qemu-nbd --read-only first" :
+			ret == -REFS_EFSCORRUPTED ?
+			"damaged partition table (give --offset)" :
+			refs_tool_errtext(ret), ret);
+		free(*d);
+		*d = NULL;
+		refs_dev_put(*file);
+		*file = NULL;
+	}
+	return ret;
+}
+
+static int list_partitions(const struct refs_tool *t, const char *image)
+{
+	struct refs_dev *file;
+	struct refs_disk *d;
+
+	if (scan(t, image, &file, &d))
+		return REFS_EXIT_START;
+	refs_part_print(stdout, image, d);
+	free(d);
+	refs_dev_put(file);
+	return REFS_EXIT_OK;
+}
+
+/**
+ * refs_tool_open() - the device of the ReFS volume in @image
+ * @t: the run (--offset, --partition)
+ * @image: a partition, a disk image or a block device
+ * @dev: receives the device; release it with refs_dev_put()
+ *
+ * --offset wins; else partition --partition N; else the only ReFS
+ * partition (FR-011). Every refusal is printed with the partition list.
+ *
+ * Return: 0, or a negative errno after a message on stderr.
+ */
+int refs_tool_open(const struct refs_tool *t, const char *image,
+		   struct refs_dev **dev)
+{
+	const struct refs_part *pick = NULL;
+	struct refs_dev *file;
+	struct refs_disk *d;
+	u32 i, nrefs = 0;
+	int ret;
+
+	*dev = NULL;
+	if (t->have_offset) {
+		ret = refs_filedev_open(image, &file);
+		if (ret) {
+			fprintf(stderr, "%s: %s: cannot open: %s (%d)\n",
+				t->name, image, strerror(-ret), ret);
+			return ret;
+		}
+		ret = refs_slicedev_create(file, t->offset, dev);
+		if (ret)
+			fprintf(stderr, "%s: %s: offset %" PRIu64
+				" is outside the image\n", t->name, image,
+				t->offset);
+		return ret;
+	}
+	ret = scan(t, image, &file, &d);
+	if (ret)
+		return ret;
+	for (i = 0; i < d->count; i++) {
+		if (t->partition && d->part[i].num == t->partition)
+			pick = &d->part[i];
+		nrefs += d->part[i].refs;
+		if (!t->partition && d->part[i].refs && nrefs == 1)
+			pick = &d->part[i];
+	}
+	ret = -ENOENT;
+	if (t->partition && !pick)
+		fprintf(stderr, "%s: %s: there is no partition %" PRIu32 "\n",
+			t->name, image, t->partition);
+	else if (t->partition && !pick->refs)
+		fprintf(stderr, "%s: %s: partition %" PRIu32
+			" holds no ReFS volume\n", t->name, image,
+			t->partition);
+	else if (!t->partition && !nrefs)
+		fprintf(stderr, "%s: %s: no ReFS volume found\n", t->name,
+			image);
+	else if (!t->partition && nrefs > 1)
+		fprintf(stderr, "%s: %s: %" PRIu32
+			" ReFS partitions, choose one with --partition\n",
+			t->name, image, nrefs);
+	else
+		ret = 0;
+	if (ret) {
+		refs_part_print(stderr, image, d);
+		refs_dev_put(file);
+	} else {
+		ret = refs_slicedev_range(file, pick->start, pick->size, dev);
+		if (ret)
+			fprintf(stderr, "%s: %s: cannot open partition %" PRIu32
+				" (%d)\n", t->name, image, pick->num, ret);
+	}
+	free(d);
+	return ret;
+}

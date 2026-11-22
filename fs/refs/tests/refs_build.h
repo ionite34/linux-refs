@@ -1,0 +1,385 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * refs_build.h - test-only builder of valid ReFS metadata, written from the
+ * facts in docs/format/ for the three examined layouts (3.4, 3.7, 3.14) and
+ * both cluster sizes. Content (GUIDs, serials, LCNs of roots) is invented.
+ * Built only into the test objects.
+ */
+#ifndef REFS_TEST_BUILD_H
+#define REFS_TEST_BUILD_H
+
+#include "../refs_format.h"
+#include "../refs_record.h"
+#include "../refs_vbr.h"
+
+/* Checkpoint LCNs and clocks the builder uses (copy 1 is the newer one) */
+#define RB_CKPT_LCN0	34
+#define RB_CKPT_LCN1	36
+#define RB_CKPT_CLOCK0	0x41
+#define RB_CKPT_CLOCK1	0x42
+
+/**
+ * struct refs_bparams - layout of a synthetic volume
+ * @minor: 4, 7 or 14 (selects the version-specific layout)
+ * @cluster_size: 4096 or 65536
+ * @clusters: volume length in clusters (128 in the layouts)
+ */
+struct refs_bparams {
+	u8 minor;
+	u32 cluster_size;
+	u64 clusters;
+};
+
+/* Container size of the synthetic volumes, in clusters (n of F-CONT-011) */
+#define RB_CONT_CLUSTERS	64
+/* Containers: ID 2 (8 clusters) and ID 3 (64 clusters) at these real LCNs */
+#define RB_NCONTS		2
+#define RB_CONT2_START		16
+#define RB_CONT3_START		40
+#define RB_CONT3_LEN		64
+/* Volumes of this many clusters or more get containers 4 and 5 */
+#define RB_BIG_CLUSTERS		256
+#define RB_CONT4_START		128
+#define RB_CONT5_START		192
+#define RB_CONT5_LEN		60
+/* Virtual LCN = real LCN + this, inside container 3 (F-CONT-011) */
+#define RB_CONT3_VDELTA		(3ULL * 2 * RB_CONT_CLUSTERS - RB_CONT3_START)
+#define RB_CONT4_VDELTA		(4ULL * 2 * RB_CONT_CLUSTERS - RB_CONT4_START)
+#define RB_CONT5_VDELTA		(5ULL * 2 * RB_CONT_CLUSTERS - RB_CONT5_START)
+extern const u64 rb_conts[RB_NCONTS][3];
+/* Metadata pages with real LCNs live from LCN 4 on, one slot per page */
+#define RB_PAGE_AREA		4
+#define RB_SLOT_CONT		0	/* container table, root 7 */
+#define RB_SLOT_CONT2		1	/* its second copy, root 8 */
+#define RB_SLOT_ROOT12		2	/* allocator (small), root 12 */
+/* Size of the builder's index root (0x28 fixed + 0x40 table area) */
+#define RB_IROOT_SIZE		0x68
+
+/**
+ * struct rb_row - a row for rb_page()
+ * @key: key bytes
+ * @klen: key length
+ * @val: value bytes
+ * @vlen: value length
+ * @flags: row flags; with REFS_ROW_FLAG_COMPACT the row is written in
+ *	compact form (F-BTREE-049): @val is the whole row (its length field
+ *	at +0x0A and key at +0x0C included), @key is ignored and the flags
+ *	are stored at +0x08
+ * @dead: written to the row area but not named by the key index
+ */
+struct rb_row {
+	const void *key;
+	u16 klen;
+	const void *val;
+	u32 vlen;
+	u16 flags;
+	bool dead;
+};
+
+/**
+ * struct rb_iroot - index root values of a root page
+ * @schema: schema ID
+ * @pages_below: pages in the tree minus one
+ * @rows: leaf rows in the tree
+ */
+struct rb_iroot {
+	u32 schema;
+	u64 pages_below;
+	u64 rows;
+};
+
+#define RB_NLAYOUTS 6
+extern const struct refs_bparams rb_layouts[RB_NLAYOUTS];
+#define RB_VOLSIG 0xd3e0b586U	/* XOR of the builder's GUID words */
+
+void rb_put16(u8 *p, u16 v);
+void rb_put32(u8 *p, u32 v);
+void rb_put64(u8 *p, u64 v);
+int rb_vbr_of(const u8 *vol, const struct refs_bparams *bp, struct refs_vbr *v);
+u32 rb_ref_size(const struct refs_bparams *bp);
+u8 rb_self_csum_type(const struct refs_bparams *bp);
+u64 rb_bytes(const struct refs_bparams *bp);
+
+void rb_pageref(u8 *p, u32 ref_size, const u64 *lcns, unsigned int n,
+		u8 type, u64 digest);
+void rb_vbr(u8 *sector, const struct refs_bparams *bp);
+void rb_vbr_fix_csum(u8 *sector);
+void rb_supb(u8 *clus, const struct refs_bparams *bp, u64 lcn);
+void rb_ckpt(u8 *clus, const struct refs_bparams *bp, u64 lcn, u64 clock);
+void rb_self_csum(u8 *clus, u32 size, u32 ref_off, u32 ref_len);
+void rb_supb_fix_csum(u8 *clus, u32 size);
+void rb_ckpt_fix_csum(u8 *clus, u32 size);
+u8 *rb_volume(const struct refs_bparams *bp);
+int rb_volume_dev(const struct refs_bparams *bp, struct refs_dev **out);
+u32 rb_page_size(const struct refs_bparams *bp);
+u32 rb_cpp(const struct refs_bparams *bp);
+u32 rb_embed_root(u8 *out, const u8 *page);
+u32 rb_record_from_root(u8 *out, const u8 *page, const struct refs_bparams *bp,
+			bool dir, const struct refs_record *src);
+struct rb_ext;
+struct rb_sum;
+u32 rb_value(u8 *v, u32 flags, const u8 *data, u32 size, bool data_attr);
+u8 rb_data_byte(u64 real_lcn, u32 off);
+void rb_data_fill(u8 *vol, const struct refs_bparams *bp, u64 real_lcn,
+		  u32 count);
+void rb_fill_marker(u8 *vol, const struct refs_bparams *bp, u64 real_lcn,
+		    u32 count);
+u32 rb_crow(u8 *r, const struct rb_ext *e, const u8 *digests, u32 dlen);
+u32 rb_stream_table(u8 *out, const struct refs_bparams *bp, bool form34,
+		    const struct rb_ext *e, u32 n, const struct rb_sum *sum);
+u32 rb_stream_table_vol(u8 *out, const struct refs_bparams *bp, bool form34,
+			const struct rb_ext *e, u32 n, const struct rb_sum *sum,
+			const u8 *vol);
+u64 rb_vlcn_real(const struct refs_bparams *bp, u64 vlcn);
+u8 *rb_data_volume(const struct refs_bparams *bp);
+u32 rb_seed_record(u8 *out, const struct refs_bparams *bp, int kind,
+		   const u8 *vol);
+#define RB_SEED_KINDS	5
+int rb_stream_table_ml(u8 *vol, const struct refs_bparams *bp, bool form34,
+		       const struct rb_ext *e, u32 n, const struct rb_sum *sum,
+		       u64 table_id, u64 first_lcn, u64 limit_lcn, u64 vdelta,
+		       u32 per_leaf, u8 *out, u32 *len);
+u32 rb_page(u8 *page, const struct refs_bparams *bp, const u64 *lcns,
+	    u64 table_id, u8 level, const struct rb_iroot *ir,
+	    const struct rb_row *rows, u32 n);
+void rb_page_ref(u8 *ref, u32 ref_size, const struct refs_bparams *bp,
+		 const u8 *page, const u64 *lcns);
+void rb_put_page(u8 *vol, const struct refs_bparams *bp, const u64 *lcns,
+		 const u8 *page);
+void rb_ckpt_set_root(u8 *clus, const struct refs_bparams *bp,
+		      unsigned int idx, const u8 *ref);
+u32 rb_cont_vlen(const struct refs_bparams *bp);
+void rb_cont_row(u8 *key, u8 *val, const struct refs_bparams *bp, u64 id,
+		 u64 start, u64 len, u32 nranges);
+void rb_slot_lcns(const struct refs_bparams *bp, u32 slot, u64 *lcns);
+
+/* Defects rb_tree() can build in (0: none) */
+enum rb_fault {
+	RB_FAULT_NONE,
+	RB_FAULT_LEAF_FLAG,	/* unknown flag 0x0004 on the first leaf row */
+	RB_FAULT_LEAF_ORDER,	/* first two leaf rows swapped */
+	RB_FAULT_ROWS,		/* root row counter one too high */
+	RB_FAULT_PAGES,		/* root page counter one too high */
+	RB_FAULT_LAST_FLAG,	/* root's last row without flag 0x0002 */
+	RB_FAULT_EARLY_LAST,	/* flag 0x0002 on the root's first row */
+	RB_FAULT_REF_LEN,	/* root's first child reference 0x28 bytes */
+	RB_FAULT_DUP_CHILD,	/* root's second child = its first child */
+	RB_FAULT_SEPARATOR,	/* root's first separator below its child */
+	RB_FAULT_SKIP_LEVEL,	/* root's first child is a leaf (3 levels) */
+	/* from here on rb_tree() also writes keyed last rows (keyed_last) */
+	RB_FAULT_KEYED,		/* no defect: keyed last rows as Windows */
+	RB_FAULT_LAST_KEY_WRONG,	/* a keyed last row with another key */
+	RB_FAULT_LAST_KEY_RIGHTMOST,	/* a key in a rightmost node's last row */
+};
+
+#define RB_TREE_MAX_ROWS	64
+#define RB_TREE_MAX_VAL		256
+
+/**
+ * struct rb_tree_args - a tree for rb_tree_build()
+ * @bp: layout
+ * @first_lcn: real LCN of the first page; pages follow in build order
+ * @vdelta: added to real LCNs for the LCNs in headers and references
+ *	(0 for a really addressed table; RB_CONT3_VDELTA inside container 3)
+ * @table_id: table ID of every page
+ * @schema: schema ID of the root
+ * @ids: ascending IDs; keys are object-style 16-byte keys
+ * @n: number of IDs
+ * @per_leaf: rows per leaf
+ * @per_inner: children per inner node (at least 2)
+ * @fault: enum rb_fault
+ * @limit_lcn: pages must end below this real LCN (0: the volume end)
+ * @keyed_last: non-rightmost inner nodes end with a last row that carries
+ *	the parent's separator for them, as on Windows volumes (F-BTREE-061)
+ * @val: writes the value of a leaf row and its length; NULL for 8 bytes
+ * @ctx: passed to @val
+ */
+struct rb_tree_args {
+	const struct refs_bparams *bp;
+	u64 first_lcn;
+	u64 vdelta;
+	u64 table_id;
+	u32 schema;
+	const u64 *ids;
+	u32 n;
+	u32 per_leaf;
+	u32 per_inner;
+	int fault;
+	bool keyed_last;
+	u64 limit_lcn;
+	void (*val)(void *ctx, u64 id, u8 *buf, u32 *len);
+	void *ctx;
+};
+
+/**
+ * struct rb_vol_opts - contents of rb_volume_ex()
+ * @nobj: number of objects (rb_obj_ids), 3 by default
+ * @per_leaf: object table rows per leaf; fewer than @nobj gives an object
+ *	table of two or more levels
+ * @nobj2: objects in the second copy of the object table, 0 for @nobj
+ *	(a smaller value makes the copies differ)
+ * @no_globals: leave the other nine global roots pointing nowhere (saves
+ *	room in container 3 for large object tables)
+ * @ns: namespace volume: upcase table objects 0x7 and 0x8 (4 KiB layouts
+ *	need RB_BIG_CLUSTERS clusters)
+ * @uc_fault: defect in upcase object 0x7 (enum rb_uc_fault)
+ * @uc_fault2: defect in upcase object 0x8
+ * @ns_dirs: also the directories of rb_ns_entries() (0x520, 0x600 and
+ *	0x701 to 0x703; needs @nobj of at most 3)
+ * @ns_fault: defect in directory RB_NS_FAULT_DIR (enum rb_ns_fault)
+ * @cont4_flags: the flags word (value +0x14, F-FEAT-027) of container 4
+ *	in both container tables
+ * @csigns: signs of compression to build (REFS_VOL_SIGN_ROOT10: a row in
+ *	global root 10; REFS_VOL_SIGN_COUNT: a nonzero compressed-container
+ *	count in both container table roots), F-FEAT-029
+ */
+struct rb_vol_opts {
+	u32 nobj;
+	u32 per_leaf;
+	u32 nobj2;
+	bool no_globals;
+	bool ns;
+	int uc_fault;
+	int uc_fault2;
+	bool ns_dirs;
+	int ns_fault;
+	unsigned int csigns;
+	u32 cont4_flags;
+};
+
+/**
+ * struct rb_ext - one extent of a builder stream table (F-REC-063 to
+ *	F-REC-067)
+ * @vcn: first cluster of the file covered
+ * @count: number of clusters
+ * @vlcn: virtual LCN of the first cluster (0 for holes markers)
+ * @flags: row flags (0x40, 0x50, 0x60, 0xD0, 0x150)
+ */
+struct rb_ext {
+	u64 vcn;
+	u32 count;
+	u64 vlcn;
+	u16 flags;
+};
+
+/**
+ * struct rb_sum - the summary of a builder stream table (F-REC-057 to
+ *	F-REC-062)
+ * @size: size in bytes
+ * @alloc: allocated size
+ * @vdl: valid data length
+ * @bytes: bytes actually allocated
+ * @flags: summary flags (0x1, and 0x80000000 for sparse files)
+ */
+struct rb_sum {
+	u64 size;
+	u64 alloc;
+	u64 vdl;
+	u64 bytes;
+	u32 flags;
+};
+
+/* Defects of the namespace builder, all in directory Docs */
+#define RB_NS_FAULT_DIR	0x701
+enum rb_ns_fault {
+	RB_NS_OK,
+	RB_NS_NO_OWN,		/* no own record (0x10 row) */
+	RB_NS_TWO_OWN,		/* two own records */
+	RB_NS_BAD_REC,		/* first file's record has a wrong schema */
+	RB_NS_BAD_SUBTYPE,	/* first name row has sub-type 3 */
+	RB_NS_NO_LINKROW,	/* the hard-linked file's 0x40 row is missing */
+	RB_NS_LINK_ON_34,	/* hard links also on 3.4 layouts */
+	RB_NS_CYCLE,		/* Many holds "loop", a reference to the root */
+	RB_NS_CASE_DUP,		/* Case: case duplicates on all, no flag */
+	RB_NS_BAD_ORDER,	/* the first two name rows swapped */
+};
+
+/* The hard-linked file: three names, record in Docs (3.7 and 3.14) */
+#define RB_NS_LINK_FNO	9
+#define RB_NS_LINK_DIR	0x701
+
+#define RB_MAX_OBJ		8
+/* All objects of a volume, with the namespace objects */
+#define RB_MAX_ALLOBJ		(RB_MAX_OBJ + 8)
+extern const u64 rb_obj_ids[RB_MAX_OBJ];
+
+void rb_obj_key(u8 *key, u64 id);
+u64 rb_tree_val(u64 id);
+int rb_tree_build(u8 *vol, const struct rb_tree_args *a, u8 *root_ref,
+		  u32 *npages);
+u32 rb_obj_schema(u64 id);
+bool rb_obj_has_payload(u64 id);
+u8 *rb_volume_ex(const struct refs_bparams *bp, const struct rb_vol_opts *o);
+int rb_volume_ex_dev(const struct refs_bparams *bp,
+		     const struct rb_vol_opts *o, struct refs_dev **out);
+int rb_tree(u8 *vol, const struct refs_bparams *bp, u64 first_lcn,
+	    u64 table_id, u32 schema, const u64 *ids, u32 n, u32 per_leaf,
+	    u32 per_inner, int fault, u8 *root_ref, u32 *npages);
+
+/*
+ * Records: value length written by rb_record() (index root, standard
+ * information, empty index header)
+ */
+#define RB_REC_LEN	(REFS_REC_IHDR_OFF + REFS_IHDR_SIZE)
+
+u32 rb_rec_schema(const struct refs_bparams *bp, bool dir);
+void rb_record(u8 *val, const struct refs_bparams *bp, bool dir,
+	       const struct refs_record *src);
+
+/* Upcase tables (F-NS-023) */
+#define RB_UC_BYTES	131072
+#define RB_UC_ROWS	(2 + (RB_UC_BYTES + 340) / 341)
+
+enum rb_uc_fault {
+	RB_UC_OK,
+	RB_UC_GAP,	/* keys jump from 6 to 8 */
+	RB_UC_TEXT,	/* row 0 holds another text */
+	RB_UC_COUNT,	/* row 1 holds another count */
+	RB_UC_SHORT,	/* the second piece one byte short */
+	RB_UC_EXTRA,	/* one piece too many */
+};
+
+u32 rb_nconts(const struct refs_bparams *bp);
+int rb_tree_rows(u8 *vol, const struct rb_tree_args *a,
+		 const struct rb_row *rows, u32 n, u8 *root_ref, u32 *npages);
+void rb_upcase_map(u16 *map);
+u32 rb_upcase_rows(u8 *keys, struct rb_row *rows, const u8 *tab, u8 *cnt,
+		   int fault, u32 piece);
+
+/* Namespace content (spec 004) */
+#define RB_NS_NAME_MAX	120
+#define RB_NS_MANY	100
+#define RB_NS_MAX	(32 + RB_NS_MANY)
+#define RB_NS_KEY_MAX	(4 + 2 * RB_NS_NAME_MAX)
+#define RB_NS_VAL_MAX	(12 + 2 * RB_NS_NAME_MAX + RB_REC_LEN)
+
+/**
+ * struct rb_nsent - one name of a synthetic namespace
+ * @parent: object ID of the directory that holds the name
+ * @name: UTF-16 code units
+ * @len: number of code units
+ * @file_number: file number (files), 0 for subdirectories
+ * @subdir: object ID of the subdirectory, 0 for files
+ * @attr: stored attributes of the file record
+ * @link_dir: for a name of a hard-linked file, the directory whose 0x40
+ *	row holds its record (F-NS-019); 0 otherwise
+ */
+struct rb_nsent {
+	u64 parent;
+	u16 name[RB_NS_NAME_MAX];
+	u16 len;
+	u64 file_number;
+	u64 subdir;
+	u32 attr;
+	u64 link_dir;
+};
+
+#define RB_NS_NDIRS	5
+extern const u64 rb_ns_dirs[RB_NS_NDIRS];
+bool rb_ns_is_dir(u64 id);
+
+u32 rb_ns_entries(struct rb_nsent *out, const struct refs_bparams *bp,
+		  int fault);
+void rb_ns_record_info(const struct rb_nsent *e, struct refs_record *r);
+
+#endif /* REFS_TEST_BUILD_H */

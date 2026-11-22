@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config REFS_FS
+	tristate "Microsoft ReFS file system support (read-only)"
+	depends on BLOCK
+	select CRC32
+	select CRC64
+	help
+	  Read-only support for Microsoft ReFS 3.x volumes (Windows Server
+	  2019, 2022 and 2025, Windows 11 Dev Drives; ReFS 3.4 to 3.14),
+	  also volumes upgraded from Windows Server 2016. Mounts are always
+	  read-only; nothing is ever written to the device. Data checksums
+	  (integrity streams) are verified; files the driver cannot read
+	  correctly (for example compressed data) fail with an error
+	  instead of returning wrong data.
+
+	  To compile this as a module, choose M here: the module will be
+	  called refs.
+
+	  If unsure, say N.
+
+config REFS_FS_KUNIT_TEST
+	bool "KUnit tests for ReFS" if !KUNIT_ALL_TESTS
+	depends on REFS_FS && KUNIT && (KUNIT=y || REFS_FS=m)
+	default KUNIT_ALL_TESTS
+	help
+	  The KUnit suites of the ReFS core (volume structures, trees,
+	  names, file data, reparse points), built into the refs module or
+	  the kernel. They run when the module loads or at boot.
+
+	  If unsure, say N.
+
+config REFS_FS_FUZZ
+	bool "ReFS: accept checksum mismatches (fuzz testing only, UNSAFE)"
+	depends on REFS_FS && DEBUG_KERNEL
+	default n
+	help
+	  Testing only: checksum mismatches of metadata pages and data are
+	  ignored, so that fuzzed volumes reach the structures behind the
+	  checksums (as the userspace fuzz builds do). Damaged volumes then
+	  return wrong data. Never enable this in a kernel for real use.
+
+	  If unsure, say N.

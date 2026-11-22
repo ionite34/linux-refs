@@ -1,0 +1,50 @@
+# Developing linux-refs
+
+Building, testing and fuzzing from the source tree. For installing, see
+[INSTALL.md](../INSTALL.md); for what the tests cover, see
+[TESTING.md](TESTING.md).
+
+## Make targets and test scripts
+
+| Command | What it does |
+|---|---|
+| `make lib` | Userspace library `userspace/build/librefs.a` (gcc; `CC=clang` works too) |
+| `make tools` | The tools in `userspace/build/` (and the test helper `rb-write`) |
+| `make install` | The four tools (and `refs-fuse` where libfuse 3.10+ is found) and their manual pages below `PREFIX` (default `/usr/local`), `DESTDIR` for staging; `make uninstall` removes exactly those. Run `make tools` as a normal user first |
+| `make test` | KUnit-style unit tests in userspace (24 suites), then the tool tests on synthetic volumes and disk images (`tests/tools/`: refs-info, refs-ls, refs-cat, partitions, refs-extract, refs-fuse mounted as a normal user, install); needs no lab |
+| `make itest` | Integration tests on the cached lab images (`tests/lab/itest.sh`), every image opened without `--offset`: open, values, full walks, lookups against full scans, fallbacks to second copies, `refs-info --check`; the whole tree of `refs-ls -R --json` (attributes, link targets, streams) compared with the image's manifest; every file, named stream and snapshot hashed, integrity files with every checksum verified; every image extracted with `refs-extract` and mounted with `refs-fuse`, each compared with its manifest (`extract-check.py`), and a damaged integrity file reported and removed (and `EIO` through the mount); the same for the images of volumes upgraded in place (`cache/upgrade/`, `cache/upgrade31/`), 4096-byte sectors (`cache/4kn/`) and Windows 11 (`cache/win11/`); volumes not shut down cleanly (`cache/unclean/`) read as their last checkpoint; compressed containers (`cache/compression/`) refused per file, never wrong data; `REFS_FUSE=` selects another `refs-fuse` build; `ITEST_ARGS=--verify-images` also checks every image's SHA256 afterwards (about 4 minutes) |
+| `make itest-large` | The four 10 GiB images in `cache/large/` (3.4, 3.7, 3.14 with 4 KiB and 3.14 with 64 KiB clusters): `refs-info --check`, the whole tree, every file and stream, a full extraction (to `/mnt/vm/linux-refs-extract`, `REFS_EXTRACT_DIR=` to change) and the whole volume through a `refs-fuse` mount, against the manifest |
+| `make -C userspace fuse-asan` | `refs-fuse` with ASan and UBSan; `REFS_FUSE=userspace/build/refs-fuse-asan make itest` runs the lab mount pass with it |
+| `tests/podman/fuse310-test.sh` | Builds the tools and `refs-fuse` against libfuse 3.10 (the oldest supported) in a cached Ubuntu 22.04 podman image and runs the `refs-fuse` test there |
+| `make kmod` | Kernel module `fs/refs/refs.ko` against the running kernel (`KDIR=` for another kernel tree) |
+| `make ktest` | Module with the KUnit tests built in; needs a kernel with `CONFIG_KUNIT=y` |
+| `scripts/kunit-host.sh <key> <cert>` | As root: sign a copy of the test module, load it, collect the KUnit result (`ktest-results.ktap`), unload it |
+| `tests/kernel/build-kernel.sh VER [builtin\|module\|kasan\|fuzz]` | A minimal test kernel (tinyconfig plus `tests/kernel/config/`, SMP through ACPI so the 4 vCPUs are really used) from a signature-checked kernel.org tarball, with `fs/refs` integrated, in `/mnt/vm/linux-refs-kernels/`; `fuzz` is the KASAN kernel with `CONFIG_REFS_FS_FUZZ` (checksum mismatches of metadata pages accepted, testing only); a requested option missing from the final configuration is an error |
+| `tests/kernel/lab-pass.sh BZIMAGE [a b c d e f]` | Every lab image through that kernel in QEMU (static init, no busybox): every file's SHA-256, holes, link targets, inode numbers and times against the manifests, the refusals, the damaged copies, 48 fault-injected volumes; `REFS_MODULE=` for the module variant, `REFS_APPEND=panic_on_warn=1` for KASAN. Holds `/run/user/$UID/linux-refs-vm.lock` per VM (never beside a VirtualBox lab VM) |
+| `tests/kernel/campaign.sh [--corpus] [--count N] [--seed S] [--chunks A-B] [--vms N] BZIMAGE DIR` | Damaged volumes through the kernel driver: the `fuzz_open` corpus as disk images (`userspace/build/fuzz-image`) and seeded mutations of builder and lab volumes (`fuzz/mutate.py BASE SEED OUT`: VBR, page headers and bodies; the same seed gives the same image), 24 per VM boot, mounted, walked and read in full; only an oops, a sanitizer report, a hang or a write counts. A chunk with a finding keeps its images, seeds and logs; resumable |
+| `scripts/release-gate.sh [options] checks\|segment N\|all\|status` | The 1.0 release gate (spec 010): `checks` (quality, tests, the facts check, every test kernel built, lab passes on every kernel, the modules and KASAN), `segment 1` to `4` (a quarter of the kernel campaign on the KASAN and the fuzz kernel beside the userspace harnesses), `all` back to back; reports in `/mnt/vm/linux-refs-gate/<commit>/`, valid only on a clean, committed tree |
+| `make quality` | `checkpatch.pl --strict`, kernel-doc, SPDX, the manual pages (`man --warnings`, mandoc), and sparse when installed (sparse builds the test module, so `refs.ko` is the test module afterwards) |
+| `make fuzz` | All libFuzzer harnesses with ASan and UBSan (clang), `FUZZ_TIME` seconds each (default 10), from the seeds in `fuzz/corpus/` (`fuzz/make-seeds.sh` writes them) |
+| `make fuzz-cov FUZZ_COV=fuzz_open` | Line coverage of the core (and the partition scanner) reached by a harness's corpus (`FUZZ_CORPUS=` to choose the corpus) |
+| `make clean` | Remove build output |
+
+Fuzzing by hand: the harnesses are in `userspace/build/fuzz_*` after `make
+fuzz`; for long runs start them at low priority, for example `nice -n 19
+ionice -c3 taskset -c 12-19 ./fuzz_open -max_total_time=1800 -jobs=5
+-workers=5 corpus fuzz/corpus/fuzz_open` (the E-cores of the development
+machine; at most 8 workers in total). Fuzz builds define `REFS_FUZZING`,
+which makes checksum mismatches non-fatal so mutated inputs reach the
+parsers; it is never set for the tools or a kernel for real use (the
+gate checks that `CONFIG_REFS_FS_FUZZ` is off in every release
+configuration).
+
+Source layout: `fs/refs/` holds the shared core and the kernel glue, laid out
+so it can be copied into a kernel tree as `fs/refs/` (`fs/refs/tests/`: the
+KUnit suites and the test-only volume builder and overlay device);
+`userspace/` holds the userspace back end, the partition scanner and shared
+tool code, the KUnit-compatible test runner, the tools, the FUSE driver
+(`userspace/fuse/`) and the lab test suite; `man/` the manual pages; `fuzz/` the fuzz harnesses and seeds;
+`tests/lab/` the Windows test-image lab (see its README) and the
+integration test scripts; `tests/tools/` the tool tests and the disk-image
+helper `mkdisk.py`; `tests/podman/` the libfuse 3.10 build check.
+

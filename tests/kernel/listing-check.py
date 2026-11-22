@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""listing-check.py - the tree a kernel test VM listed (tests/kernel/init.c)
+against the image's manifest (spec 008 T007): every path, the type
+(symlinks and junctions are symlinks), file sizes, link counts, hard
+links as one inode, the last-write time as mtime and the creation time
+as the birth time; every file's SHA-256, holes (SEEK_DATA/SEEK_HOLE)
+that read as zeros, and link targets on drive D (T008); nothing extra.
+The manifest's excluded top-level folders are skipped. Spec 009: every
+named stream in the stream folder (size and SHA-256; a directory's own
+under ":"), nothing else there, and per entry the listed xattrs
+(user.<stream> up to 64 KiB, with their SHA-256) and the three attribute
+xattrs against the attributes Windows reported.
+
+--refused N|any: exactly N (or any number of) files may be refused as not
+supported (EOPNOTSUPP, compressed data); without it none may.
+--damaged PATH: that file must fail with EIO; every other file reads.
+--extra-hashes META: files the manifest lacks but META's "extra_hashes"
+names (path: SHA-256; the capped 3.5 image, F-V3X-014) must be listed
+with that content; their folders are accepted too.
+
+usage: listing-check.py --disk imgN [--refused N|any] [--damaged PATH]
+                        [--extra-hashes META] MANIFEST LISTING
+Exit status: 0 equal, 1 differences (printed), 2 usage.
+"""
+import argparse
+import errno
+import hashlib
+import json
+import re
+import struct
+import sys
+
+FILETIME_UNIX = 116444736000000000
+DRIVE = "D"                     # init.c mounts with driveletter=D
+SDIR = ".refs-streams"          # the stream folder (spec 009)
+XATTR_MAX = 65536
+
+
+def want_target(path, sub, relative):
+    """The link target (spec 007 FR-013), as tests/lab/extract-check.py"""
+    if relative:
+        return sub.replace("\\", "/")
+    m = re.match(r"^\\\?\?\\([A-Za-z]):(\\(.*))?$", sub)
+    if m and m.group(1).upper() == DRIVE:
+        rest = (m.group(3) or "").replace("\\", "/")
+        return "../" * path.count("/") + (rest or ".")
+    return sub
+
+
+def ft_ts(ft):
+    """FILETIME as [seconds, nanoseconds] (floor), as the VM lists them"""
+    s, ns = divmod((ft - FILETIME_UNIX) * 100, 1000000000)
+    return [s, ns]
+
+
+def normalize(entries):
+    """Type "reparse" (reparse points other than links) as file or dir"""
+    for e in entries:
+        if e["type"] == "reparse":
+            kind = e.get("reparse_kind") or \
+                ("dir" if "directory" in (e.get("attributes") or []) else "file")
+            e["type"] = "dir" if kind == "dir" else "file"
+            e["raw_reparse"] = e.get("reparse_buffer")
+    return entries
+
+
+def mapping(want, got, sgot, excl, diff, skip=frozenset()):
+    """Spec 009: the stream folder and the xattrs; returns the stream count.
+    Paths in @skip (files the manifest lacks, --extra-hashes) and below
+    are not compared in the stream folder."""
+    want_files, want_dirs, n = {}, {""}, 0
+    for p, w in want.items():
+        streams = [s for s in w.get("streams") or []
+                   if s.get("type") != "$SNAPSHOT"]
+        if w["type"] == "dir":
+            want_dirs.add(p)
+        if streams:
+            want_dirs.add(p + ("/:" if w["type"] == "dir" else ""))
+        for s in streams:
+            want_files[f"{p}/{':/' if w['type'] == 'dir' else ''}{s['name']}"] = s
+        g = got.get(p)
+        if not g or "xattrs" not in g or w["type"] in ("symlink", "junction"):
+            continue
+        wx = {"user." + s["name"]: s for s in streams if s["size"] <= XATTR_MAX}
+        gx = dict(g["xattrs"])
+        if w.get("raw_reparse") is not None:
+            raw = hashlib.sha256(bytes.fromhex(w["raw_reparse"])).hexdigest()
+            if gx.pop("system.refs_reparse", None) != raw:
+                diff("reparse data", p, "raw buffer differs or missing")
+        if set(gx) != set(wx):
+            diff("listxattr", p, f"missing {sorted(set(wx) - set(gx))}, "
+                 f"extra {sorted(set(gx) - set(wx))}")
+        for k, s in wx.items():
+            if k in gx and s.get("sha256") and gx[k] != s["sha256"]:
+                diff("xattr content", f"{p} {k}", "SHA-256 differs")
+        attr = w.get("attributes_raw")
+        if attr is not None:
+            exp = [f"{attr & 0xFF:02x}", struct.pack("<I", attr).hex(),
+                   struct.pack(">I", attr).hex()]
+            if g.get("attrib") != exp:
+                diff("attributes", p, f"want {exp}, got {g.get('attrib')}")
+    for rel, s in sorted(want_files.items()):
+        g = sgot.get(rel)
+        if not g or g["type"] != "f":
+            diff("stream", rel, "not in the stream folder")
+        elif g["size"] != s["size"]:
+            diff("stream size", rel, f"want {s['size']}, got {g['size']}")
+        elif s.get("sha256") and g.get("sha256") != s["sha256"]:
+            diff("stream content", rel, "SHA-256 differs")
+        else:
+            n += 1
+    for rel, g in sorted(sgot.items()):
+        if rel.split("/")[0] in excl:
+            continue
+        parts = rel.split("/")
+        if any("/".join(parts[:i]) in skip for i in range(1, len(parts) + 1)):
+            continue
+        if g["type"] == "d" and rel not in want_dirs:
+            diff("folder extra", rel, "folder not expected")
+        elif g["type"] != "d" and rel not in want_files:
+            diff("folder extra", rel, "not a stream of the manifest")
+    return n
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--disk", required=True)
+    ap.add_argument("--refused")
+    ap.add_argument("--damaged")
+    ap.add_argument("--extra-hashes")
+    ap.add_argument("--nocsum", action="store_true")
+    ap.add_argument("manifest")
+    ap.add_argument("listing")
+    a = ap.parse_args()
+    man = json.load(open(a.manifest, encoding="utf-8-sig"))
+    excl = set(man.get("excluded", []))
+    want = {e["path"]: e for e in normalize(man["entries"])
+            if e["path"].split("/")[0] not in excl}
+    got = {}
+    ended = False
+    for line in open(a.listing, encoding="utf-8", errors="replace"):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("end"):
+            ended = True
+        if r.get("disk") == a.disk and r["path"].split("/")[0] not in excl:
+            got[r["path"]] = r
+    sgot = {p[len(SDIR) + 1:]: r for p, r in got.items()
+            if p.startswith(SDIR + "/")}
+    got = {p: r for p, r in got.items()
+           if p != SDIR and not p.startswith(SDIR + "/")}
+    diffs = {}
+
+    def diff(kind, path, msg):
+        diffs.setdefault(kind, []).append(f"{path}: {msg}")
+
+    if not ended:
+        diff("listing", "-", "incomplete (no end marker)")
+    groups = {}
+    owner = {}                  # inode number -> the file it stands for
+    refused = sparse = 0
+    for p, w in sorted(want.items()):
+        g = got.get(p)
+        if not g:
+            diff("missing", p, "not listed")
+            continue
+        if "error" in g:
+            diff("error", p, f"errno {g['error']}")
+            continue
+        t = {"dir": "d", "file": "f", "symlink": "l", "junction": "l"}[w["type"]]
+        who = w.get("hardlink_group") or p
+        if not g["ino"]:
+            diff("ino", p, "inode number 0")
+        elif owner.setdefault(g["ino"], who) != who:
+            diff("ino", p, f"inode {g['ino']} also used by {owner[g['ino']]}")
+        if g["type"] != t:
+            diff("type", p, f"want {t}, got {g['type']}")
+            continue
+        if t == "f":
+            if g["size"] != w["size"]:
+                diff("size", p, f"want {w['size']}, got {g['size']}")
+            if g["nlink"] != w["link_count"]:
+                diff("nlink", p, f"want {w['link_count']}, got {g['nlink']}")
+            if w.get("hardlink_group"):
+                groups.setdefault(w["hardlink_group"], set()).add(g["ino"])
+            err = g.get("read_errno")
+            if p == a.damaged and a.nocsum:     # spec 009: read as stored
+                if err is not None:
+                    diff("nocsum", p, f"errno {err}")
+                elif g.get("sha256") == w.get("sha256"):
+                    diff("nocsum", p, "reads like the undamaged file")
+            elif p == a.damaged:
+                if err != errno.EIO:
+                    diff("damaged", p, f"want EIO, got {err or 'no error'}")
+            elif err == errno.EOPNOTSUPP and a.refused is not None:
+                refused += 1
+            elif err is not None:
+                diff("read", p, f"errno {err}")
+            elif w.get("sha256") and g.get("sha256") != w["sha256"]:
+                diff("content", p, "SHA-256 differs")
+            if "seek_errno" in g:
+                diff("seek", p, f"SEEK_DATA/SEEK_HOLE errno {g['seek_errno']}")
+            if g.get("hole_nonzero"):
+                diff("hole", p, "a hole does not read as zeros")
+            sparse += g.get("hole_bytes", 0) > 0
+        if t == "l":
+            tw = want_target(p, w["link_substitute"], w.get("link_relative"))
+            if "link_errno" in g:
+                diff("link", p, f"errno {g['link_errno']}")
+            elif g.get("target") != tw:
+                diff("target", p, f"want {tw!r}, got {g.get('target')!r}")
+            elif g["size"] != len(tw.encode()):
+                diff("link size", p, f"want {len(tw.encode())}, got {g['size']}")
+        lw = w["times"]["last_write"]
+        if t != "l" and lw is not None and g["mtime"] != ft_ts(lw):
+            diff("mtime", p, f"want {ft_ts(lw)}, got {g['mtime']}")
+        cr = w["times"]["creation"]
+        if t != "l" and cr is not None and (not g["has_btime"] or
+                                           g["btime"] != ft_ts(cr)):
+            diff("btime", p, f"want {ft_ts(cr)}, got {g['btime']}")
+    for gname, inos in sorted(groups.items()):
+        if len(inos) != 1:
+            diff("hard link", gname, f"{len(inos)} inodes")
+    extra = {}
+    if a.extra_hashes:
+        extra = json.load(open(a.extra_hashes,
+                               encoding="utf-8-sig"))["extra_hashes"]
+    folders = {"/".join(p.split("/")[:i]) for p in extra
+               for i in range(1, p.count("/") + 1)}
+    for p, h in sorted(extra.items()):
+        g = got.get(p)
+        if not g or g.get("type") != "f" or g.get("sha256") != h:
+            diff("extra file", p, "missing or another content")
+    nstreams = mapping(want, got, sgot, excl, diff, set(extra) | folders)
+    for p in sorted(set(got) - set(want) - set(extra) - folders):
+        diff("extra", p, "not in the manifest")
+    if a.damaged and a.damaged not in want:
+        diff("damaged", a.damaged, "not in the manifest")
+    if a.refused not in (None, "any") and refused != int(a.refused):
+        diff("refused", "-", f"{refused} files refused, want {a.refused}")
+    if not diffs:
+        extra = f", {refused} refused" if a.refused is not None else ""
+        extra += (f", {a.damaged} read with nocsum" if a.nocsum else
+                  f", {a.damaged} EIO") if a.damaged else ""
+        print(f"{len(want)} entries equal ({sparse} files with holes, "
+              f"{nstreams} streams{extra})")
+        return 0
+    for kind, lines in sorted(diffs.items()):
+        print(f"{len(lines)} x {kind}")
+        for line in lines[:3]:
+            print(f"    {line}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

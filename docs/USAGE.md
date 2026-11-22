@@ -1,0 +1,145 @@
+# Using linux-refs
+
+How to use the tools, the FUSE driver and the kernel driver once they are
+installed ([INSTALL.md](../INSTALL.md)). Every tool and `refs-fuse` also
+has a manual page (`man refs-ls`, or `man -l man/refs-ls.1` in the source
+tree).
+
+## The tools
+
+The tools read volumes and disk images directly, without mounting and
+without root:
+
+| Tool | What it does |
+|---|---|
+| `refs-info` | Version, geometry, checkpoints and table roots; `--check` walks and verifies all metadata |
+| `refs-ls` | Lists directories, with `-l` attributes, link targets and named streams, `-R`, `--json` |
+| `refs-cat` | Writes a file, named stream or snapshot to stdout, or its SHA-256 |
+| `refs-extract` | Copies files or whole trees out of a volume: data, holes, times, hard links, links, named streams |
+
+```
+refs-info disk.vhd
+refs-ls -l disk.vhd /Users
+refs-cat disk.vhd /Users/report.txt > report.txt
+refs-extract disk.vhd / ./restore
+```
+
+## Mounting with refs-fuse
+
+```
+mkdir ~/refs
+refs-fuse -o driveletter=D vm-disk.vhd ~/refs
+ls -la ~/refs
+fusermount3 -u ~/refs
+```
+
+The volume mounts read-only as a normal user (libfuse 3.10 or later; built
+only where `pkg-config fuse3` finds it). `ls`, `cp`, `rsync`, `tar` and
+`find` work on it: names as stored with Windows' case rules, sizes, times
+(the creation time as the birth time with libfuse 3.18+), hard links as
+one inode, symlinks and junctions as symlinks (absolute targets on the
+`driveletter=` drive point into the mount), sparse files with their holes.
+Owner and modes come from `uid=`, `gid=`, `umask=`, `fmask=`, `dmask=`;
+`partition=` and `offset=` choose the volume as in the tools. Named
+streams and Windows attributes: see "Streams and Windows attributes"
+below. A file that cannot be
+read correctly fails with `EIO` or `EOPNOTSUPP` for that file only; every
+change fails with `EROFS`. `mount -t fuse.refs-fuse` and fstab entries
+work too (see `man refs-fuse`).
+
+## Mounting with the kernel driver
+
+```
+modprobe refs                  # as root, once the module is installed
+mount -t refs -o ro,driveletter=D /dev/sdb2 /mnt/refs
+ls -la /mnt/refs
+umount /mnt/refs
+```
+
+Kernels 6.18 and later (tested: the whole lab on 6.18.64, 7.0.14 and 7.3.5
+in 4-CPU test VMs, built in and as a module, and under KASAN and UBSAN; a
+build check and part of the lab on 6.18.0; the KUnit suites on a 6.18.63
+host; see [TESTING.md](TESTING.md)), as a module or built in (`scripts/kernel-integrate.sh
+TREE` adds `fs/refs` to a kernel tree; `CONFIG_REFS_FS`). Every mount is
+read-only: a `rw` mount or a remount to `rw` is refused, and nothing is
+ever written to the device. Options: `uid=`, `gid=`, `umask=`, `fmask=`,
+`dmask=` (owner and modes), `driveletter=X` (absolute link targets on that
+drive point into the mount), `force_version` (try a 3.x version outside 3.4
+to 3.14; logged), `streams=`, `streamdir=` and `nocsum` (below). What `ls`, `cp`, `rsync`, `tar` and `find` see is the
+same as through `refs-fuse`: names with Windows' case rules, sizes, times
+with the creation time as the birth time (`statx`), hard links as one
+inode, symlinks and junctions, sparse files with `SEEK_DATA`/`SEEK_HOLE`.
+A file that cannot be read correctly fails with `EIO` or `EOPNOTSUPP` for
+that file only, with a rate-limited kernel log line naming it. For an
+image file, use a loop device (`losetup -rP`) or `qemu-nbd --read-only`.
+
+## Streams and Windows attributes
+
+Both drivers show the same. Every named stream (alternate data
+stream) is a read-only file in the hidden folder `.refs-streams` at the
+root, which mirrors the directory tree: a file's streams are in
+`.refs-streams/<path>/`, a directory's own in `.refs-streams/<path>/:/`
+(Windows names never hold a colon), so `cp -a`, `rsync` and `tar` copy them
+too. Streams up to 64 KiB are also
+xattrs `user.<stream>`. The Windows attributes are `system.dos_attrib`,
+`system.ntfs_attrib` and `system.ntfs_attrib_be`, as ntfs3 offers them
+(not listed by `listxattr`); a reparse point other than a link (an AF_UNIX
+socket, a cloud placeholder, a third-party tag) shows as a plain file or
+directory with its raw data in `system.refs_reparse`. Options:
+`streams=folder|xattr|none` (default `folder`: the folder and the xattrs),
+`streamdir=NAME` (another folder name; the folder is also hidden when the
+volume has a real top-level entry of that name), and `nocsum` (recovery:
+data checksums are not verified, damaged units read as stored; metadata
+is always checked; logged). `refs-extract --streams` writes the same
+layout. Stream snapshots are not shown.
+
+## Images and partitions
+
+All tools take the same `IMAGE`: a partition (block device or image), a raw
+disk image, a whole disk, or a fixed VHD, with a GPT or MBR partition
+table and 512- or 4096-byte sectors. The ReFS partition is found by itself
+(by its boot record, never by the partition type); with none or several the
+tool stops and lists them. `--partitions` lists the partitions, `--partition
+N` picks one, `--offset BYTES` gives the start by hand. VHDX, qcow2 and
+dynamic VHD images are exposed read-only first:
+
+```
+modprobe nbd
+qemu-nbd --read-only --connect=/dev/nbd0 disk.vhdx
+refs-ls -l /dev/nbd0
+qemu-nbd --disconnect /dev/nbd0
+```
+
+All tools take `--help` and `--version` and exit with 0 (done), 1 (something
+was not found, read or copied; reported on stderr) or 2 (cannot start).
+Nothing is ever written to `IMAGE`.
+
+## refs-extract
+
+```
+refs-extract [--streams] [--driveletter X] [--force] [--keep-partial]
+             [--json] IMAGE PATH DEST
+```
+
+Copies the file or tree at `PATH` into `DEST`, which stands for the volume
+root (`PATH` is created at `DEST/PATH`; `/` copies the whole volume). Data
+is read and checked as by `refs-cat`, holes stay holes, last-write and
+last-access times are set, hard links are recreated, symlinks and junctions
+become Linux symlinks (absolute targets on the `--driveletter` drive point
+into `DEST`), and with `--streams` named streams go to
+`DEST/.refs-streams/<path>/<stream>`. A file that cannot be read is removed
+(or kept as `NAME.partial`) and reported; the rest is copied. Nothing is
+written outside `DEST`, and no symlink inside `DEST` is followed. A whole
+10 GiB lab volume extracts in about 4 s.
+
+## refs-ls -l
+
+```
+file        5000 2022-04-03T09:20:58.5818688Z A      - links=3 id=...0003 hl-a.bin
+dir            0 2020-07-28T04:38:42.7932720Z L      - links=1 id=...0000 dir-rel -> ..\deep
+```
+
+Attributes as letters (R H S A T O I X P U F L E, see the manual page), `s`
+for named streams or snapshots, the link count, the file ID, and for links
+the target as Windows stores it.
+

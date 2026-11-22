@@ -1,0 +1,80 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * refs_stream.h - reading file data: the unnamed data stream, named streams
+ * and snapshots (spec 005 FR-020 to FR-073).
+ */
+#ifndef REFS_STREAM_H
+#define REFS_STREAM_H
+
+#include "refs_attr.h"
+
+enum refs_stream_kind {
+	REFS_S_DATA,		/* the unnamed data stream (live data) */
+	REFS_S_NAMED,		/* a named stream (F-STRM-002) */
+	REFS_S_SNAPSHOT,	/* a stream snapshot (F-FEAT-016) */
+};
+
+/**
+ * struct refs_stream_info - what refs_stream_stat() reports
+ * @size: size in bytes
+ * @alloc_size: allocated size
+ * @vdl: valid data length
+ * @resident: the data is held in the record
+ * @sparse: the summary's sparse flag (F-REC-057)
+ * @checksummed: some extent carries data checksums (F-FEAT-003)
+ * @layers: delta layers read for it (1 without snapshots)
+ */
+struct refs_stream_info {
+	u64 size;
+	u64 alloc_size;
+	u64 vdl;
+	bool resident;
+	bool sparse;
+	bool checksummed;
+	u32 layers;
+};
+
+/**
+ * struct refs_stream_ent - one named stream or snapshot (FR-071)
+ * @name: its name, UTF-16LE as stored; valid only during the callback
+ * @name_len: length in code units
+ * @snapshot: a stream snapshot (F-FEAT-016), not a named stream
+ * @resident: the data is held in the record
+ * @size: size in bytes
+ * @snap_elem: the snapshot's layer
+ * @snap_time: the snapshot's FILETIME
+ */
+struct refs_stream_ent {
+	const u8 *name;
+	u16 name_len;
+	bool snapshot;
+	bool resident;
+	u64 size;
+	u64 snap_elem;
+	u64 snap_time;
+};
+
+typedef int (*refs_stream_fn)(void *ctx, const struct refs_stream_ent *se);
+
+struct refs_stream;
+
+int refs_stream_open_rec(struct refs_volume *vol,
+			 const struct refs_recval *rv,
+			 enum refs_stream_kind kind, const u8 *name,
+			 u16 name_len, struct refs_stream **out);
+int refs_stream_open(struct refs_ns *ns, const struct refs_entry *e,
+		     enum refs_stream_kind kind, const u8 *name, u16 name_len,
+		     struct refs_stream **out);
+void refs_stream_close(struct refs_stream *s);
+void refs_stream_stat(const struct refs_stream *s,
+		      struct refs_stream_info *info);
+int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
+		     u32 *done);
+int refs_stream_map(struct refs_stream *s, u64 off, u64 *start, u64 *len,
+		    bool *mapped);
+int refs_stream_list_rec(struct refs_volume *vol, const struct refs_recval *rv,
+			 refs_stream_fn fn, void *ctx);
+int refs_stream_list(struct refs_ns *ns, const struct refs_entry *e,
+		     refs_stream_fn fn, void *ctx);
+
+#endif /* REFS_STREAM_H */

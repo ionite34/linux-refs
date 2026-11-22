@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs-info - show the identity, geometry, checkpoint state and tables of
+ * a ReFS volume, and optionally verify every reachable tree (spec 003
+ * FR-080, FR-081, FR-014). Read-only: the image or device is opened for
+ * reading only.
+ *
+ * Usage: refs-info [--check] [--json] [--force-version] [--offset BYTES |
+ *                  --partition N] IMAGE
+ * Exit status: 0 success (with --check: no failures), 1 --check found
+ * failures, 2 the volume cannot be opened or the arguments are wrong.
+ */
+#include <getopt.h>
+#include <inttypes.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "refs_crc.h"
+#include "refs_le.h"
+#include "refs_obj.h"
+#include "refs_tool.h"
+#include "refs_user.h"
+#include "refs_util.h"
+
+/* Result of walking one tree */
+struct walk {
+	u64 pages;
+	u64 rows;
+	u64 hash;	/* CRC-64 over all keys and values in order */
+	int err;
+	u32 schema;
+	bool cont;	/* container table: status bits left out of the hash */
+};
+
+/*
+ * Status bits of container rows that the 3.14 driver rewrites in one copy
+ * of the container table at mount (F-CONT-015); not compression (0x2) or
+ * compaction (0x8, F-FEAT-027)
+ */
+#define CONT_STATUS_BITS	0x6000
+
+/* Per global root, objects, copies, VBR copy */
+struct check {
+	struct walk root[REFS_CKPT_ROOT_COUNT];
+	u64 objects;
+	u64 obj_pages;
+	u64 obj_rows;
+	u64 obj_failures;
+	u64 first_bad_obj;
+	int first_bad_err;
+	bool pair_same[3];
+	bool backup_vbr_same;
+	bool backup_vbr_upgraded;
+	int backup_vbr_err;
+	int failures;
+	int warnings;
+};
+
+static bool backup_of_upgrade(const u8 *a, const u8 *b, u16 len);
+
+/* Pairs of redundant tables (F-CKPT-043) */
+static const int pairs[3][2] = { { 0, 5 }, { 3, 9 }, { 7, 8 } };
+
+/* ---------- output: text or JSON with the same values ---------- */
+
+static bool json;
+static int jdepth;
+static bool jfirst[16];
+
+static void jsep(void)
+{
+	if (!jfirst[jdepth])
+		putchar(',');
+	jfirst[jdepth] = false;
+}
+
+static void jkey(const char *k)
+{
+	jsep();
+	if (k)
+		printf("\"%s\":", k);
+}
+
+static void jopen(const char *k, char c)
+{
+	jkey(k);
+	putchar(c);
+	jfirst[++jdepth] = true;
+}
+
+static void jclose(char c)
+{
+	jdepth--;
+	putchar(c);
+}
+
+static void jnum(const char *k, u64 v)
+{
+	jkey(k);
+	printf("%" PRIu64, v);
+}
+
+static void jint(const char *k, int v)
+{
+	jkey(k);
+	printf("%d", v);
+}
+
+static void jbool(const char *k, bool v)
+{
+	jkey(k);
+	fputs(v ? "true" : "false", stdout);
+}
+
+__printf(2, 3)
+static void jstr(const char *k, const char *fmt, ...)
+{
+	va_list ap;
+
+	jkey(k);
+	putchar('"');
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	putchar('"');
+}
+
+static const char *copy_name(int copy)
+{
+	static const char *const names[] = { "primary", "backup 1", "backup 2" };
+
+	return copy >= 0 && copy < 3 ? names[copy] : "?";
+}
+
+static void guid_str(const u8 *g, char *out)
+{
+	sprintf(out, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		refs_le32(g), refs_le16(g + 4), refs_le16(g + 6), g[8], g[9],
+		g[10], g[11], g[12], g[13], g[14], g[15]);
+}
+
+/* ---------- walking ---------- */
+
+static int hash_row(void *ctx, const struct refs_row *row)
+{
+	struct walk *w = ctx;
+	u8 len[6];
+
+	len[0] = row->key_len;
+	len[1] = row->key_len >> 8;
+	len[2] = row->val_len;
+	len[3] = row->val_len >> 8;
+	len[4] = row->val_len >> 16;
+	len[5] = row->val_len >> 24;
+	w->hash = refs_crc64_update(w->hash, len, sizeof(len));
+	w->hash = refs_crc64_update(w->hash, row->key, row->key_len);
+	if (w->cont && row->val_len >= REFS_CONT_FLAGS_OFF + 4 &&
+	    row->val_len <= 0x400) {
+		u8 v[0x400];
+		u32 f;
+
+		memcpy(v, row->val, row->val_len);
+		f = refs_le32(v + REFS_CONT_FLAGS_OFF) & ~CONT_STATUS_BITS;
+		v[REFS_CONT_FLAGS_OFF] = f;
+		v[REFS_CONT_FLAGS_OFF + 1] = f >> 8;
+		v[REFS_CONT_FLAGS_OFF + 2] = f >> 16;
+		v[REFS_CONT_FLAGS_OFF + 3] = f >> 24;
+		w->hash = refs_crc64_update(w->hash, v, row->val_len);
+		return 0;
+	}
+	w->hash = refs_crc64_update(w->hash, row->val, row->val_len);
+	return 0;
+}
+
+static refs_key_cmp root_cmp(int i)
+{
+	if (i == REFS_ROOT_OBJECT || i == REFS_ROOT_OBJECT2)
+		return refs_cmp_obj_key;
+	if (i == REFS_ROOT_CONTAINER || i == REFS_ROOT_CONTAINER2)
+		return refs_cmp_u64_pair;
+	return NULL;
+}
+
+/*
+ * @slack: the root's row count may be one above the leaf rows: global
+ * root 11 on volumes formatted by Server 2016 (F-V31-014, F-BTREE-024)
+ */
+static void walk_tree(struct refs_volume *vol, const struct refs_pageref *root,
+		      u64 table_id, bool real, refs_key_cmp cmp, bool slack,
+		      struct walk *w)
+{
+	struct refs_tree t = { .pc = &vol->pc, .cmap = real ? NULL : &vol->cmap,
+			       .root = root, .table_id = table_id, .cmp = cmp,
+			       .rows_slack = slack };
+	struct refs_tree_info info = {};
+
+	w->hash = ~0ULL;
+	w->cont = table_id == REFS_TID_CONTAINER ||
+		  table_id == REFS_TID_CONTAINER2;
+	w->err = refs_tree_iter(&t, hash_row, w, &info);
+	w->pages = info.pages;
+	w->rows = info.rows;
+	w->schema = info.schema;
+}
+
+struct objwalk {
+	struct refs_volume *vol;
+	struct check *c;
+};
+
+static int walk_object(void *ctx, const struct refs_object *o)
+{
+	struct objwalk *ow = ctx;
+	struct walk w = {};
+
+	ow->c->objects++;
+	walk_tree(ow->vol, &o->root, o->id, false, NULL, false, &w);
+	ow->c->obj_pages += w.pages;
+	ow->c->obj_rows += w.rows;
+	if (w.err) {
+		if (!ow->c->obj_failures++) {
+			ow->c->first_bad_obj = o->id;
+			ow->c->first_bad_err = w.err;
+		}
+	}
+	return 0;
+}
+
+static void run_check(struct refs_volume *vol, struct check *c)
+{
+	struct objwalk ow = { vol, c };
+	u8 a[REFS_VBR_SECTOR_SIZE], b[REFS_VBR_SECTOR_SIZE];
+	int i, ret;
+
+	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+		const struct refs_global_root *g = &refs_global_roots[i];
+		struct walk *w = &c->root[i];
+
+		walk_tree(vol, &vol->ck.roots[i], g->table_id, g->real,
+			  root_cmp(i), i == REFS_ROOT_INTEGRITY, w);
+		if (!w->err && w->schema != g->schema)
+			w->err = -REFS_EFSCORRUPTED;
+		if (w->err)
+			c->failures++;
+	}
+	for (i = 0; i < 3; i++) {
+		const struct walk *x = &c->root[pairs[i][0]];
+		const struct walk *y = &c->root[pairs[i][1]];
+
+		c->pair_same[i] = !x->err && !y->err && x->rows == y->rows &&
+				  x->hash == y->hash;
+		if (!x->err && !y->err && !c->pair_same[i])
+			c->warnings++;
+	}
+
+	ret = refs_obj_iter(vol, walk_object, &ow);
+	if (ret)
+		c->failures++;
+	c->failures += c->obj_failures;
+
+	/* backup VBR in the volume's last sector (F-VBR-026, FR-014) */
+	c->backup_vbr_err = refs_dev_read(vol->dev, 0, a, sizeof(a));
+	if (!c->backup_vbr_err)
+		c->backup_vbr_err = refs_dev_read(vol->dev,
+						  (vol->vbr.sectors - 1) *
+						  vol->vbr.sector_size, b, sizeof(b));
+	c->backup_vbr_same = !c->backup_vbr_err && !memcmp(a, b, sizeof(a));
+	c->backup_vbr_upgraded = !c->backup_vbr_same && !c->backup_vbr_err &&
+				 backup_of_upgrade(a, b, vol->vbr.vbr_len);
+	if (!c->backup_vbr_same && !c->backup_vbr_upgraded)
+		c->warnings++;
+}
+
+/*
+ * After an in-place upgrade Windows does not update the backup VBR: it
+ * keeps the old version and flag 0x80 ("upgrade pending") with its own
+ * valid checksum (F-VBR-026, F-VBR-030, F-VBR-031). True when @b differs
+ * from the primary @a exactly that way and nowhere else.
+ */
+static bool backup_of_upgrade(const u8 *a, const u8 *b, u16 len)
+{
+	u32 fa = refs_le32(a + REFS_VBR_FLAGS_OFF);
+	u32 fb = refs_le32(b + REFS_VBR_FLAGS_OFF);
+	u32 i;
+
+	if (len < REFS_VBR_MIN_LEN || len > REFS_VBR_SECTOR_SIZE ||
+	    refs_vbr_checksum(b, len) != refs_le16(b + REFS_VBR_CSUM_OFF) ||
+	    b[REFS_VBR_MAJOR_OFF] != a[REFS_VBR_MAJOR_OFF] ||
+	    b[REFS_VBR_MINOR_OFF] >= a[REFS_VBR_MINOR_OFF] ||
+	    !(fb & 0x80) || (fb & ~0x80U) != (fa & ~0x80U))
+		return false;
+	for (i = 0; i < REFS_VBR_SECTOR_SIZE; i++) {
+		bool known = (i >= REFS_VBR_CSUM_OFF && i < REFS_VBR_CSUM_OFF + 2) ||
+			     i == REFS_VBR_MINOR_OFF ||
+			     (i >= REFS_VBR_FLAGS_OFF && i < REFS_VBR_FLAGS_OFF + 4);
+
+		if (!known && a[i] != b[i])
+			return false;
+	}
+	return true;
+}
+
+/* ---------- printing ---------- */
+
+static int count_obj(void *ctx, const struct refs_object *o)
+{
+	(*(u64 *)ctx)++;
+	return 0;
+}
+
+static int hexlen(u64 v)
+{
+	int n = 1;
+
+	while (v >>= 4)
+		n++;
+	return n;
+}
+
+static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
+		       const struct check *c)
+{
+	const struct refs_vbr *v = &vol->vbr;
+	const struct refs_ckpt *ck = &vol->ck;
+	char guid[40];
+	int i;
+
+	guid_str(vol->sb.guid, guid);
+	printf("Volume\n");
+	printf("  ReFS version:       %u.%u\n", v->major, v->minor);
+	printf("  Bytes per sector:   %u\n", v->sector_size);
+	printf("  Cluster size:       %u\n", v->cluster_size);
+	printf("  Volume length:      %" PRIu64 " sectors, %" PRIu64
+	       " bytes, %" PRIu64 " clusters\n", v->sectors,
+	       v->sectors * v->sector_size, v->clusters);
+	printf("  Serial number:      0x%016" PRIx64 "\n", v->serial);
+	printf("  Container size:     %" PRIu64 " bytes, %" PRIu64
+	       " clusters\n", v->container_size, v->clusters_per_container);
+	printf("  VBR flags:          0x%08x\n", v->flags);
+	printf("Superblock\n");
+	printf("  Copy:               %s, LCN %" PRIu64 "\n",
+	       copy_name(vol->sb.copy), vol->sb.lcn);
+	printf("  Volume GUID:        %s\n", guid);
+	printf("  Volume signature:   0x%08x\n", vol->sb.volsig);
+	printf("Checkpoint\n");
+	printf("  Copy:               %d, LCN %" PRIu64 ", clock %" PRIu64 "\n",
+	       ck->copy, ck->lcn, ck->clock);
+	if (ck->other_valid)
+		printf("  Other copy:         clock %" PRIu64 "\n", ck->other_clock);
+	else
+		printf("  Other copy:         invalid\n");
+	printf("  Version:            %u.%u (format %u.%u)\n", ck->major,
+	       ck->minor, ck->fmt_major, ck->fmt_minor);
+	printf("  Flags:              0x%08x\n", ck->flags);
+	printf("  Reference size:     0x%x\n", ck->ref_size);
+	printf("Global tables\n");
+	printf("  Root  Table  Address  LCN%s\n",
+	       c ? "            Pages      Rows  Result" : "");
+	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+		const struct refs_global_root *g = &refs_global_roots[i];
+
+		printf("  %4d  0x%02" PRIx64 "   %-7s  0x%" PRIx64, i,
+		       g->table_id, g->real ? "real" : "virtual",
+		       ck->roots[i].lcn[0]);
+		if (c)
+			printf("%*s", 12 - hexlen(ck->roots[i].lcn[0]), "");
+		if (c)
+			printf("  %5" PRIu64 "  %8" PRIu64 "  %s", c->root[i].pages,
+			       c->root[i].rows, c->root[i].err ? "FAILED" : "ok");
+		putchar('\n');
+	}
+	printf("Tables\n");
+	printf("  Containers:         %u (root %d)\n", vol->cmap.count,
+	       vol->cont_copy ? 8 : 7);
+	if (obj_err)
+		printf("  Objects:            unreadable (%d)\n", obj_err);
+	else
+		printf("  Objects:            %" PRIu64 " (root %d)\n", objects,
+		       vol->objtab.first_bad ? 5 : 0);
+	if (!c)
+		return;
+	printf("Check\n");
+	printf("  Object trees:       %" PRIu64 " walked, %" PRIu64 " pages, %"
+	       PRIu64 " rows, %" PRIu64 " failed\n", c->objects, c->obj_pages,
+	       c->obj_rows, c->obj_failures);
+	if (c->obj_failures)
+		printf("  First failure:      object 0x%" PRIx64 " (%d)\n",
+		       c->first_bad_obj, c->first_bad_err);
+	for (i = 0; i < 3; i++)
+		printf("  Roots %d and %d:      %s\n", pairs[i][0], pairs[i][1],
+		       c->pair_same[i] ? "same rows" : "DIFFER or unreadable");
+	printf("  Backup VBR:         %s\n",
+	       c->backup_vbr_same ? "same as primary" :
+	       c->backup_vbr_upgraded ?
+	       "older version (volume upgraded in place)" :
+	       "DIFFERS or unreadable");
+	printf("  Result:             %d failures, %d warnings\n", c->failures,
+	       c->warnings);
+}
+
+static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
+		       const struct check *c)
+{
+	const struct refs_vbr *v = &vol->vbr;
+	const struct refs_ckpt *ck = &vol->ck;
+	char guid[40];
+	int i;
+
+	guid_str(vol->sb.guid, guid);
+	jfirst[0] = true;
+	jopen(NULL, '{');
+	jstr("version", "%u.%u", v->major, v->minor);
+	jnum("sector_size", v->sector_size);
+	jnum("cluster_size", v->cluster_size);
+	jnum("sectors", v->sectors);
+	jnum("clusters", v->clusters);
+	jstr("serial", "0x%016" PRIx64, v->serial);
+	jnum("container_size", v->container_size);
+	jnum("vbr_flags", v->flags);
+	jopen("superblock", '{');
+	jint("copy", vol->sb.copy);
+	jnum("lcn", vol->sb.lcn);
+	jstr("guid", "%s", guid);
+	jstr("volume_signature", "0x%08x", vol->sb.volsig);
+	jclose('}');
+	jopen("checkpoint", '{');
+	jint("copy", ck->copy);
+	jnum("lcn", ck->lcn);
+	jnum("clock", ck->clock);
+	jbool("other_valid", ck->other_valid);
+	jnum("other_clock", ck->other_valid ? ck->other_clock : 0);
+	jstr("version", "%u.%u", ck->major, ck->minor);
+	jstr("format_version", "%u.%u", ck->fmt_major, ck->fmt_minor);
+	jnum("flags", ck->flags);
+	jnum("ref_size", ck->ref_size);
+	jclose('}');
+	jopen("roots", '[');
+	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+		const struct refs_global_root *g = &refs_global_roots[i];
+
+		jopen(NULL, '{');
+		jint("index", i);
+		jnum("table_id", g->table_id);
+		jbool("real", g->real);
+		jnum("lcn", ck->roots[i].lcn[0]);
+		if (c) {
+			jnum("pages", c->root[i].pages);
+			jnum("rows", c->root[i].rows);
+			jint("error", c->root[i].err);
+		}
+		jclose('}');
+	}
+	jclose(']');
+	jnum("containers", vol->cmap.count);
+	jint("container_root", vol->cont_copy ? 8 : 7);
+	jnum("objects", obj_err ? 0 : objects);
+	jint("objects_error", obj_err);
+	jint("object_root", vol->objtab.first_bad ? 5 : 0);
+	if (c) {
+		jopen("check", '{');
+		jnum("object_trees", c->objects);
+		jnum("object_pages", c->obj_pages);
+		jnum("object_rows", c->obj_rows);
+		jnum("object_failures", c->obj_failures);
+		jopen("pairs_same", '[');
+		for (i = 0; i < 3; i++)
+			jbool(NULL, c->pair_same[i]);
+		jclose(']');
+		jbool("backup_vbr_same", c->backup_vbr_same);
+		jbool("backup_vbr_upgraded", c->backup_vbr_upgraded);
+		jint("failures", c->failures);
+		jint("warnings", c->warnings);
+		jclose('}');
+	}
+	jclose('}');
+	putchar('\n');
+}
+
+/* ---------- main ---------- */
+
+static struct refs_tool tool = {
+	.name = "refs-info",
+	.usage = "refs-info [--check] [--json] [--force-version]\n"
+		 "                 [--offset BYTES | --partition N] IMAGE\n"
+		 "       refs-info --partitions IMAGE",
+	.help = "Show what a ReFS volume holds: boot record, superblock,\n"
+		"checkpoints, tables. Read-only.\n\n"
+		"  --check            walk every table and report damage (exit 1)\n"
+		"  --json             machine-readable output\n"
+		"  --force-version    accept a 3.x version outside 3.4 to 3.14\n",
+};
+
+int main(int argc, char **argv)
+{
+	static const struct option lopts[] = {
+		{ "check", no_argument, NULL, 'c' },
+		{ "json", no_argument, NULL, 'j' },
+		{ "force-version", no_argument, NULL, 'f' },
+		{}
+	};
+	struct refs_open_opts opts = {};
+	struct refs_dev *dev = NULL;
+	struct refs_volume *vol = NULL;
+	struct check *c = NULL;
+	bool check = false;
+	u64 objects = 0;
+	int opt, ret, obj_err;
+
+	while ((opt = refs_tool_getopt(&tool, argc, argv, "", lopts)) != -1) {
+		switch (opt) {
+		case 'c':
+			check = true;
+			break;
+		case 'j':
+			json = true;
+			break;
+		case 'f':
+			opts.force_version = true;
+			break;
+		default:
+			refs_tool_usage(&tool);
+		}
+	}
+	refs_tool_args(&tool, argc, argv, 1, 1);
+
+	if (refs_tool_open(&tool, argv[optind], &dev))
+		return REFS_EXIT_START;
+	ret = refs_volume_open(dev, &opts, &vol);
+	if (ret) {
+		fprintf(stderr, "refs-info: %s: %s (%d)\n", argv[optind],
+			ret == -EINVAL ? "not a ReFS volume" :
+			ret == -EOPNOTSUPP ? "not supported" : "cannot be opened",
+			ret);
+		refs_dev_put(dev);
+		return REFS_EXIT_START;
+	}
+
+	obj_err = refs_obj_iter(vol, count_obj, &objects);
+	if (check) {
+		c = calloc(1, sizeof(*c));
+		if (!c) {
+			fprintf(stderr, "refs-info: out of memory\n");
+			return REFS_EXIT_START;
+		}
+		run_check(vol, c);
+		c->warnings += (vol->sb.copy != 0) + !vol->ck.other_valid +
+			       vol->cont_copy + vol->objtab.first_bad;
+	}
+	if (json)
+		print_json(vol, objects, obj_err, c);
+	else
+		print_text(vol, objects, obj_err, c);
+
+	ret = c && c->failures ? 1 : 0;
+	free(c);
+	refs_volume_close(vol);
+	refs_dev_put(dev);
+	return ret;
+}

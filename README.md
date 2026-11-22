@@ -1,0 +1,126 @@
+# linux-refs
+
+Read Microsoft ReFS volumes on Linux.
+
+ReFS is the file system Windows Server and Windows 11 Dev Drives use.
+linux-refs lets you open those volumes from Linux, browse them and copy
+files off them, without Windows. It comes as:
+
+- **tools** that read a disk or disk image directly, no mounting and no
+  root needed: `refs-info`, `refs-ls`, `refs-cat` and `refs-extract`;
+- a **FUSE driver**, `refs-fuse`, to mount a volume as a normal user;
+- a **kernel driver**, `refs`, to mount a volume with `mount -t refs`.
+
+All three share the same core code, so they see a volume the same way.
+
+**Status:** release 1.0.0. Release gate: passed (one documented test-harness
+exception, [docs/TESTING.md](docs/TESTING.md)).
+
+## Safe by design
+
+- **It never writes.** Every mount is read-only and nothing is ever
+  written to your disk or image.
+- **It never guesses.** If a file cannot be read with certainty (for
+  example a compressed or encrypted file), you get an error for that one
+  file instead of wrong data. The rest of the volume stays readable.
+- **It expects broken disks.** A damaged or deliberately malformed volume
+  gives errors, not crashes. This was tested hard, with sanitizers and
+  large fuzzing campaigns, also inside the kernel.
+
+## Quick start
+
+Install it first, see [INSTALL.md](INSTALL.md). Then:
+
+```
+refs-ls -l disk.vhd                     # list the root of the volume
+refs-extract disk.vhd /Users ./restore  # copy a folder off it
+
+mkdir ~/refs
+refs-fuse disk.vhd ~/refs               # mount it as a normal user
+ls ~/refs
+fusermount3 -u ~/refs
+
+mount -t refs -o ro /dev/sdb2 /mnt/refs # or, as root, with the kernel driver
+```
+
+More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
+
+## What it reads
+
+- ReFS 3.4 to 3.14: Windows Server 2019, 2022 and 2025, and Windows 11
+  (Dev Drives). Volumes upgraded from older versions, and volumes that were
+  not shut down cleanly, read too.
+- Partitions, whole disks, raw disk images and fixed VHD files (GPT or MBR,
+  512- or 4096-byte sectors). VHDX and qcow2 through
+  `qemu-nbd --read-only`.
+- Files and folders with Windows' rules for names, all timestamps, sparse
+  files, hard links, symbolic links and junctions, deduplicated and
+  block-cloned files, and data checksums (integrity streams), which are
+  verified.
+- Named streams (alternate data streams) as files in a hidden
+  `.refs-streams` folder and as extended attributes; Windows attributes as
+  extended attributes, as the ntfs3 driver offers them.
+
+## What it does not do (yet)
+
+It cannot read compressed or EFS-encrypted files, ReFS 1.x (Windows Server
+2012) or ReFS 3.1 to 3.3 (Windows Server 2016) volumes, Storage Spaces or
+BitLocker volumes (unlock those first, for example with dislocker), and it
+never writes. Exactly what is and is not supported, per version and per
+feature: [docs/SUPPORT.md](docs/SUPPORT.md).
+
+## How it was made and tested
+
+The on-disk format is not published by Microsoft. It was worked out in a
+clean-room process: one team wrote down facts about the format, a separate
+team wrote all the code from those facts alone
+([docs/CLEAN-ROOM.md](docs/CLEAN-ROOM.md)).
+
+Every file of every test volume is compared byte for byte with what
+Windows itself recorded when it made the volume. The kernel driver was
+tested on Linux 6.18, 7.0 and 7.3 under KASAN and UBSAN, and every parser
+was fuzzed, in user space and through the kernel driver. The details, and
+how to repeat them, are in [docs/TESTING.md](docs/TESTING.md).
+
+linux-refs was written with the assistance of Claude AI (Anthropic).
+
+## Documentation
+
+| Document | For |
+|---|---|
+| [INSTALL.md](INSTALL.md) | Installing step by step |
+| [docs/USAGE.md](docs/USAGE.md) | Using the tools and both drivers, all options |
+| [docs/SUPPORT.md](docs/SUPPORT.md) | Exactly what is and is not supported: versions and features |
+| [RELEASE-NOTES.md](RELEASE-NOTES.md) | What is in this release, known limits |
+| [docs/TESTING.md](docs/TESTING.md) | How it was tested |
+| [docs/CLEAN-ROOM.md](docs/CLEAN-ROOM.md) | How it was made |
+| [SECURITY.md](SECURITY.md) | Reporting a security problem |
+| [docs/DEVELOPING.md](docs/DEVELOPING.md) | Building and testing from source |
+
+## Roadmap
+
+- **1.1:** Windows Server 2016 volumes (ReFS 3.1), compressed files (LZ4,
+  ZSTD), faster metadata reads.
+- **1.2:** ReFS 1.x (Windows Server 2012), stream snapshots as files,
+  extended attributes.
+- **1.3:** Storage Spaces, EFS decryption with your own key (tools and
+  FUSE only), more kinds of reparse points.
+- **2.0:** write support.
+
+## Legal
+
+linux-refs is free software under the GNU General Public License version 2
+only ([COPYING](COPYING)). **Use it at your own risk:** it comes with no
+warranty of any kind (sections 11 and 12 of the licence), and the authors
+are not liable for any damage or loss of data. It never writes to a
+volume, but keep your own copy of data that matters.
+
+linux-refs is an independent project. It is not affiliated with, endorsed
+by or supported by Microsoft. Microsoft, Windows, Windows Server and ReFS
+are trademarks of the Microsoft group of companies, used here only to name
+the file system and the systems it works with.
+
+The repository contains no Microsoft code, no Microsoft binaries or
+symbols, no decompiled code and no disk images made by Windows. The test
+images are made in a private lab of Windows machines; neither the images
+nor the lab are published, and all test data is invented.

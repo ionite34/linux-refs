@@ -1,0 +1,248 @@
+# How linux-refs 1.0 was tested
+
+linux-refs reads disks that may be damaged or crafted, in the kernel. The
+testing below follows from three of its principles
+(the project's constitution): read-only always, never wrong data
+(an error instead), and every disk is hostile. Release 1.0.0 shipped only
+after its release gate passed (section 9).
+
+## 1. Code quality and static checks
+
+`make quality`, clean for every commit of the release:
+
+- `checkpatch.pl --strict` (the Linux kernel's style checker) on all C code.
+- kernel-doc on every documented function.
+- sparse, the kernel's semantic checker, on the kernel driver.
+- SPDX licence identifiers (GPL-2.0-only) on every source file, script
+  and Makefile.
+- The manual pages through `man --warnings` and mandoc.
+- Stack frames: the driver's objects are built with
+  `-Wframe-larger-than=1024` and `-Werror`; the B+ tree walkers keep their
+  path on the heap (224 to 288 bytes per frame).
+- Every kernel build uses `-Werror`.
+
+**Facts check** (run against the format specification, which is kept
+private): every format fact the code
+cites must be verified on volumes made by Windows, unless the code only
+uses it to refuse something. Release 1.0.0: 197 facts cited, 139 verified,
+57 verified in their values with a general rule taken from the driver
+(listed for review), 1 unverified fact used only for a log message, 0
+failures.
+
+## 2. Unit tests
+
+- 24 unit-test suites in userspace (`make test`), KUnit-compatible: the
+  boot record, superblock, checkpoints, pages, containers, B+ trees,
+  object table, records, the upcase table, the namespace, attributes,
+  streams, reparse data, names, the Linux mapping, partitions, memory
+  allocation failures and the test helpers.
+- 22 KUnit suites in the kernel, most of them the same code built both
+  ways, run at every boot of a test kernel and on a real 6.18 host
+  (`scripts/kunit-host.sh`).
+- A test volume builder writes synthetic ReFS volumes (six layouts,
+  invented content) for the tests and for fault injection.
+
+## 3. Lab images and image tests
+
+**The lab.** Scripted, offline Windows virtual machines (Windows Server
+2016, 2019, 2022 and 2025 and Windows 11 24H2, never updated) format a
+data disk, write an invented, seeded data set and record a manifest:
+every path, type, size, SHA-256 of every stream, attributes, timestamps and
+link counts, as Windows reports them. The images and manifests stay in a
+private cache; they are not distributed. Building the same data set twice
+gives the same manifest (checked).
+
+**The images.** The 12 base and feature volumes (3.4, 3.7 and 3.14, 4 KiB
+and 64 KiB clusters), four 10 GiB volumes (about 34 GiB of data and
+93,121 entries in all), volumes upgraded in place (3.4 and 3.7 to 3.14,
+3.1 to later versions), volumes capped at each version from 3.5 to 3.13,
+4096-byte sectors, Windows 11 Dev Drives, volumes not shut down cleanly,
+compressed volumes, EFS-encrypted files and reparse points.
+
+**`make itest`** (tools and FUSE driver): every image opened, walked in
+full, lookups compared with full scans, fallbacks to the second copies of
+metadata, `refs-info --check`, the whole tree compared with the manifest,
+every file, named stream and snapshot hashed, every integrity checksum
+verified, every image extracted with `refs-extract` and mounted with
+`refs-fuse`, both compared with the manifest. On the 12 base and feature
+volumes alone: 60,448 files, every named stream and every snapshot, 36 of
+the files with integrity streams and every data checksum verified.
+
+**`make itest-large`**: the same for the four 10 GiB volumes, including a
+full extraction and the whole volume through a FUSE mount.
+
+**A second implementation as oracle.** The independent open-source
+refsprogs tools were run (never read) and their output compared: volume
+details, listings (names and sizes) and file contents (241 checks, no
+difference; where refsprogs cannot read a file, our result was checked
+against the manifest).
+
+## 4. The FUSE driver
+
+- `refs-fuse` tests in `make test`: every layout, owner and mode options,
+  partitions and offsets, ten kinds of change refused with `EROFS`, a
+  failing read, refusals at mount, damaged volumes.
+- The whole `make itest` mount pass with an AddressSanitizer and
+  UndefinedBehaviorSanitizer build of `refs-fuse`: no report.
+- A build and test against libfuse 3.10, the oldest supported version, in
+  a container.
+
+## 5. The kernel driver
+
+**Test kernels.** Minimal kernels (tinyconfig plus `tests/kernel/config/`)
+built from signature-checked kernel.org sources: Linux 6.18.64, 7.0.14 and
+7.3.5, each with the driver built in and as a module; 6.18.0, the first
+release of the minimum version, built with `-Werror` (compatibility code
+is chosen from the kernel's headers, not its version).
+
+**Lab passes** (`tests/kernel/lab-pass.sh`): each kernel boots in QEMU
+with KVM, 4 CPUs and 2 GiB, a static test program as init and the lab
+images attached read-only, up to four volumes mounted and walked at once.
+For every volume: the listing compared with the manifest (paths, types,
+sizes, the four times, link targets, inode numbers: never 0, shared only by
+hard links), the SHA-256 of every file and stream, holes read as zeros,
+the streams folder, xattrs and Windows attributes, the expected refusals,
+the `nocsum` reads of damaged copies, and module load and unload for the
+module variant. Mount refusals: `rw`, remount to `rw`, a volume that is
+not ReFS, damaged volumes.
+
+**Read-only proof.** The disks are attached read-only and the console is
+checked for any write attempt to a read-only device; `make itest
+ITEST_ARGS=--verify-images` compares every lab image with its recorded
+SHA-256 afterwards.
+
+**Sanitizers and stability.** A KASAN kernel (generic, inline) with
+UBSAN runs every lab pass with `panic_on_warn=1`, so any memory error,
+undefined behaviour or kernel warning fails the run. Every test kernel has
+the hung-task detector (a task blocked for 120 s panics the VM) and the
+init has a watchdog that dumps all tasks if a volume stops making progress.
+Since the 4-CPU correction (section 10), the walkers run truly in parallel,
+so mounts, lookups and reads race against each other on several CPUs.
+
+## 6. Hostile input
+
+**Fault injection.** 48 volumes from the test builder with targeted damage
+(8 kinds, among them a broken object tree, differing metadata copies, a
+damaged superblock, damaged namespace records and boot records of a newer
+or older version, on 6 layouts), mounted where they mount and walked;
+plus damaged copies of lab volumes with a corrupted integrity file, which
+must give `EIO` for exactly that file.
+
+**Userspace fuzzing.** Ten libFuzzer harnesses with AddressSanitizer
+(including LeakSanitizer) and UndefinedBehaviorSanitizer, one for every
+parser: `fuzz_vbr` (boot record), `fuzz_supb` (superblock), `fuzz_ckpt`
+(checkpoint), `fuzz_page` (metadata pages), `fuzz_btree` (B+ tree walks),
+`fuzz_ns` (directories and names), `fuzz_data` (file data, extents,
+checksums), `fuzz_dev` (the block reading layer), `fuzz_part` (partition
+tables and VHD footers) and `fuzz_open` (whole volumes). Fuzz builds accept
+checksum mismatches so mutated input reaches the parsers. Campaigns during
+development ran hundreds of millions of inputs (for example 211 million on
+the boot record parser alone); the corpora reached 85.5 % of the lines of
+the core's volume and tree parsers when measured (spec 003). The one finding of development (a boot record that gave a
+volume of 0 clusters) was fixed with a regression input.
+
+**Kernel image fuzzing** (`tests/kernel/campaign.sh`): damaged volumes
+through the real kernel driver.
+
+- Inputs: every volume of the `fuzz_open` corpus turned into a disk image
+  (1,090), and seeded mutations of builder and lab volumes
+  (`fuzz/mutate.py`: bit flips, random bytes, boundary integers, splices
+  and zeroed ranges, aimed at the boot records, page headers and page
+  bodies; the same seed always gives the same volume).
+- Two kernels: the KASAN kernel, and the "fuzz kernel", the KASAN kernel
+  with metadata checksum mismatches accepted (a testing-only option,
+  `CONFIG_REFS_FS_FUZZ`, checked off in every release configuration), so
+  damage gets past the checksums into the parsers. About half of the
+  mutated volumes still mount and are walked and read in full.
+- 24 volumes per VM boot; only an oops, a sanitizer report, a hang or a
+  write counts as a finding. A chunk with a finding keeps its volumes and
+  seeds for reproduction.
+
+## 7. Security review
+
+The threat model is a malicious or damaged disk, read by the kernel
+([SECURITY.md](../SECURITY.md)). What the code does about it:
+
+- Every on-disk value is checked before use: offsets and lengths against
+  their buffers (overflow-safe helpers, unit-tested at the edges), counts
+  and sizes against limits, versions and signatures.
+- No unbounded recursion, loops or allocations: tree depths are limited,
+  cycles are detected, sizes are capped before allocating.
+- Every metadata page is checksummed and the second copy is tried when the
+  first is bad; data checksums are verified per unit.
+- Only facts verified on real Windows volumes are used to read data
+  (section 1); anything else is refused.
+- Nothing writes: the core's device interface has only a read
+  operation, the kernel driver forces `SB_RDONLY` and refuses any `rw`
+  mount or remount, the FUSE driver refuses every change, the tools open
+  their input read-only.
+- The checks above are what the sanitizers, fault injection and fuzzing
+  (sections 4 to 6) attack.
+
+## 8. Reproducing
+
+| What | Command |
+|---|---|
+| Quality checks | `make quality` |
+| Unit and tool tests (no lab needed) | `make test` |
+| Image tests (needs the lab cache) | `make itest`, `make itest-large` |
+| Test kernels | `tests/kernel/build-kernel.sh VERSION builtin\|module\|kasan\|fuzz` |
+| Kernel lab pass | `tests/kernel/lab-pass.sh BZIMAGE` |
+| Userspace fuzzing | `make fuzz` (short), or the harnesses in `userspace/build/` |
+| Kernel campaign | `tests/kernel/campaign.sh --corpus --count N BZIMAGE DIR` |
+| The release gate | `scripts/release-gate.sh all`, then `status` |
+
+The lab images and the lab that makes them are not published. `make itest`
+and the kernel lab passes run on any images that come with a manifest in
+the documented format (`tests/lab/generator/manifest-schema.md`).
+
+## 9. The release gate
+
+`scripts/release-gate.sh` runs five parts that must all pass on the same
+commit; any code change means running them all again.
+
+| Part | Contents | Result |
+|---|---|---|
+| checks | quality, unit and image tests, the facts check, nine test kernels built, lab passes on 6.18.0 (batch a), 6.18.64, 7.0.14 and 7.3.5 built in, the three modules, all lab passes on the KASAN kernel | passed (23 of 23; every test VM on 4 CPUs; KUnit 22/22 in every boot) |
+| segment 1 | `fuzz_btree`, `fuzz_ckpt`, `fuzz_data` for 33 minutes each with 8 workers; the first quarter of the kernel campaign | passed: 38 M, 311 M and 412 M runs |
+| segment 2 | `fuzz_dev`, `fuzz_ns`, `fuzz_open`; the second quarter | passed: 2.4 G, 1.6 G and 0.2 M runs |
+| segment 3 | `fuzz_page`, `fuzz_part`; the third quarter | passed: 551 M and 557 M runs |
+| segment 4 | `fuzz_supb`, `fuzz_vbr`; the fourth quarter | kernel campaign quarter 4 and `fuzz_supb` (327 M runs) passed; `fuzz_vbr` stopped after about a minute by an out-of-date check in its own harness, not a driver error (fixed; not rerun, the owner's decision; section 10) |
+
+The kernel campaign of the gate: the 1,090 corpus volumes and 40,000
+mutated volumes on each of the two kernels, with three VMs per kernel.
+Results (commit ee3c58a, 2026-11-22): 41,473 volumes per kernel (a few
+hundred twice, section 10), 18,714 of them mounted and read in full on the
+KASAN kernel and 21,802 on the fuzz kernel; no finding. A bonus run in idle
+time added about 15,600 volumes, also without a finding. Userspace: 6.2
+billion runs in all, no finding in the core or the tools.
+
+## 10. Corrections
+
+Two flaws in the test setup were found while preparing the release. Both
+are fixed, and the release gate ran after both fixes.
+
+- **KASAN was not active** in the first "KASAN" passes (found 2026-11-21):
+  the minimal kernel configuration enables `SLUB_TINY`, which excludes
+  KASAN, and the build script only warned about options that did not
+  survive. Those passes had UBSAN, the hung-task detector and the
+  watchdog, not KASAN. Fixed: the KASAN configuration disables
+  `SLUB_TINY`, and a requested option missing from a kernel configuration
+  now fails the build. All lab passes were repeated with KASAN active.
+- **The test VMs used one CPU** (found 2026-11-22): the minimal kernels had
+  no ACPI, and without it the guest saw only one of its 4 CPUs, so the
+  parallel walkers took turns. Fixed: ACPI is on, and a test run fails if
+  the guest does not bring up 4 CPUs. Every kernel result in this document
+  and in the release gate comes from 4-CPU runs.
+- **`fuzz_vbr` stopped early in the release gate** (2026-11-22): the
+  harness checked that an accepted boot record always has 512-byte
+  sectors, a rule that stopped being true when 1.0 gained 4096-byte
+  sectors on ReFS 3.14 (EXP-022). In segment 4 it found boot records with
+  4096-byte sectors that the driver correctly accepts (an unknown later
+  version with `force_version`) and stopped its eight workers after about
+  a minute. The driver was right; the harness check was out of date. It is
+  fixed, with the inputs kept as regression seeds. The owner chose not to
+  rerun `fuzz_vbr` for the gate: the boot record parser had over 200
+  million fuzzing runs during development, and in the gate it was also
+  exercised through `fuzz_open` and the kernel campaign (which mutates
+  boot records, under KASAN).

@@ -1,0 +1,117 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# lab-pass.sh: every lab image through the kernel test VM (spec 008 T008
+# to T011), in batches of at most 26 disks, one VM per batch, one after
+# the other (run.sh takes the VM lock for each):
+#   a  the 12 VHDs of refs-3.{4,7,14}, two damaged copies (only the
+#      damaged file fails with EIO; with nocsum it reads as stored),
+#      cache/efs (encrypted files refused)
+#   b  upgrade, upgrade31 mid/after, 4kn, win11
+#   g  compression (the files in compressed containers refused),
+#      cache/reparse (raw reparse data as an xattr), ZERO (not ReFS)
+#   c  cache/large (about 34 GiB of file data)
+#   d  cache/capped (ReFS 3.5, 3.6, 3.8 to 3.13; F-V3X-013)
+#   e, f  fault-injected builder volumes (rb-write, 8 modes; e: layouts
+#      0 to 2, f: 3 to 5): mounted and walked, no report, oops, hang
+#      or write (spec 008 SC-004)
+# Skipped: upgrade31 before images and ReFS 1.x (release 1.1 and 1.2).
+#
+# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g c d e f)
+# A batch holds at most 25 images (with the output disk, vda to vdz).
+# Cache from REFS_CACHE (default ~/Projects/linux-refs-images/cache);
+# damaged copies in /mnt/vm/linux-refs-work, made on first use.
+# Exit status: 0 every batch passed, 1 not.
+set -uo pipefail
+bz=${1:?usage: lab-pass.sh BZIMAGE [BATCH...]}
+shift
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
+W=/mnt/vm/linux-refs-work
+L=${REFS_LOG_DIR:-/mnt/vm/linux-refs-logs}
+B=$repo/userspace/build
+cd "$repo" || exit 1
+mkdir -p "$W" "$L"
+
+# extra listing-check options from an image's meta file
+meta_opts() {
+	local meta=${1%.*}.meta.json n
+	[[ -f $meta ]] || return 0
+	n=$(jq -r '.refused_files // empty' "$meta")
+	[[ -n $n ]] && printf '::refused=%s' "$n"
+	jq -e '.extra_hashes' "$meta" >/dev/null 2>&1 &&
+		printf '::extra_hashes=%s' "$meta"
+	return 0
+}
+
+a=("$C"/refs-3.4/*.vhd "$C"/refs-3.7/*.vhd "$C"/refs-3.14/*.vhd)
+for v in "$C"/refs-3.14/features_c4k_*.vhd "$C"/refs-3.7/features_c64k_*.vhd; do
+	[[ -f $v ]] || continue
+	n=$(basename "$v" .vhd)
+	d=$W/dmg-$n
+	if [[ ! -f $d/damaged.img || ! -f $d/path ]]; then
+		mkdir -p "$d"
+		python3 -I tests/lab/extract-damage.py --copy-only "$B/refs-cat" \
+			"$B/refs-extract" "$v" "${v%.vhd}.manifest.json" "$d" \
+			>"$d/path" || { echo "lab-pass: no damaged copy of $n"; exit 1; }
+		ln -sf damaged.img "$d/damaged.vhd"	# a fixed VHD
+	fi
+	a+=("$d/damaged.vhd::damaged=$(cat "$d/path")::manifest=${v%.vhd}.manifest.json")
+	# the same with nocsum: that file reads as stored (spec 009 FR-041)
+	a+=("$d/damaged.vhd::damaged=$(cat "$d/path")::manifest=${v%.vhd}.manifest.json::nocsum")
+done
+for r in "$C"/efs/*.raw; do
+	[[ -f $r ]] && a+=("$r$(meta_opts "$r")")
+done
+
+# shellcheck disable=SC2034 # used through the nameref below
+b=("$C"/upgrade/*.raw "$C"/upgrade31/*_mid.raw "$C"/upgrade31/*_after.raw
+   "$C"/4kn/*.raw "$C"/win11/refs-3.14/*.vhd)
+g=()
+for r in "$C"/compression/*.raw; do
+	[[ -f $r ]] && g+=("$r$(meta_opts "$r")")
+done
+for r in "$C"/reparse/*.raw; do	# spec 009 T011
+	[[ -f $r ]] && g+=("$r")
+done
+g+=(ZERO)
+
+# shellcheck disable=SC2034 # used through the nameref below
+c=("$C"/large/*.raw)
+
+d=()
+for r in "$C"/capped/*.raw; do
+	[[ -f $r ]] || continue
+	m=${r%.raw}.manifest.json
+	n=$(basename "$r" .raw)
+	[[ -f $m ]] || m=$(dirname "$r")/${n%_*}_before.manifest.json
+	d+=("$r::manifest=$m$(meta_opts "$r")")
+done
+
+# fault-injected builder volumes, made on first use
+modes="bad-objtree pair-differ bad-objtab bad-supb ns ns-badrec vbr-upgraded vbr-older"
+e=() f=()
+mkdir -p "$W/hostile"
+for l in 0 1 2 3 4 5; do
+	for m in $modes; do
+		v=$W/hostile/l$l-$m.img
+		[[ -f $v ]] || "$B/rb-write" "$l" "$m" "$v" ||
+			{ echo "lab-pass: rb-write $l $m failed"; exit 1; }
+		if ((l < 3)); then e+=("$v::hostile"); else f+=("$v::hostile"); fi
+	done
+done
+
+fail=0
+for x in "${@:-a b g c d e f}"; do
+	for y in $x; do
+		declare -n arr=$y
+		t=900
+		[[ $y == c ]] && t=3000
+		echo "=== batch $y (${#arr[@]} disks) $(date +%T)"
+		REFS_LOG_DIR=$L VM_TIMEOUT=$t tests/kernel/run.sh "$bz" "${arr[@]}" ||
+			fail=1
+		echo "=== batch $y done $(date +%T)"
+		unset -n arr
+	done
+done
+exit $fail

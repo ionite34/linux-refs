@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_ckpt.c - checkpoint checks, the choice of a copy and the root list
+ * (spec 003 FR-030 to FR-032).
+ */
+#include "refs_ckpt.h"
+#include "refs_le.h"
+#include "refs_util.h"
+
+/* Global table roots by index (F-CKPT-029 to F-CKPT-042) */
+const struct refs_global_root refs_global_roots[REFS_CKPT_ROOT_COUNT] = {
+	{ 0x02, 0xE030, false },	/* 0: object table */
+	{ 0x21, 0xE010, false },	/* 1: allocator (medium) */
+	{ 0x20, 0xE010, false },	/* 2: allocator (container) */
+	{ 0x01, 0xE060, false },	/* 3: schema table */
+	{ 0x03, 0xE040, false },	/* 4: parent-child table */
+	{ 0x04, 0xE030, false },	/* 5: object table, second copy */
+	{ 0x05, 0xE0B0, false },	/* 6: block reference counts */
+	{ 0x0B, 0xE0C0, true },		/* 7: container table */
+	{ 0x0C, 0xE0C0, true },		/* 8: container table, second copy */
+	{ 0x06, 0xE060, false },	/* 9: schema table, second copy */
+	{ 0x0E, 0xE100, false },	/* 10: container index */
+	{ 0x0F, 0xE080, false },	/* 11: integrity state */
+	{ 0x22, 0xE010, true },		/* 12: allocator (small) */
+};
+
+/*
+ * Root list (F-CKPT-016, F-CKPT-020, F-CKPT-026): direct, the offsets
+ * follow the root count; or indirect (flag 0x200), +0x94 and +0x98 give the
+ * offset and byte length of the offset array. The driver's constraints are
+ * applied as extra refusals (F-CKPT-021, F-CKPT-022). Returns the end of
+ * the list in @list_end.
+ */
+static int parse_root_list(const u8 *buf, u32 size, struct refs_ckpt *ck,
+			   unsigned int nlcns, u32 *list_end)
+{
+	u32 count = REFS_CKPT_ROOT_COUNT, arr_off, arr_len, off, i;
+	int ret;
+
+	if (ck->flags & REFS_CKPT_FLAG_INDIRECT) {
+		if (ck->major == REFS_MAJOR && ck->minor < REFS_MINOR_INDIRECT_ROOTS)
+			return -REFS_EFSCORRUPTED;
+		arr_off = refs_le32(buf + REFS_CKPT_ROOT_LIST_OFF);
+		arr_len = refs_le32(buf + REFS_CKPT_ROOT_ARRAY_LEN_OFF);
+		if (arr_off < REFS_CKPT_ROOT_ARRAY_LEN_OFF + 4 ||
+		    arr_len < 4 * count || !refs_in_bounds(size, arr_off, arr_len))
+			return -REFS_EFSCORRUPTED;
+		*list_end = arr_off + arr_len;
+	} else {
+		arr_off = REFS_CKPT_ROOT_LIST_OFF;
+		*list_end = arr_off + 4 * count;
+	}
+
+	for (i = 0; i < count; i++) {
+		off = refs_le32(buf + arr_off + 4 * i);
+		if (off < *list_end || off % REFS_CKPT_ROOT_ALIGN ||
+		    !refs_in_bounds(size, off, ck->ref_size))
+			return -REFS_EFSCORRUPTED;
+		ret = refs_pageref_parse(buf + off, size - off, ck->ref_size,
+					 nlcns, &ck->roots[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/**
+ * refs_ckpt_parse() - check one checkpoint copy
+ * @buf: the cluster read from @lcn (v->cluster_size bytes)
+ * @v: geometry and VBR version
+ * @lcn: where the copy was read
+ * @ck: result (@copy, @other_valid and @other_clock are left to the caller)
+ *
+ * Checks: signature and header version (F-CKPT-001, F-BTREE-002), self LCN
+ * and header clock (F-CKPT-003), reference size (F-CKPT-007), self
+ * reference and self checksum (F-CKPT-006, F-CKPT-018, F-CSUM-013), the
+ * same version as the VBR (F-CKPT-005; upgraded volumes are refused until
+ * Q-003 is answered), root count 13 (F-CKPT-015), root list and roots
+ * (F-CKPT-016 to F-CKPT-022), payload (F-CKPT-013, F-CKPT-014,
+ * F-CKPT-023).
+ *
+ * Return: 0, -REFS_EFSCORRUPTED, -REFS_EFSBADCRC or -EOPNOTSUPP.
+ */
+int refs_ckpt_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
+		    struct refs_ckpt *ck)
+{
+	u32 size = v->cluster_size, ref_off, pl_off, pl_len, list_end;
+	struct refs_pageref self;
+	int ret;
+
+	if (memcmp(buf + REFS_HDR_SIG_OFF, REFS_SIG_CHKP, REFS_SIG_LEN) ||
+	    refs_le32(buf + REFS_HDR_VERSION_OFF) != REFS_HDR_VERSION ||
+	    refs_le64(buf + REFS_HDR_SELF_LCN_OFF) != lcn)
+		return -REFS_EFSCORRUPTED;
+
+	memset(ck, 0, sizeof(*ck));
+	ck->lcn = lcn;
+	ck->clock = refs_le64(buf + REFS_CKPT_CLOCK_OFF);
+	if (refs_le64(buf + REFS_HDR_CLOCK_OFF) != ck->clock)
+		return -REFS_EFSCORRUPTED;
+
+	ck->ref_size = refs_le32(buf + REFS_CKPT_REF_SIZE_OFF);
+	if (ck->ref_size != REFS_REF_SIZE_SMALL &&
+	    ck->ref_size != REFS_REF_SIZE_LARGE)
+		return -REFS_EFSCORRUPTED;
+	ref_off = refs_le32(buf + REFS_CKPT_SELF_REF_OFF);
+	if (ref_off < REFS_CKPT_ROOT_LIST_OFF ||
+	    !refs_in_bounds(size, ref_off, ck->ref_size))
+		return -REFS_EFSCORRUPTED;
+	ret = refs_pageref_parse(buf + ref_off, size - ref_off, ck->ref_size, 1,
+				 &self);
+	if (ret)
+		return ret;
+	if (self.lcn[0] != lcn)
+		return -REFS_EFSCORRUPTED;
+	ret = refs_self_csum_verify(buf, size, ref_off, ck->ref_size, &self);
+	if (ret)
+		return ret;
+
+	ck->fmt_major = refs_le16(buf + REFS_CKPT_FMT_MAJOR_OFF);
+	ck->fmt_minor = refs_le16(buf + REFS_CKPT_FMT_MINOR_OFF);
+	ck->major = refs_le16(buf + REFS_CKPT_MAJOR_OFF);
+	ck->minor = refs_le16(buf + REFS_CKPT_MINOR_OFF);
+	ck->flags = refs_le32(buf + REFS_CKPT_FLAGS_OFF);
+	if (ck->major != v->major || ck->minor != v->minor)
+		return -EOPNOTSUPP;
+
+	if (refs_le32(buf + REFS_CKPT_ROOT_COUNT_OFF) != REFS_CKPT_ROOT_COUNT)
+		return -EOPNOTSUPP;
+	ret = parse_root_list(buf, size, ck, v->clusters_per_page, &list_end);
+	if (ret)
+		return ret;
+
+	pl_off = refs_le32(buf + REFS_CKPT_PAYLOAD_OFF);
+	pl_len = refs_le32(buf + REFS_CKPT_PAYLOAD_LEN);
+	if (pl_len && (pl_off < list_end || !refs_in_bounds(size, pl_off, pl_len)))
+		return -REFS_EFSCORRUPTED;
+	return 0;
+}
+
+/**
+ * refs_ckpt_read() - read both checkpoint copies and choose one
+ * @dev: the volume device
+ * @v: geometry
+ * @sb: the chosen superblock (checkpoint LCNs)
+ * @ck: result
+ *
+ * Takes the valid copy with the higher clock, the first one on a tie
+ * (F-CKPT-002, spec 003 FR-030).
+ *
+ * Return: 0, or the first copy's error when neither copy is valid.
+ */
+int refs_ckpt_read(struct refs_dev *dev, const struct refs_vbr *v,
+		   const struct refs_supb *sb, struct refs_ckpt *ck)
+{
+	struct refs_ckpt *c;
+	int ret[REFS_SUPB_CKPT_COUNT], i, best = -1;
+	u8 *buf;
+
+	c = refs_zalloc(REFS_SUPB_CKPT_COUNT * sizeof(*c));
+	buf = refs_zalloc(v->cluster_size);
+	if (!c || !buf) {
+		refs_free(c);
+		refs_free(buf);
+		return -ENOMEM;
+	}
+	for (i = 0; i < REFS_SUPB_CKPT_COUNT; i++) {
+		ret[i] = refs_read_cluster(dev, v, sb->ckpt_lcn[i], buf);
+		if (!ret[i])
+			ret[i] = refs_ckpt_parse(buf, v, sb->ckpt_lcn[i], &c[i]);
+		if (ret[i]) {
+			refs_warn("checkpoint copy %d at LCN %llu is invalid (%d)",
+				  i, (unsigned long long)sb->ckpt_lcn[i], ret[i]);
+			continue;
+		}
+		if (best < 0 || c[i].clock > c[best].clock)
+			best = i;
+	}
+	refs_free(buf);
+	if (best < 0) {
+		refs_free(c);
+		refs_err("no valid checkpoint");
+		return ret[0];
+	}
+
+	*ck = c[best];
+	ck->copy = best;
+	ck->other_valid = !ret[1 - best];
+	if (ck->other_valid)
+		ck->other_clock = c[1 - best].clock;
+	refs_free(c);
+	return 0;
+}

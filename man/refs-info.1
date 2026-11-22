@@ -1,0 +1,111 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH REFS-INFO 1 2026-11-20 "linux-refs 1.0.0" "User Commands"
+.nh
+.SH NAME
+refs-info \- show what a ReFS volume holds and check its metadata
+.SH SYNOPSIS
+.B refs-info
+.RB [ \-\-check ]
+.RB [ \-\-json ]
+.RB [ \-\-force\-version ]
+.RB [ \-\-offset
+.IR BYTES " | " \fB\-\-partition\fP " " N ]
+.I IMAGE
+.br
+.B refs-info \-\-partitions
+.I IMAGE
+.SH DESCRIPTION
+.B refs-info
+reads the boot record, the superblocks, the checkpoints and the global
+tables of a ReFS volume (versions 3.4 to 3.14: Windows Server 2019, 2022
+and 2025 and Windows 11) and prints the volume's version, geometry, checkpoints and table
+roots.
+With
+.B \-\-check
+it walks every page of every global table and every object's table,
+verifies all checksums and the structure of each tree, and compares the
+copies the volume keeps of its superblock, checkpoint, object table and
+container table.
+.PP
+.B refs-info
+never writes to
+.IR IMAGE .
+.SH OPTIONS
+.TP
+.B \-\-check
+Walk and verify all metadata.
+Failures (damage that a reader must refuse) make the exit status 1;
+warnings (a damaged copy where another copy is good) are reported but do
+not.
+.TP
+.B \-\-json
+Print one JSON object instead of text.
+.TP
+.B \-\-force\-version
+Accept a version 3.x outside 3.4 to 3.14 (logged).
+Reading such a volume may fail; it is never written.
+.TP
+.BI \-\-offset " BYTES"
+The volume starts at this byte offset in
+.IR IMAGE .
+Wins over the partition choice.
+.TP
+.BI \-\-partition " N"
+Use partition
+.I N
+(1-based, as Linux numbers them) of a disk image.
+.TP
+.B \-\-partitions
+List the partitions of
+.I IMAGE
+and exit.
+.TP
+.B \-\-help
+Show the usage and exit.
+.TP
+.B \-\-version
+Show the version and exit.
+.SH IMAGES
+.I IMAGE
+is a partition (a block device such as
+.I /dev/sdb2
+or a partition image), a raw disk image, a disk block device or a fixed
+VHD, with a GPT or MBR partition table and 512- or 4096-byte sectors.
+A partition holds ReFS only when its first sector carries the ReFS boot
+record; with exactly one such partition it is used without options, with
+none or several the tool stops and lists the partitions.
+VHDX, qcow2 and dynamic or differencing VHD images are not read directly;
+expose them as a block device first, read-only:
+.PP
+.RS
+.nf
+modprobe nbd
+qemu-nbd \-\-read-only \-\-connect=/dev/nbd0 disk.vhdx
+refs-info /dev/nbd0
+qemu-nbd \-\-disconnect /dev/nbd0
+.fi
+.RE
+.SH EXIT STATUS
+.TP
+.B 0
+Success (with
+.BR \-\-check :
+no failures).
+.TP
+.B 1
+.B \-\-check
+found failures.
+.TP
+.B 2
+The volume cannot be opened, or the arguments are wrong.
+.SH EXAMPLES
+.nf
+refs-info backup-disk.raw
+refs-info \-\-partitions vm-disk.vhd
+refs-info \-\-check \-\-partition 2 vm-disk.vhd
+refs-info \-\-json /dev/sdb2
+.fi
+.SH SEE ALSO
+.BR refs-ls (1),
+.BR refs-cat (1),
+.BR refs-extract (1)

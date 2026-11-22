@@ -1,0 +1,241 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH REFS-FUSE 1 2026-11-20 "linux-refs 1.0.0" "User Commands"
+.nh
+.SH NAME
+refs-fuse \- mount a ReFS volume read-only with FUSE
+.SH SYNOPSIS
+.B refs-fuse
+.RB [ \-f ]
+.RB [ \-d ]
+.RB [ \-s ]
+.RB [ \-o
+.IR OPTIONS ]
+.I IMAGE MOUNTPOINT
+.br
+.B fusermount3 \-u
+.I MOUNTPOINT
+.SH DESCRIPTION
+.B refs-fuse
+mounts the ReFS volume in
+.I IMAGE
+at
+.I MOUNTPOINT
+as a read-only filesystem in userspace, as a normal user, so that
+.BR ls (1),
+.BR cp (1),
+.BR rsync (1),
+.BR tar (1),
+.BR find (1)
+and file managers work on it.
+It reads ReFS 3.4 to 3.14 (Windows Server 2019, 2022 and 2025 and
+Windows 11), also volumes upgraded from Windows Server 2016 and volumes
+that were not shut down cleanly (as of their last checkpoint).
+.PP
+.I IMAGE
+is a partition, a disk, a raw disk image or a fixed VHD, with a GPT or MBR
+partition table and 512- or 4096-byte sectors; the one ReFS partition is
+found by itself.
+VHDX and qcow2 images are exposed with
+.B qemu-nbd \-\-read-only
+first (see
+.BR refs-info (1)).
+.PP
+What the mount shows:
+.IP \(bu 2
+files and directories with their names as stored; names are looked up as
+Windows does, ignoring case except in case-sensitive directories; a name
+that is not valid UTF-16 is shown with
+.BI \eu XXXX
+escapes, a backslash in a name as
+.BR \e\e ;
+.IP \(bu 2
+sizes, the last-write time as the modification time, the last-access and
+change times, and the creation time as the birth time
+.RB ( "stat \-c %w" ;
+with libfuse 3.18 or later);
+.IP \(bu 2
+hard links as one inode with its link count;
+.IP \(bu 2
+symlinks and junctions as symlinks: relative targets with
+.B /
+for
+.BR \e ;
+absolute targets on the drive given by
+.B driveletter=
+point into the mount; other absolute targets (other drives, network
+paths, volume GUIDs) are shown as stored;
+.IP \(bu 2
+sparse files with their holes
+.RB ( SEEK_HOLE ,
+.BR SEEK_DATA );
+data with checksums (integrity streams) is verified before it is
+returned.
+.PP
+Owner and permissions are not taken from Windows: every file belongs to
+.B uid=
+and
+.BR gid= ,
+with mode 0666 (files) or 0777 (directories) less the masks.
+.SS Named streams and Windows attributes
+Every named stream (alternate data stream) is a read-only file in the
+hidden folder
+.I .refs-streams
+at the root of the mount, which mirrors the directory tree: the streams
+of a file are in
+.IR .refs-streams/ <path>/,
+those of a directory in
+.IR .refs-streams/ <path>/:/
+(a Windows name never contains a colon).
+Every directory has its folder there; a file only when it has streams.
+Streams up to 64 KiB are also extended attributes
+.BI user. <stream>\fR.
+The Windows attributes are
+.B system.dos_attrib
+(one byte),
+.B system.ntfs_attrib
+(32 bits, CPU byte order) and
+.B system.ntfs_attrib_be
+(32 bits, big-endian), as ntfs3 offers them; like ntfs3,
+.BR listxattr (2)
+does not list them.
+An entry with a reparse point other than a link shows as a normal file or
+directory, its raw reparse data in
+.BR system.refs_reparse .
+If the volume itself has a top-level entry named
+.IR .refs-streams ,
+the folder is not shown (see
+.BR streamdir= ).
+Stream snapshots are not shown.
+.PP
+A file that cannot be read correctly (a checksum mismatch, a form this
+reader refuses such as compressed data, damage) fails with
+.B EIO
+or
+.B EOPNOTSUPP
+for that file only; the rest of the volume stays readable.
+Every request that would change the volume fails with
+.BR EROFS .
+.I IMAGE
+is opened read-only and never written.
+.SH OPTIONS
+.TP
+.BI \-o " uid=N" , gid=N
+Owner of every file (default: the user who mounts).
+.TP
+.BI \-o " umask=M"
+Permission mask for files and directories, octal (default 022).
+.TP
+.BI \-o " fmask=M" , dmask=M
+Separate masks for files and for directories.
+.TP
+.BI \-o " driveletter=X"
+The drive letter the volume had in Windows (as
+.B X
+or
+.BR X: ).
+Absolute link targets on that drive point into the mount.
+.TP
+.BI \-o " partition=N"
+Use partition
+.I N
+of a disk image (1-based, as Linux numbers them).
+.TP
+.BI \-o " offset=BYTES"
+The volume starts at this byte offset in
+.IR IMAGE .
+.TP
+.B \-o force_version
+Accept a ReFS 3.x version outside 3.4 to 3.14 (logged).
+.TP
+.BI \-o " streams=MODE"
+Named streams:
+.B folder
+(the default: the stream folder and the
+.B user.*
+attributes),
+.B xattr
+(the attributes only) or
+.B none
+(neither).
+.TP
+.BI \-o " streamdir=NAME"
+The name of the stream folder (default
+.IR .refs-streams ).
+.TP
+.B \-o nocsum
+Do not verify data checksums (integrity streams), for recovering data
+from a damaged volume; the damaged units are returned as stored.
+Metadata checksums are always verified.
+Logged at mount.
+.TP
+.B \-o ro
+Accepted; the mount is always read-only.
+.B rw
+is refused.
+.TP
+.B \-f
+Stay in the foreground; messages go to standard error.
+In the background they go to syslog (facility daemon, ident
+.BR refs-fuse ).
+.TP
+.B \-d
+FUSE debug output (implies
+.BR \-f ).
+.TP
+.B \-s
+Single-threaded.
+.TP
+.BR \-h ", " \-\-help ", " \-V ", " \-\-version
+Show the usage or the version and exit.
+.PP
+The generic FUSE options also apply, for example
+.B allow_other
+(needs
+.B user_allow_other
+in
+.IR /etc/fuse.conf ).
+.SH MOUNTING WITH MOUNT AND FSTAB
+With
+.B refs-fuse
+in
+.IR PATH :
+.PP
+.RS
+.nf
+mount \-t fuse.refs-fuse \-o ro,driveletter=D /dev/sdb2 /mnt/refs
+.fi
+.RE
+.PP
+and in
+.IR /etc/fstab :
+.PP
+.RS
+.nf
+/dev/sdb2  /mnt/refs  fuse.refs-fuse  ro,user,noauto,driveletter=D  0 0
+.fi
+.RE
+.SH EXIT STATUS
+.TP
+.B 0
+The filesystem was mounted and unmounted.
+.TP
+.B 1
+The FUSE session ended with an error.
+.TP
+.B 2
+Cannot start: the volume cannot be opened, or the arguments are wrong.
+.SH EXAMPLES
+.nf
+mkdir ~/refs
+refs-fuse \-o driveletter=D vm-disk.vhd ~/refs
+ls \-la ~/refs
+cp \-a ~/refs/Users/Public/Documents /srv/restore/
+fusermount3 \-u ~/refs
+.fi
+.SH SEE ALSO
+.BR refs-info (1),
+.BR refs-ls (1),
+.BR refs-cat (1),
+.BR refs-extract (1),
+.BR fusermount3 (1),
+.BR mount.fuse3 (8)

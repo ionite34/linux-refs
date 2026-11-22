@@ -1,0 +1,1428 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_stream_test.c - KUnit tests for reading unnamed data (spec 005
+ * T008; F-REC-044 to F-REC-086, F-FEAT-013, F-FEAT-027, F-BTREE-049).
+ * Contents are an invented pattern (rb_data_byte()).
+ */
+#include <kunit/test.h>
+
+#include "../refs_le.h"
+#include "../refs_map.h"
+#include "../refs_stream.h"
+#include "../refs_util.h"
+#include "refs_build.h"
+
+#define HOLDER		0x701
+#define C4(real)	((real) + RB_CONT4_VDELTA)	/* virtual LCN in c4 */
+#define C5(real)	((real) + RB_CONT5_VDELTA)
+#define MARKER_LCN	178				/* "old data" (0xEE) */
+#define ML_EXTENTS	700
+
+/* A data volume: the base volume with pattern clusters in c4 and c5 */
+struct dvol {
+	struct refs_bparams bp;
+	u8 *img;
+	struct refs_dev *dev;
+	struct refs_volume *vol;
+};
+
+static int dvol_init(struct dvol *d, unsigned int layout, u32 cont4_flags)
+{
+	struct rb_vol_opts o = { .nobj = 3, .per_leaf = 8,
+				 .cont4_flags = cont4_flags };
+
+	memset(d, 0, sizeof(*d));
+	d->bp = rb_layouts[layout];
+	d->bp.clusters = RB_BIG_CLUSTERS;
+	d->img = rb_volume_ex(&d->bp, &o);
+	if (!d->img)
+		return -ENOMEM;
+	rb_data_fill(d->img, &d->bp, RB_CONT4_START, 50);	/* 128..177 */
+	rb_fill_marker(d->img, &d->bp, MARKER_LCN, 8);	/* 178..185 */
+	rb_data_fill(d->img, &d->bp, RB_CONT5_START + 8, 8);	/* 200..207 */
+	return 0;
+}
+
+/* After all records are built (multi-level pages are in the image) */
+static int dvol_open(struct dvol *d)
+{
+	int ret = refs_memdev_create(d->img, rb_bytes(&d->bp), &d->dev);
+
+	if (!ret)
+		ret = refs_volume_open(d->dev, NULL, &d->vol);
+	return ret;
+}
+
+static void dvol_close(struct dvol *d)
+{
+	refs_volume_close(d->vol);
+	refs_dev_put(d->dev);
+	refs_free(d->img);
+}
+
+static u64 real_of(u64 vlcn)
+{
+	return vlcn >= 5ULL * 2 * RB_CONT_CLUSTERS ? vlcn - RB_CONT5_VDELTA :
+						     vlcn - RB_CONT4_VDELTA;
+}
+
+/* The byte a reader must return at @off (FR-023) */
+static u8 expect(const struct refs_bparams *bp, const struct rb_ext *e, u32 n,
+		 u64 off)
+{
+	u64 vcn = off / bp->cluster_size;
+	u32 i;
+
+	for (i = 0; i < n; i++)
+		if (vcn >= e[i].vcn && vcn - e[i].vcn < e[i].count)
+			return (e[i].flags & 0x10) ?
+			       rb_data_byte(real_of(e[i].vlcn + vcn - e[i].vcn),
+					    off % bp->cluster_size) : 0;
+	return 0;
+}
+
+/* Attribute rows of a record under construction */
+struct drec {
+	struct rb_row rows[16];
+	u8 keys[16][96];
+	u8 *vals[16];
+	u32 n;
+};
+
+/* Add a row (or one part of a split value: total @tot, offset @off) */
+static void dpart(struct drec *r, const u8 *lkey, u16 klen, u8 *val, u32 vlen,
+		  u32 tot, u32 off)
+{
+	u8 *k = r->keys[r->n];
+
+	rb_put32(k, tot);
+	rb_put32(k + 4, off);
+	memcpy(k + 8, lkey, klen);
+	r->vals[r->n] = val;
+	r->rows[r->n] = (struct rb_row){ k, 8 + klen, val, vlen, 0, false };
+	r->n++;
+}
+
+static void drow(struct drec *r, const u8 *lkey, u16 klen, u8 *val, u32 vlen)
+{
+	u8 *k = r->keys[r->n];
+
+	rb_put32(k, vlen);
+	rb_put32(k + 4, 0);
+	memcpy(k + 8, lkey, klen);
+	r->vals[r->n] = val;
+	r->rows[r->n] = (struct rb_row){ k, 8 + klen, val, vlen, 0, false };
+	r->n++;
+}
+
+static u16 key_data(u8 *k, bool simple)
+{
+	memset(k, 0, 8);
+	if (simple) {
+		rb_put16(k, 0x80);
+		return 6;
+	}
+	rb_put16(k, 1);
+	rb_put16(k + 2, 0x8000);
+	rb_put16(k + 4, 0x80);
+	return 8;
+}
+
+static u16 key_elem(u8 *k, u64 e0, u64 e1, u64 e2)
+{
+	memset(k, 0, 32);
+	rb_put16(k, 2);
+	rb_put16(k + 2, 0x8000);
+	rb_put16(k + 4, 0x80);
+	rb_put16(k + 6, 0x0E);
+	rb_put64(k + 8, e0);
+	rb_put64(k + 16, e1);
+	rb_put64(k + 24, e2);
+	return 32;
+}
+
+/* Rows of a non-resident data attribute: 3.4 one row; else header + table */
+static void data_rows(struct drec *r, bool simple, u8 *table, u32 tlen,
+		      u8 *hdr, u64 count)
+{
+	u8 k[48];
+	u16 n;
+
+	if (simple) {
+		n = key_data(k, true);
+		drow(r, k, n, table, tlen);
+		return;
+	}
+	memset(hdr, 0, 40);
+	rb_put64(hdr, 0x1001);
+	rb_put64(hdr + 8, count);
+	n = key_elem(k, 8, 8, 1);
+	drow(r, k, n, hdr, 40);
+	n = key_elem(k, 0x1000, 8, 0);
+	drow(r, k, n, table, tlen);
+}
+
+static void make_rec_kind(struct kunit *test, const struct refs_bparams *bp,
+			  struct drec *r, u64 size, u64 alloc, u32 schema,
+			  bool dir, struct refs_recval *rv);
+
+/* The record of @r with standard information sizes; its recval */
+static void make_rec(struct kunit *test, const struct refs_bparams *bp,
+		     struct drec *r, u64 size, u64 alloc, u32 schema,
+		     struct refs_recval *rv)
+{
+	make_rec_kind(test, bp, r, size, alloc, schema, false, rv);
+}
+
+static void make_rec_kind(struct kunit *test, const struct refs_bparams *bp,
+			  struct drec *r, u64 size, u64 alloc, u32 schema,
+			  bool dir, struct refs_recval *rv)
+{
+	static const u64 lcns[4] = { 1, 2, 3, 4 };
+	struct rb_iroot ir = { schema, 0, r->n };
+	struct refs_record src = { .size = size, .alloc_size = alloc,
+				   .link_count = 1, .file_number = 2 };
+	u8 *page = kunit_kzalloc(test, rb_page_size(bp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	rv->val = kunit_kzalloc(test, rb_page_size(bp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rv->val);
+	rb_page(page, bp, lcns, HOLDER, 0, &ir, r->rows, r->n);
+	rv->len = rb_record_from_root(rv->val, page, bp, dir, &src);
+	rb_put32(rv->val + REFS_IROOT_SCHEMA_OFF, schema);
+	rv->holder = HOLDER;
+	KUNIT_ASSERT_EQ(test, refs_record_parse(rv->val, rv->len,
+						dir ? REFS_REC_DIR : REFS_REC_FILE,
+						&rv->rec), 0);
+}
+
+/* A non-resident file: stream table, rows, record */
+struct dfile {
+	struct drec r;
+	u8 *table;
+	u8 hdr[40];
+	struct refs_recval rv;
+};
+
+static void dfile_make(struct kunit *test, const struct refs_bparams *bp,
+		       struct dfile *f, const struct rb_ext *e, u32 n,
+		       const struct rb_sum *sum, u64 std_alloc)
+{
+	bool simple = bp->minor < 7;
+	u32 tlen;
+
+	memset(&f->r, 0, sizeof(f->r));
+	f->table = kunit_kzalloc(test, rb_page_size(bp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f->table);
+	tlen = rb_stream_table(f->table, bp, simple, e, n, sum);
+	KUNIT_ASSERT_NE(test, tlen, 0);
+	data_rows(&f->r, simple, f->table, tlen, f->hdr, 1);
+	make_rec(test, bp, &f->r, sum->size, std_alloc,
+		 rb_rec_schema(bp, false), &f->rv);
+}
+
+/*
+ * Read @s in odd-sized pieces and at a few ranges; compare with expect().
+ * The pieces grow with the cluster size (5,003 bytes on 4 KiB volumes,
+ * 80,003 on 64 KiB ones): still odd, so they cross cluster and unit
+ * boundaries, without re-verifying 64 KiB pages for every few KiB.
+ */
+static void check_reads(struct kunit *test, const struct refs_bparams *bp,
+			struct refs_stream *s, const struct rb_ext *e, u32 n,
+			u64 size)
+{
+	const u32 step = bp->cluster_size == 4096 ? 5003 : 80003;
+	u8 *buf = kunit_kzalloc(test, step + 64, GFP_KERNEL);
+	u64 off, bad = 0, k;
+	u32 done;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	for (off = 0; off < size; off += step) {
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, off, buf, step, &done), 0);
+		KUNIT_ASSERT_EQ(test, done, (u32)(size - off < step ? size - off :
+						  step));
+		for (k = 0; k < done; k++)
+			if (buf[k] != expect(bp, e, n, off + k))
+				bad++;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0);
+	/* past the end; a range that ends at the size */
+	KUNIT_EXPECT_EQ(test, refs_stream_read(s, size, buf, 10, &done), 0);
+	KUNIT_EXPECT_EQ(test, done, 0);
+	if (size >= 7) {
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, size - 7, buf, 64, &done),
+				0);
+		KUNIT_EXPECT_EQ(test, done, 7);
+		KUNIT_EXPECT_EQ(test, buf[6], expect(bp, e, n, size - 1));
+	}
+}
+
+static void open_and_check(struct kunit *test, struct dvol *d,
+			   struct dfile *f, const struct rb_ext *e, u32 n,
+			   u64 size, bool sparse)
+{
+	struct refs_stream_info si;
+	struct refs_stream *s;
+
+	KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f->rv, REFS_S_DATA,
+						   NULL, 0, &s), 0);
+	refs_stream_stat(s, &si);
+	KUNIT_EXPECT_EQ(test, si.size, size);
+	KUNIT_EXPECT_EQ(test, si.sparse, sparse);
+	KUNIT_EXPECT_FALSE(test, si.resident);
+	KUNIT_EXPECT_EQ(test, si.layers, 1);
+	check_reads(test, &d->bp, s, e, n, size);
+	refs_stream_close(s);
+}
+
+/*
+ * Extents, holes, the 3.14 hole marker and unwritten extents on every
+ * layout (F-REC-063 to F-REC-071, F-REC-085)
+ */
+static void stream_extents_and_holes(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct dfile *f = kunit_kzalloc(test, 4 * sizeof(*f), GFP_KERNEL);
+		u32 cs;
+		/* two extents; size not a multiple of the cluster */
+		struct rb_ext a[2] = { { 0, 3, C4(130), 0x50 },
+				       { 3, 2, C4(140), 0x50 } };
+		/* data, hole, data, tail hole (sparse) */
+		struct rb_ext b[2] = { { 0, 1, C4(150), 0x50 },
+				       { 4, 2, C4(152), 0x50 } };
+		/* all hole; on 3.14 with the hole marker row (F-REC-070) */
+		struct rb_ext c[1] = { { 0, 1, 0, 0x60 } };
+		/* written cluster, then unwritten clusters over old data */
+		struct rb_ext u[2] = { { 0, 1, C4(160), 0x50 },
+				       { 1, 3, C4(MARKER_LCN), 0x40 } };
+		struct rb_sum sa = {}, sb = {}, sc = {}, su = {};
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, i, 0), 0);
+		cs = d->bp.cluster_size;
+		sa = (struct rb_sum){ 5 * cs - 100, 5 * cs, 5 * cs - 100, 5 * cs,
+				      0x1 };
+		sb = (struct rb_sum){ 8 * cs, 8 * cs, 8 * cs, 3 * cs,
+				      0x80000001 };
+		sc = (struct rb_sum){ 16 * cs, 16 * cs, 16 * cs, 0, 0x80000001 };
+		su = (struct rb_sum){ 4 * cs, 4 * cs, 4 * cs, 4 * cs, 0x1 };
+		dfile_make(test, &d->bp, &f[0], a, 2, &sa, sa.alloc);
+		dfile_make(test, &d->bp, &f[1], b, 2, &sb, sb.bytes);
+		dfile_make(test, &d->bp, &f[2], c, d->bp.minor >= 14 ? 1 : 0, &sc,
+			   sc.bytes);
+		dfile_make(test, &d->bp, &f[3], u, 2, &su, su.alloc);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		open_and_check(test, d, &f[0], a, 2, sa.size, false);
+		open_and_check(test, d, &f[1], b, 2, sb.size, true);
+		open_and_check(test, d, &f[2], c, 0, sc.size, true);
+		open_and_check(test, d, &f[3], u, 2, su.size, false);
+
+		/* map(): data, hole and unwritten runs (FR-072) */
+		{
+			struct refs_stream *s;
+			u64 st, len;
+			bool m;
+
+			KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f[1].rv,
+								   REFS_S_DATA, NULL,
+								   0, &s), 0);
+			KUNIT_EXPECT_EQ(test, refs_stream_map(s, 10, &st, &len, &m),
+					0);
+			KUNIT_EXPECT_TRUE(test, m);
+			KUNIT_EXPECT_EQ(test, len, cs - 10);
+			KUNIT_EXPECT_EQ(test, refs_stream_map(s, cs, &st, &len, &m),
+					0);
+			KUNIT_EXPECT_FALSE(test, m);
+			KUNIT_EXPECT_EQ(test, len, 3 * cs);
+			KUNIT_EXPECT_EQ(test, refs_stream_map(s, 6 * cs, &st, &len,
+							      &m), 0);
+			KUNIT_EXPECT_FALSE(test, m);
+			KUNIT_EXPECT_EQ(test, len, 2 * cs);
+			KUNIT_EXPECT_EQ(test, refs_stream_map(s, 8 * cs, &st, &len,
+							      &m), -ENXIO);
+			refs_stream_close(s);
+			KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f[3].rv,
+								   REFS_S_DATA, NULL,
+								   0, &s), 0);
+			KUNIT_EXPECT_EQ(test, refs_stream_map(s, cs, &st, &len, &m),
+					0);
+			KUNIT_EXPECT_FALSE(test, m);	/* unwritten */
+			KUNIT_EXPECT_EQ(test, len, 3 * cs);
+			refs_stream_close(s);
+		}
+		dvol_close(d);
+	}
+}
+
+/*
+ * Records of Server 2016 (3.1) on volumes of every version (F-REC-007,
+ * F-REC-080, F-REC-082, F-V31-013): a file record of schema 0x110 with a
+ * stream table of schema 0x120 reads with the rules of 0x180 and 0x1A0
+ * (simple keys, the 3.4 summary form), and a directory record of schema
+ * 0x170 parses
+ */
+static void stream_31_schemas(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+		struct rb_ext a[2] = { { 0, 3, C4(130), 0x50 },
+				       { 3, 2, C4(140), 0x50 } };
+		struct refs_recval dir = {};
+		struct drec *dr = kunit_kzalloc(test, sizeof(*dr), GFP_KERNEL);
+		struct rb_sum sa;
+		u32 cs, tlen;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, dr);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, i, 0), 0);
+		cs = d->bp.cluster_size;
+		sa = (struct rb_sum){ 5 * cs - 100, 5 * cs, 5 * cs - 100, 5 * cs,
+				      0x1 };
+		f->table = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, f->table);
+		tlen = rb_stream_table(f->table, &d->bp, true, a, 2, &sa);
+		KUNIT_ASSERT_NE(test, tlen, 0);
+		KUNIT_ASSERT_EQ(test, refs_le32(f->table + REFS_IROOT_SCHEMA_OFF),
+				d->bp.minor >= 14 ? REFS_SCHEMA_STREAM_200 :
+				REFS_SCHEMA_STREAM_1A0);
+		rb_put32(f->table + REFS_IROOT_SCHEMA_OFF, REFS_SCHEMA_STREAM_120);
+		data_rows(&f->r, true, f->table, tlen, f->hdr, 1);
+		make_rec(test, &d->bp, &f->r, sa.size, sa.alloc,
+			 REFS_SCHEMA_FILE_31, &f->rv);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		open_and_check(test, d, f, a, 2, sa.size, false);
+
+		/* a 3.1 table in a 3.7-form record is still the 3.7 form */
+		if (d->bp.minor >= 7) {
+			struct refs_stream *s;
+
+			make_rec(test, &d->bp, &f->r, sa.size, sa.alloc,
+				 rb_rec_schema(&d->bp, false), &f->rv);
+			KUNIT_EXPECT_NE(test, refs_stream_open_rec(d->vol, &f->rv,
+								   REFS_S_DATA,
+								   NULL, 0, &s),
+					0);
+		}
+		make_rec_kind(test, &d->bp, dr, 0, 0, REFS_SCHEMA_DIRREC_31, true,
+			      &dir);
+		KUNIT_EXPECT_EQ(test, dir.rec.schema, REFS_SCHEMA_DIRREC_31);
+		KUNIT_EXPECT_TRUE(test, refs_attr_simple_keys(REFS_SCHEMA_FILE_31));
+		KUNIT_EXPECT_TRUE(test,
+				  refs_attr_simple_keys(REFS_SCHEMA_DIRREC_31));
+		dvol_close(d);
+	}
+}
+
+/* A stream table of 700 extents in several pages (F-REC-074) */
+static void stream_multilevel(struct kunit *test)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+		struct rb_ext *e = kunit_kzalloc(test, ML_EXTENTS * sizeof(*e),
+						 GFP_KERNEL);
+		struct rb_sum sum;
+		struct refs_stream *s;
+		bool simple;
+		u32 cs, tlen = 0;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, e);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, i, 0), 0);
+		cs = d->bp.cluster_size;
+		simple = d->bp.minor < 7;
+		for (j = 0; j < ML_EXTENTS; j++)
+			e[j] = (struct rb_ext){ j, 1, C5(200 + j % 8), 0x50 };
+		sum = (struct rb_sum){ (u64)ML_EXTENTS * cs, (u64)ML_EXTENTS * cs,
+				       (u64)ML_EXTENTS * cs, (u64)ML_EXTENTS * cs,
+				       0x1 };
+		f->table = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, f->table);
+		KUNIT_ASSERT_EQ(test, rb_stream_table_ml(d->img, &d->bp, simple, e,
+							 ML_EXTENTS, &sum, HOLDER,
+							 210, 252, RB_CONT5_VDELTA,
+							 100, f->table, &tlen), 0);
+		data_rows(&f->r, simple, f->table, tlen, f->hdr, 1);
+		make_rec(test, &d->bp, &f->r, sum.size, sum.alloc,
+			 rb_rec_schema(&d->bp, false), &f->rv);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f->rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		check_reads(test, &d->bp, s, e, ML_EXTENTS, sum.size);
+		refs_stream_close(s);
+		/* the child pages carry the holder's ID (F-REC-008) */
+		f->rv.holder = HOLDER + 1;
+		KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &f->rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), -REFS_EFSCORRUPTED);
+		dvol_close(d);
+	}
+}
+
+/* Resident data (F-REC-044 to F-REC-055) and where it is refused */
+static void stream_resident(struct kunit *test)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct drec *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+		u8 *v = kunit_kzalloc(test, 256, GFP_KERNEL);
+		u8 data[100], buf[128], k[8];
+		struct refs_stream_info si;
+		struct refs_recval rv = {};
+		struct refs_stream *s;
+		u32 vl, done;
+		u16 n;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, r);
+		KUNIT_ASSERT_NOT_NULL(test, v);
+		if (rb_layouts[i].minor < 7)
+			continue;	/* no composite keys on 3.4 */
+		KUNIT_ASSERT_EQ(test, dvol_init(d, i, 0), 0);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		for (j = 0; j < sizeof(data); j++)
+			data[j] = j * 3;
+		vl = rb_value(v, 0, data, sizeof(data), true);
+		n = key_data(k, false);
+		drow(r, k, n, v, vl);
+		make_rec(test, &d->bp, r, 100, 104, rb_rec_schema(&d->bp, false),
+			 &rv);
+		if (d->bp.minor < 14) {
+			/* resident data only in 0x1E0 records (FR-020) */
+			KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &rv,
+								   REFS_S_DATA,
+								   NULL, 0, &s),
+					-EOPNOTSUPP);
+			dvol_close(d);
+			continue;
+		}
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		refs_stream_stat(s, &si);
+		KUNIT_EXPECT_TRUE(test, si.resident);
+		KUNIT_EXPECT_EQ(test, si.size, 100);
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, 0, buf, sizeof(buf),
+						       &done), 0);
+		KUNIT_EXPECT_EQ(test, done, 100);
+		KUNIT_EXPECT_TRUE(test, !memcmp(buf, data, 100));
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, 90, buf, 50, &done), 0);
+		KUNIT_EXPECT_EQ(test, done, 10);
+		KUNIT_EXPECT_EQ(test, buf[0], data[90]);
+		refs_stream_close(s);
+		/* the standard information must agree (F-REC-084) */
+		rb_put64(rv.val + REFS_REC_STDINFO_OFF + REFS_SI_SIZE_OFF, 99);
+		KUNIT_ASSERT_EQ(test, refs_record_parse(rv.val, rv.len,
+							REFS_REC_FILE, &rv.rec), 0);
+		KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), -REFS_EFSCORRUPTED);
+		dvol_close(d);
+	}
+}
+
+/* Open a one-extent-set file built from @e with summary @sum */
+static int try_open(struct kunit *test, struct dvol *d, const struct rb_ext *e,
+		    u32 n, const struct rb_sum *sum, u64 std_size, u64 std_alloc,
+		    bool form34)
+{
+	struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	bool simple = d->bp.minor < 7;
+	struct refs_stream *s = NULL;
+	u32 tlen;
+	int ret;
+
+	f->table = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+	tlen = rb_stream_table(f->table, &d->bp, form34, e, n, sum);
+	data_rows(&f->r, simple, f->table, tlen, f->hdr, 1);
+	make_rec(test, &d->bp, &f->r, std_size, std_alloc,
+		 rb_rec_schema(&d->bp, false), &f->rv);
+	ret = refs_stream_open_rec(d->vol, &f->rv, REFS_S_DATA, NULL, 0, &s);
+	if (!ret) {
+		u8 buf[64];
+		u32 done;
+
+		ret = refs_stream_read(s, 0, buf, sizeof(buf), &done);
+		refs_stream_close(s);
+	}
+	return ret;
+}
+
+/* One case per refusal (FR-003, FR-021 to FR-024, FR-060) */
+static void stream_refusals(struct kunit *test)
+{
+	static const unsigned int layouts[] = { 0, 1, 5 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(layouts); i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		bool form34;
+		u32 cs;
+		struct rb_ext ok1[1] = { { 0, 2, C4(130), 0x50 } };
+		struct rb_ext flag[1] = { { 0, 2, C4(130), 0x70 } };
+		struct rb_ext ovl[2] = { { 0, 3, C4(130), 0x50 },
+					 { 2, 1, C4(140), 0x50 } };
+		struct rb_ext same[2] = { { 0, 1, C4(130), 0x50 },
+					  { 0, 1, C4(140), 0x50 } };
+		struct rb_ext cross[1] = { { 0, 70, C4(128), 0x50 } };
+		struct rb_ext csum[1] = { { 0, 1, C4(130), 0xD0 } };
+		struct rb_sum s2;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, layouts[i], 0), 0);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		cs = d->bp.cluster_size;
+		form34 = d->bp.minor < 7;
+		s2 = (struct rb_sum){ 2 * cs, 2 * cs, 2 * cs, 2 * cs, 0x1 };
+
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size,
+					       s2.alloc, form34), 0);
+		KUNIT_EXPECT_EQ(test, try_open(test, d, flag, 1, &s2, s2.size,
+					       s2.alloc, form34), -EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ovl, 2, &s2, s2.size,
+					       s2.alloc, form34),
+				-REFS_EFSCORRUPTED);
+		KUNIT_EXPECT_EQ(test, try_open(test, d, same, 2, &s2, s2.size,
+					       s2.alloc, form34),
+				-REFS_EFSCORRUPTED);
+		/* an extent longer than its container (F-REC-068) */
+		KUNIT_EXPECT_EQ(test, try_open(test, d, cross, 1, &s2, s2.size,
+					       s2.alloc, form34),
+				-REFS_EFSCORRUPTED);
+		/* the summary of the other form (F-REC-080) */
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size,
+					       s2.alloc, !form34),
+				-REFS_EFSCORRUPTED);
+		/* sizes that disagree; a valid data length below the size */
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size - 1,
+					       s2.alloc, form34),
+				-REFS_EFSCORRUPTED);
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size,
+					       s2.alloc - 1, form34),
+				-REFS_EFSCORRUPTED);
+		s2.vdl = cs;
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size,
+					       s2.alloc, form34), -EOPNOTSUPP);
+		s2.vdl = s2.size;
+		/* unknown summary flags */
+		s2.flags = 0x3;
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size,
+					       s2.alloc, form34), -EOPNOTSUPP);
+		s2.flags = 0x1;
+		/* digests that do not match the data (zeros) */
+		KUNIT_EXPECT_EQ(test, try_open(test, d, csum, 1, &s2, s2.size,
+					       s2.alloc, form34), -EIO);
+		dvol_close(d);
+
+		/* data in a compressed container (F-FEAT-027, FR-060) */
+		KUNIT_ASSERT_EQ(test, dvol_init(d, layouts[i],
+						REFS_CONT_FLAG_COMPRESSED), 0);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size,
+					       s2.alloc, form34), -EOPNOTSUPP);
+		dvol_close(d);
+	}
+}
+
+/*
+ * A 0x100 attribute row named @name (4 ASCII characters): the composite
+ * key of F-FEAT-042, or the simple form for 3.4 schemas
+ */
+static void logged_row(struct drec *r, bool simple, const char *name)
+{
+	static u8 val[16];
+	u8 k[16];
+	u16 n, i;
+
+	memset(k, 0, sizeof(k));
+	if (simple) {
+		rb_put16(k, 0x100);
+		n = 4;
+	} else {
+		rb_put16(k, 2);
+		rb_put16(k + 2, 0x8000);
+		rb_put16(k + 4, 0x100);
+		rb_put16(k + 6, 0x05);
+		n = 8;
+	}
+	for (i = 0; i < 4; i++)
+		rb_put16(k + n + 2 * i, name[i]);
+	drow(r, k, n + 8, val, sizeof(val));
+}
+
+/*
+ * A one-extent file whose summary header word (+0x00 of the 3.7 form) is
+ * @hdr0, whose standard information attributes are @attrs and that has a
+ * 0x100 attribute named @logged (or none: NULL); opened and read: 0 or
+ * the error
+ */
+static int try_efs(struct kunit *test, struct dvol *d, const struct rb_sum *sum,
+		   u32 hdr0, u32 attrs, const char *logged)
+{
+	struct rb_ext e[1] = { { 0, 2, C4(130), 0x50 } };
+	struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	bool simple = d->bp.minor < 7;
+	struct refs_stream *s = NULL;
+	u32 tlen;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->table = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f->table);
+	tlen = rb_stream_table(f->table, &d->bp, simple, e, 1, sum);
+	if (!simple)
+		rb_put32(f->table + REFS_IROOT_MIN_FIXED, hdr0);
+	if (logged)
+		logged_row(&f->r, simple, logged);
+	data_rows(&f->r, simple, f->table, tlen, f->hdr, 1);
+	make_rec(test, &d->bp, &f->r, sum->size, sum->alloc,
+		 rb_rec_schema(&d->bp, false), &f->rv);
+	rb_put32(f->rv.val + REFS_REC_STDINFO_OFF + REFS_SI_ATTR_OFF, attrs);
+	KUNIT_ASSERT_EQ(test, refs_record_parse(f->rv.val, f->rv.len,
+						REFS_REC_FILE, &f->rv.rec), 0);
+	ret = refs_stream_open_rec(d->vol, &f->rv, REFS_S_DATA, NULL, 0, &s);
+	if (!ret) {
+		u8 buf[64];
+		u32 done;
+
+		ret = refs_stream_read(s, 0, buf, sizeof(buf), &done);
+		refs_stream_close(s);
+	}
+	return ret;
+}
+
+/*
+ * EFS-encrypted files (F-FEAT-039 to F-FEAT-042, Q-012): attribute 0x4000
+ * or a "$EFS" attribute refuses the data before reading, also of an empty
+ * file; the summary
+ * header word 4 does not make a plain summary unreadable (F-REC-058); the
+ * encrypted stream flag alone is refused as an unknown form
+ */
+static void stream_efs(struct kunit *test)
+{
+	static const unsigned int layouts[] = { 0, 1, 5 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(layouts); i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct rb_sum s2, empty = { 0, 0, 0, 0, 0x1 };
+		u32 cs;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, layouts[i], 0), 0);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		cs = d->bp.cluster_size;
+		s2 = (struct rb_sum){ 2 * cs, 2 * cs, 2 * cs, 2 * cs, 0x1 };
+
+		KUNIT_EXPECT_EQ(test, try_efs(test, d, &s2, 0, 0x20, NULL), 0);
+		KUNIT_EXPECT_EQ(test, try_efs(test, d, &s2, 0, 0x4020, NULL),
+				-EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, try_efs(test, d, &empty, 4, 0x4020, NULL),
+				-EOPNOTSUPP);
+		/* the "$EFS" attribute alone; another 0x100 name is no mark */
+		KUNIT_EXPECT_EQ(test, try_efs(test, d, &s2, 0, 0x20, "$EFS"),
+				-EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, try_efs(test, d, &s2, 0, 0x20, "$TXF"), 0);
+		/* header word 4 on a plain summary: still the 3.7 form */
+		KUNIT_EXPECT_EQ(test, try_efs(test, d, &s2, 4, 0x20, NULL), 0);
+		/* the encrypted stream flag without the attribute */
+		s2.flags = 0x40000001;
+		KUNIT_EXPECT_EQ(test, try_efs(test, d, &s2, 4, 0x20, NULL),
+				-EOPNOTSUPP);
+		dvol_close(d);
+	}
+}
+
+/* Read @len bytes at @off of the stream; 0 or the error */
+static int rd(struct refs_stream *s, u64 off, u8 *buf, u32 len, u32 *done)
+{
+	return refs_stream_read(s, off, buf, len, done);
+}
+
+/*
+ * Integrity streams (F-FEAT-003 to F-FEAT-010, F-FEAT-025, FR-050 to
+ * FR-052): digests verified per unit; a flipped byte fails only the reads
+ * that touch its unit
+ */
+static void stream_checksums(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct dfile *f = kunit_kzalloc(test, 2 * sizeof(*f), GFP_KERNEL);
+		u8 *buf = kunit_kzalloc(test, 4 * 16384, GFP_KERNEL);
+		bool simple, f150;
+		struct refs_stream_info si;
+		struct refs_stream *s;
+		struct rb_sum s1, s2;
+		u32 cs, unit, tlen, done;
+		u16 fl;
+		struct rb_ext a[2], b[2];
+		u64 k, bad = 0;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, i, 0), 0);
+		cs = d->bp.cluster_size;
+		unit = cs == 4096 ? 4096 : 16384;
+		simple = d->bp.minor < 7;
+		/* 0x150 on 64 KiB 3.4/3.7 volumes, 0xD0 elsewhere (F-FEAT-003) */
+		f150 = cs == 65536 && d->bp.minor < 14;
+		fl = f150 ? 0x150 : 0xD0;
+		a[0] = (struct rb_ext){ 0, 3, C4(130), fl };
+		a[1] = (struct rb_ext){ 3, 2, C4(133), fl };
+		b[0] = (struct rb_ext){ 0, 2, C4(140), fl };
+		b[1] = (struct rb_ext){ 2, 1, C4(150), fl };
+		s1 = (struct rb_sum){ 5 * cs - 100, 5 * cs, 5 * cs - 100, 5 * cs,
+				      0x1 };
+		s2 = (struct rb_sum){ 3 * cs, 3 * cs, 3 * cs, 3 * cs, 0x1 };
+		for (k = 0; k < 2; k++) {
+			f[k].table = kunit_kzalloc(test, rb_page_size(&d->bp),
+						   GFP_KERNEL);
+			KUNIT_ASSERT_NOT_NULL(test, f[k].table);
+			tlen = rb_stream_table_vol(f[k].table, &d->bp, simple,
+						   k ? b : a, 2, k ? &s2 : &s1,
+						   d->img);
+			KUNIT_ASSERT_NE(test, tlen, 0);
+			data_rows(&f[k].r, simple, f[k].table, tlen, f[k].hdr, 1);
+			make_rec(test, &d->bp, &f[k].r, k ? s2.size : s1.size,
+				 k ? s2.alloc : s1.alloc,
+				 rb_rec_schema(&d->bp, false), &f[k].rv);
+		}
+		/* damage the first unit of file b after its digests were made */
+		d->img[140 * (u64)cs + 100] ^= 0x01;
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+
+		/* file a: every byte, all units verified */
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f[0].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		refs_stream_stat(s, &si);
+		KUNIT_EXPECT_TRUE(test, si.checksummed);
+		check_reads(test, &d->bp, s, a, 2, s1.size);
+		refs_stream_close(s);
+
+		/* file b: unit 0 is damaged */
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f[1].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		KUNIT_EXPECT_EQ(test, rd(s, 0, buf, 10, &done), -EIO);
+		KUNIT_EXPECT_EQ(test, done, 0);
+		KUNIT_EXPECT_EQ(test, rd(s, unit - 10, buf, 20, &done), -EIO);
+		KUNIT_ASSERT_EQ(test, rd(s, unit, buf, 2 * unit, &done), 0);
+		KUNIT_EXPECT_EQ(test, done, 2 * unit);
+		for (k = 0; k < done; k++)
+			if (buf[k] != expect(&d->bp, b, 2, unit + k))
+				bad++;
+		KUNIT_EXPECT_EQ(test, bad, 0);
+		refs_stream_close(s);
+
+		/* nocsum (spec 009 FR-020): the damaged unit reads as stored */
+		d->vol->nocsum = true;
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f[1].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		KUNIT_ASSERT_EQ(test, rd(s, 0, buf, unit, &done), 0);
+		KUNIT_EXPECT_EQ(test, done, unit);
+		for (k = 0, bad = 0; k < done; k++) {
+			u8 want = expect(&d->bp, b, 2, k);
+
+			if (k == 100)		/* the damaged byte */
+				want ^= 0x01;
+			if (buf[k] != want)
+				bad++;
+		}
+		KUNIT_EXPECT_EQ(test, bad, 0);
+		refs_stream_close(s);
+		/* an unknown checksum type stays refused with nocsum */
+		d->vol->vbr.csum_type = 4;
+		KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &f[0].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), -EOPNOTSUPP);
+		d->vol->vbr.csum_type = 2;
+		d->vol->nocsum = false;
+
+		/* a data checksum type the reader does not verify (F-FEAT-031) */
+		d->vol->vbr.csum_type = 4;
+		KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &f[0].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), -EOPNOTSUPP);
+		d->vol->vbr.csum_type = 2;
+		/* a row one digest short (F-FEAT-025) */
+		{
+			u8 *row = f[0].table + refs_le32(f[0].table) +
+				  REFS_IHDR_SIZE;
+
+			rb_put16(row + REFS_CROW_LEN_OFF,
+				 refs_le16(row + REFS_CROW_LEN_OFF) -
+				 (cs == 4096 ? 4 : 8));
+			memset(&f[0].r, 0, sizeof(f[0].r));
+			data_rows(&f[0].r, simple, f[0].table, tlen, f[0].hdr, 1);
+			make_rec(test, &d->bp, &f[0].r, s1.size, s1.alloc,
+				 rb_rec_schema(&d->bp, false), &f[0].rv);
+			KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &f[0].rv,
+								   REFS_S_DATA, NULL,
+								   0, &s),
+					-REFS_EFSCORRUPTED);
+		}
+		dvol_close(d);
+	}
+}
+
+/* Keys of named streams and of 0x200 stream sets (F-STRM-003, F-STRM-014) */
+static u16 key_stream(u8 *k, bool simple, const char *name)
+{
+	u16 h = simple ? 4 : 8, i;
+
+	memset(k, 0, h);
+	if (simple) {
+		rb_put16(k, 0xB0);
+	} else {
+		rb_put16(k, 2);
+		rb_put16(k + 2, 0x8000);
+		rb_put16(k + 4, 0xB0);
+		rb_put16(k + 6, 5);
+	}
+	for (i = 0; name[i]; i++)
+		rb_put16(k + h + 2 * i, (u8)name[i]);
+	return h + 2 * i;
+}
+
+static u16 key_set(u8 *k, u64 sid, u64 e0, u64 e1, u64 e2)
+{
+	memset(k, 0, 72);
+	rb_put16(k, 3);
+	rb_put16(k + 8 + 2, 0x0C);
+	rb_put16(k + 8 + 4, 2);
+	rb_put16(k + 8 + 6, 0x20);
+	rb_put16(k + 16 + 2, 0x01);
+	rb_put16(k + 16 + 4, 8);
+	rb_put16(k + 16 + 6, 0x28);
+	rb_put16(k + 24 + 2, 0x0E);
+	rb_put16(k + 24 + 4, 24);
+	rb_put16(k + 24 + 6, 0x30);
+	rb_put16(k + 0x20, 0x200);
+	rb_put64(k + 0x28, sid);
+	rb_put64(k + 0x30, e0);
+	rb_put64(k + 0x38, e1);
+	rb_put64(k + 0x40, e2);
+	return 72;
+}
+
+/* UTF-16LE of an ASCII name, for opening by name */
+static u16 u16name(u8 *out, const char *name)
+{
+	u16 i;
+
+	for (i = 0; name[i]; i++)
+		rb_put16(out + 2 * i, (u8)name[i]);
+	return i;
+}
+
+static int open_name(struct dvol *d, struct refs_recval *rv,
+		     enum refs_stream_kind kind, const char *name,
+		     struct refs_stream **s)
+{
+	u8 n16[64];
+
+	return refs_stream_open_rec(d->vol, rv, kind, n16, u16name(n16, name),
+				    s);
+}
+
+/* A snapshot's 0xB0 value: flags 0x1C000000, sizes, layer, time */
+static u32 snap_value(u8 *v, u64 elem, u64 size)
+{
+	memset(v, 0, 0x54);
+	rb_put32(v, 0x1C000000);
+	rb_put32(v + 4, 0x54 - 0x0C);
+	rb_put16(v + 8, 0x0C);
+	rb_put64(v + 0x18, size);
+	rb_put64(v + 0x20, size);
+	rb_put64(v + 0x28, size);
+	rb_put64(v + 0x44, elem);
+	rb_put64(v + 0x4C, 133000000000000000ULL + elem);
+	return 0x54;
+}
+
+/* The streams Linux shows (spec 009): count them */
+static int map_count(void *ctx, const struct refs_map_stream *ms)
+{
+	(*(u32 *)ctx)++;
+	return ms->len ? 0 : -EINVAL;
+}
+
+struct seen {
+	u32 n, snaps;
+	u64 size[8];
+	u16 first[8];
+};
+
+static int see(void *ctx, const struct refs_stream_ent *se)
+{
+	struct seen *sn = ctx;
+
+	if (sn->n < 8) {
+		sn->size[sn->n] = se->size;
+		sn->first[sn->n] = se->name_len ? refs_le16(se->name) : 0;
+	}
+	sn->n++;
+	sn->snaps += se->snapshot;
+	return 0;
+}
+
+struct snapfile {
+	struct drec r;
+	u8 *tab[3];
+	u8 hdr[40];
+	u8 sv[2][0x54];
+	struct refs_recval rv;
+};
+
+/*
+ * A file with two snapshots, like two-snaps.bin (F-FEAT-017): base layer
+ * 0x1001 (snap1, 4 clusters), 0x1002 (snap2, rewrites cluster 0), live
+ * 0x1000 (rewrites cluster 2). @fault: 0 none, 1 header counts 2 layers,
+ * 2 a missing parent, 3 a cycle, 4 snap2's sizes differ from its layer.
+ */
+static void snap_make(struct kunit *test, struct dvol *d, struct snapfile *f,
+		      int fault)
+{
+	static const u64 elem[3] = { 0x1001, 0x1002, 0x1000 };
+	u64 parent[3] = { 8, 0x1001, 0x1002 };
+	struct rb_ext base[1] = { { 0, 4, C4(130), 0x50 } };
+	struct rb_ext l2[1] = { { 0, 1, C4(140), 0x50 } };
+	struct rb_ext live[1] = { { 2, 1, C4(145), 0x50 } };
+	const struct rb_ext *ext[3] = { base, l2, live };
+	u32 cs = d->bp.cluster_size, i, tlen;
+	struct rb_sum sum = { 4 * cs, 4 * cs, 4 * cs, 4 * cs, 0x1 };
+	u8 k[96];
+	u16 n;
+
+	if (fault == 2)
+		parent[1] = 0x1005;
+	if (fault == 3)
+		parent[0] = 0x1000;
+	memset(&f->r, 0, sizeof(f->r));
+	memset(f->hdr, 0, sizeof(f->hdr));
+	rb_put64(f->hdr, 0x1003);
+	rb_put64(f->hdr + 8, fault == 1 ? 2 : 3);
+	n = key_elem(k, 8, 8, 1);
+	drow(&f->r, k, n, f->hdr, 40);
+	for (i = 0; i < 3; i++) {
+		f->tab[i] = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, f->tab[i]);
+		tlen = rb_stream_table(f->tab[i], &d->bp, false, ext[i], 1, &sum);
+		n = key_elem(k, elem[i], parent[i], 0);
+		drow(&f->r, k, n, f->tab[i], tlen);
+	}
+	n = key_stream(k, false, "snap1");
+	drow(&f->r, k, n, f->sv[0], snap_value(f->sv[0], 0x1001, 4 * cs));
+	n = key_stream(k, false, "snap2");
+	drow(&f->r, k, n, f->sv[1],
+	     snap_value(f->sv[1], 0x1002, fault == 4 ? 3 * cs : 4 * cs));
+	make_rec(test, &d->bp, &f->r, 4 * cs, 4 * cs,
+		 rb_rec_schema(&d->bp, false), &f->rv);
+}
+
+/* Stream snapshots: live data and each snapshot (F-FEAT-011 to F-FEAT-019) */
+static void stream_snapshots(struct kunit *test)
+{
+	static const unsigned int layouts[] = { 1, 2, 4, 5 };	/* 3.7, 3.14 */
+	unsigned int i, f;
+
+	for (i = 0; i < ARRAY_SIZE(layouts); i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct snapfile *sf = kunit_kzalloc(test, 5 * sizeof(*sf),
+						    GFP_KERNEL);
+		/* what each view must read, cluster by cluster */
+		struct rb_ext live[4], s2[4], s1[1];
+		struct refs_stream_info si;
+		struct refs_stream *s;
+		u32 cs;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, sf);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, layouts[i], 0), 0);
+		cs = d->bp.cluster_size;
+		for (f = 0; f < 5; f++)
+			snap_make(test, d, &sf[f], f);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		live[0] = (struct rb_ext){ 0, 1, C4(140), 0x50 };
+		live[1] = (struct rb_ext){ 1, 1, C4(131), 0x50 };
+		live[2] = (struct rb_ext){ 2, 1, C4(145), 0x50 };
+		live[3] = (struct rb_ext){ 3, 1, C4(133), 0x50 };
+		s2[0] = live[0];
+		s2[1] = live[1];
+		s2[2] = (struct rb_ext){ 2, 1, C4(132), 0x50 };
+		s2[3] = live[3];
+		s1[0] = (struct rb_ext){ 0, 4, C4(130), 0x50 };
+
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &sf[0].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		refs_stream_stat(s, &si);
+		KUNIT_EXPECT_EQ(test, si.layers, 3);
+		check_reads(test, &d->bp, s, live, 4, 4 * cs);
+		refs_stream_close(s);
+		/* two snapshots listed, none shown by Linux before 1.2 */
+		{
+			struct seen sn = {};
+			u32 shown = 0;
+
+			KUNIT_ASSERT_EQ(test, refs_stream_list_rec(d->vol,
+								   &sf[0].rv,
+								   see, &sn), 0);
+			KUNIT_EXPECT_EQ(test, sn.snaps, 2);
+			KUNIT_ASSERT_EQ(test, refs_map_streams_rec(d->vol,
+								   &sf[0].rv,
+								   map_count,
+								   &shown), 0);
+			KUNIT_EXPECT_EQ(test, shown, sn.n - sn.snaps);
+		}
+		KUNIT_ASSERT_EQ(test, open_name(d, &sf[0].rv, REFS_S_SNAPSHOT,
+						"snap2", &s), 0);
+		refs_stream_stat(s, &si);
+		KUNIT_EXPECT_EQ(test, si.layers, 2);
+		check_reads(test, &d->bp, s, s2, 4, 4 * cs);
+		refs_stream_close(s);
+		KUNIT_ASSERT_EQ(test, open_name(d, &sf[0].rv, REFS_S_SNAPSHOT,
+						"snap1", &s), 0);
+		check_reads(test, &d->bp, s, s1, 1, 4 * cs);
+		refs_stream_close(s);
+		/* not a snapshot by that name; a snapshot is not a stream */
+		KUNIT_EXPECT_EQ(test, open_name(d, &sf[0].rv, REFS_S_SNAPSHOT,
+						"snap3", &s), -ENOENT);
+		KUNIT_EXPECT_EQ(test, open_name(d, &sf[0].rv, REFS_S_NAMED,
+						"snap1", &s), -ENOENT);
+		/* faults: layer count, missing parent, cycle, snapshot sizes */
+		KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &sf[1].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), -REFS_EFSCORRUPTED);
+		KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &sf[2].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), -REFS_EFSCORRUPTED);
+		KUNIT_EXPECT_EQ(test, open_name(d, &sf[3].rv, REFS_S_SNAPSHOT,
+						"snap1", &s), -REFS_EFSCORRUPTED);
+		KUNIT_EXPECT_EQ(test, open_name(d, &sf[4].rv, REFS_S_SNAPSHOT,
+						"snap2", &s), -REFS_EFSCORRUPTED);
+		dvol_close(d);
+	}
+}
+
+/*
+ * Named streams (F-STRM-002 to F-STRM-017): resident, split over rows,
+ * empty, non-resident sets matched by ID, on a file and on a directory;
+ * the listing; and the reference faults
+ */
+static void stream_named(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct drec *r = kunit_kzalloc(test, 3 * sizeof(*r), GFP_KERNEL);
+		u8 *big = kunit_kzalloc(test, 6000, GFP_KERNEL);
+		u8 *v = kunit_kzalloc(test, 8 * 6200, GFP_KERNEL);
+		u8 *tab = kunit_kzalloc(test, 2 * 65536, GFP_KERNEL);
+		struct refs_recval rv[3] = {};
+		struct rb_ext ne0[1], ne2[1], ns0[1];
+		struct refs_stream_info si;
+		struct refs_stream *s;
+		struct seen sn = {};
+		u8 k[96], hdr[2][40], sid[4];
+		bool simple;
+		u32 cs, j, vl, tl, done;
+		u16 n;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, r);
+		KUNIT_ASSERT_NOT_NULL(test, big);
+		KUNIT_ASSERT_NOT_NULL(test, v);
+		KUNIT_ASSERT_NOT_NULL(test, tab);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, i, 0), 0);
+		cs = d->bp.cluster_size;
+		simple = d->bp.minor < 7;
+		for (j = 0; j < 6000; j++)
+			big[j] = j * 11 + 5;
+
+		/* file 0: resident "small" (40 bytes) and "empty" (0 bytes) */
+		vl = rb_value(v, 0, big, 40, false);
+		n = key_stream(k, simple, "small");
+		drow(&r[0], k, n, v, vl);
+		vl = rb_value(v + 6200, 0, big, 0, false);
+		n = key_stream(k, simple, "empty");
+		drow(&r[0], k, n, v + 6200, vl);
+		/* on 3.4 and 3.7 a 5,000-byte stream split over two rows */
+		if (d->bp.minor < 14) {
+			vl = rb_value(v + 2 * 6200, 0, big, 5000, false);
+			n = key_stream(k, simple, "split");
+			dpart(&r[0], k, n, v + 2 * 6200, 3000, vl, 0);
+			dpart(&r[0], k, n, v + 2 * 6200 + 3000, vl - 3000, vl,
+			      3000);
+		}
+		/* on 3.14 two non-resident streams, IDs 0xF000 and 0xF002 */
+		if (d->bp.minor >= 14) {
+			ne0[0] = (struct rb_ext){ 0, 2, C4(160), 0x50 };
+			ne2[0] = (struct rb_ext){ 0, 1, C4(165), 0x50 };
+			for (j = 0; j < 2; j++) {
+				struct rb_sum sm = { j ? cs - 3 : 2 * cs - 10,
+						     j ? cs : 2 * cs,
+						     j ? cs - 3 : 2 * cs - 10,
+						     j ? cs : 2 * cs, 0x1 };
+				u64 id = j ? 0xF002 : 0xF000;
+
+				rb_put32(sid, id);
+				vl = rb_value(v + (3 + j) * 6200, 0x10000000, sid,
+					      sm.size, false);
+				n = key_stream(k, false, j ? "nr2" : "nr0");
+				drow(&r[0], k, n, v + (3 + j) * 6200, vl);
+				memset(hdr[j], 0, 40);
+				rb_put64(hdr[j], 0x1001);
+				rb_put64(hdr[j] + 8, 1);
+				n = key_set(k, id, 8, 8, 1);
+				drow(&r[0], k, n, hdr[j], 40);
+				tl = rb_stream_table(tab + j * 65536, &d->bp, false,
+						     j ? ne2 : ne0, 1, &sm);
+				n = key_set(k, id, 0x1000, 8, 0);
+				drow(&r[0], k, n, tab + j * 65536, tl);
+			}
+		}
+		make_rec(test, &d->bp, &r[0], 0, 0, rb_rec_schema(&d->bp, false),
+			 &rv[0]);
+		/* a directory with a stream (F-STRM-002) */
+		vl = rb_value(v + 5 * 6200, 0, big + 100, 50, false);
+		n = key_stream(k, simple, "dirs");
+		drow(&r[1], k, n, v + 5 * 6200, vl);
+		make_rec_kind(test, &d->bp, &r[1], 0, 0,
+			      rb_rec_schema(&d->bp, true), true, &rv[1]);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+
+		KUNIT_ASSERT_EQ(test, open_name(d, &rv[0], REFS_S_NAMED, "small",
+						&s), 0);
+		refs_stream_stat(s, &si);
+		KUNIT_EXPECT_TRUE(test, si.resident);
+		KUNIT_EXPECT_EQ(test, si.size, 40);
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, 0, v + 7 * 6200, 100,
+						       &done), 0);
+		KUNIT_EXPECT_EQ(test, done, 40);
+		KUNIT_EXPECT_TRUE(test, !memcmp(v + 7 * 6200, big, 40));
+		refs_stream_close(s);
+		KUNIT_ASSERT_EQ(test, open_name(d, &rv[0], REFS_S_NAMED, "empty",
+						&s), 0);
+		refs_stream_stat(s, &si);
+		KUNIT_EXPECT_EQ(test, si.size, 0);
+		refs_stream_close(s);
+		if (d->bp.minor < 14) {
+			KUNIT_ASSERT_EQ(test, open_name(d, &rv[0], REFS_S_NAMED,
+							"split", &s), 0);
+			KUNIT_ASSERT_EQ(test, refs_stream_read(s, 0, v + 7 * 6200,
+							       6000, &done), 0);
+			KUNIT_EXPECT_EQ(test, done, 5000);
+			KUNIT_EXPECT_TRUE(test, !memcmp(v + 7 * 6200, big, 5000));
+			refs_stream_close(s);
+		} else {
+			KUNIT_ASSERT_EQ(test, open_name(d, &rv[0], REFS_S_NAMED,
+							"nr2", &s), 0);
+			refs_stream_stat(s, &si);
+			KUNIT_EXPECT_FALSE(test, si.resident);
+			check_reads(test, &d->bp, s, ne2, 1, cs - 3);
+			refs_stream_close(s);
+			KUNIT_ASSERT_EQ(test, open_name(d, &rv[0], REFS_S_NAMED,
+							"nr0", &s), 0);
+			check_reads(test, &d->bp, s, ne0, 1, 2 * cs - 10);
+			refs_stream_close(s);
+		}
+		KUNIT_EXPECT_EQ(test, open_name(d, &rv[0], REFS_S_NAMED, "none",
+						&s), -ENOENT);
+		/* names are matched exactly as stored */
+		KUNIT_EXPECT_EQ(test, open_name(d, &rv[0], REFS_S_NAMED, "SMALL",
+						&s), -ENOENT);
+		KUNIT_ASSERT_EQ(test, open_name(d, &rv[1], REFS_S_NAMED, "dirs",
+						&s), 0);
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, 0, v + 7 * 6200, 64,
+						       &done), 0);
+		KUNIT_EXPECT_EQ(test, done, 50);
+		KUNIT_EXPECT_EQ(test, v[7 * 6200], big[100]);
+		refs_stream_close(s);
+		KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &rv[1],
+							   REFS_S_DATA, NULL, 0,
+							   &s), -EISDIR);
+
+		/* listing (FR-071) */
+		KUNIT_ASSERT_EQ(test, refs_stream_list_rec(d->vol, &rv[0], see,
+							   &sn), 0);
+		KUNIT_EXPECT_EQ(test, sn.n, d->bp.minor >= 14 ? 4 : 3);
+		KUNIT_EXPECT_EQ(test, sn.snaps, 0);
+		/* Linux shows every one of them (spec 009) */
+		sn.n = 0;
+		KUNIT_ASSERT_EQ(test, refs_map_streams_rec(d->vol, &rv[0],
+							   map_count, &sn.n), 0);
+		KUNIT_EXPECT_EQ(test, sn.n, d->bp.minor >= 14 ? 4 : 3);
+
+		/* reference faults on 3.14: no set, a set with two layers */
+		if (d->bp.minor >= 14) {
+			ns0[0] = (struct rb_ext){ 0, 1, C4(160), 0x50 };
+			memset(&r[2], 0, sizeof(r[2]));
+			rb_put32(sid, 0xF004);
+			vl = rb_value(v + 6 * 6200, 0x10000000, sid, cs, false);
+			n = key_stream(k, false, "lost");
+			drow(&r[2], k, n, v + 6 * 6200, vl);
+			make_rec(test, &d->bp, &r[2], 0, 0, REFS_SCHEMA_FILE_314,
+				 &rv[2]);
+			KUNIT_EXPECT_EQ(test, open_name(d, &rv[2], REFS_S_NAMED,
+							"lost", &s),
+					-REFS_EFSCORRUPTED);
+			/* the same ID, a header counting two layers, two tables */
+			{
+				struct rb_sum sm = { cs, cs, cs, cs, 0x1 };
+
+				rb_put64(hdr[0] + 8, 2);
+				n = key_set(k, 0xF004, 8, 8, 1);
+				drow(&r[2], k, n, hdr[0], 40);
+				tl = rb_stream_table(tab, &d->bp, false, ns0, 1, &sm);
+				n = key_set(k, 0xF004, 0x1000, 0x1001, 0);
+				drow(&r[2], k, n, tab, tl);
+				n = key_set(k, 0xF004, 0x1001, 8, 0);
+				drow(&r[2], k, n, tab, tl);
+				make_rec(test, &d->bp, &r[2], 0, 0,
+					 REFS_SCHEMA_FILE_314, &rv[2]);
+				KUNIT_EXPECT_EQ(test, open_name(d, &rv[2],
+								REFS_S_NAMED,
+								"lost", &s),
+						-EOPNOTSUPP);
+			}
+		}
+		dvol_close(d);
+	}
+}
+
+/* The layer set: header count, missing data, directories (FR-021, FR-030) */
+static void stream_set_refusals(struct kunit *test)
+{
+	struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+	struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct rb_ext e[1] = { { 0, 1, C4(130), 0x50 } };
+	struct refs_stream *s;
+	struct rb_sum sum;
+	u32 tlen, cs;
+
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, dvol_init(d, 2, 0), 0);		/* 3.14 */
+	KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+	cs = d->bp.cluster_size;
+	sum = (struct rb_sum){ cs, cs, cs, cs, 0x1 };
+	f->table = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f->table);
+	tlen = rb_stream_table(f->table, &d->bp, false, e, 1, &sum);
+	/* the header counts two layers, one exists (F-FEAT-013) */
+	data_rows(&f->r, false, f->table, tlen, f->hdr, 2);
+	make_rec(test, &d->bp, &f->r, cs, cs, REFS_SCHEMA_FILE_314, &f->rv);
+	KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &f->rv, REFS_S_DATA,
+						   NULL, 0, &s),
+			-REFS_EFSCORRUPTED);
+	/* no data attribute at all */
+	memset(&f->r, 0, sizeof(f->r));
+	make_rec(test, &d->bp, &f->r, 0, 0, REFS_SCHEMA_FILE_314, &f->rv);
+	KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &f->rv, REFS_S_DATA,
+						   NULL, 0, &s),
+			-REFS_EFSCORRUPTED);
+	/* a directory has no unnamed data */
+	f->rv.rec.is_dir = true;
+	KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &f->rv, REFS_S_DATA,
+						   NULL, 0, &s), -EISDIR);
+	dvol_close(d);
+}
+
+/* The fuzz seed records open and read cleanly (spec 005 T016) */
+static void stream_seed_records(struct kunit *test)
+{
+	unsigned int i;
+	int kind;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct refs_bparams bp = rb_layouts[i];
+		u8 *img = rb_data_volume(&bp);
+		u8 *out = kunit_kzalloc(test, rb_page_size(&bp), GFP_KERNEL);
+		u8 *buf = kunit_kzalloc(test, 4096, GFP_KERNEL);
+		struct refs_volume *vol = NULL;
+		struct refs_dev *dev = NULL;
+
+		KUNIT_ASSERT_NOT_NULL(test, img);
+		KUNIT_ASSERT_NOT_NULL(test, out);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		bp.clusters = RB_BIG_CLUSTERS;
+		for (kind = 0; kind < RB_SEED_KINDS; kind++) {
+			struct refs_recval rv = {};
+			struct refs_stream *s;
+			u8 nm[4] = { 's', 0, '1', 0 };
+			u32 done;
+			int ret;
+
+			rv.len = rb_seed_record(out, &bp, kind, img);
+			KUNIT_ASSERT_NE(test, rv.len, 0);
+			rv.val = out;
+			rv.holder = HOLDER;
+			KUNIT_ASSERT_EQ(test, refs_record_parse(out, rv.len,
+								REFS_REC_FILE, &rv.rec),
+					0);
+			if (!dev) {
+				ret = refs_memdev_create(img, rb_bytes(&bp), &dev);
+				KUNIT_ASSERT_EQ(test, ret, 0);
+				ret = refs_volume_open(dev, NULL, &vol);
+				KUNIT_ASSERT_EQ(test, ret, 0);
+			}
+			if (kind == 4)
+				ret = refs_stream_open_rec(vol, &rv, REFS_S_NAMED,
+							   nm, 2, &s);
+			else
+				ret = refs_stream_open_rec(vol, &rv, REFS_S_DATA,
+							   NULL, 0, &s);
+			KUNIT_ASSERT_EQ(test, ret, 0);
+			KUNIT_EXPECT_EQ(test, refs_stream_read(s, 0, buf, 4096,
+							       &done), 0);
+			refs_stream_close(s);
+		}
+		refs_volume_close(vol);
+		refs_dev_put(dev);
+		refs_free(img);
+	}
+}
+
+static struct kunit_case refs_stream_test_cases[] = {
+	KUNIT_CASE(stream_extents_and_holes),
+	KUNIT_CASE(stream_31_schemas),
+	KUNIT_CASE_SLOW(stream_multilevel),	/* about 22 s */
+	KUNIT_CASE(stream_resident),
+	KUNIT_CASE(stream_refusals),
+	KUNIT_CASE(stream_efs),
+	KUNIT_CASE(stream_checksums),
+	KUNIT_CASE(stream_set_refusals),
+	KUNIT_CASE(stream_snapshots),
+	KUNIT_CASE(stream_named),
+	KUNIT_CASE(stream_seed_records),
+	{}
+};
+
+static struct kunit_suite refs_stream_test_suite = {
+	.name = "refs_stream",
+	.test_cases = refs_stream_test_cases,
+};
+
+kunit_test_suite(refs_stream_test_suite);

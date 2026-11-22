@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_user_test.c - KUnit-style tests of the userspace back end: file
+ * devices and allocation failures. Userspace only (the kernel back end gets
+ * its own tests with the block-device reader in spec 008). Test data is
+ * invented and written to a temporary file.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+#include <kunit/test.h>
+
+#include "refs_user.h"
+#include "refs_btree.h"
+#include "refs_crc.h"
+#include "refs_ns.h"
+#include "refs_utf.h"
+#include "refs_sha256.h"
+#include "refs_le.h"
+#include "tests/refs_build.h"
+
+static const u8 content[32] = "linux-refs test file, invented.";
+
+static int make_file(char *path, size_t pathlen)
+{
+	const char *tmp = getenv("TMPDIR");
+	int fd;
+
+	snprintf(path, pathlen, "%s/refs-user-test.XXXXXX", tmp ? tmp : "/tmp");
+	fd = mkstemp(path);
+	if (fd < 0)
+		return -1;
+	if (write(fd, content, sizeof(content)) != (ssize_t)sizeof(content)) {
+		close(fd);
+		unlink(path);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+static void filedev_reads(struct kunit *test)
+{
+	struct refs_dev *dev = NULL;
+	char path[512];
+	u8 buf[8];
+
+	KUNIT_ASSERT_EQ(test, make_file(path, sizeof(path)), 0);
+	KUNIT_ASSERT_EQ(test, refs_filedev_open(path, &dev), 0);
+	unlink(path);
+	KUNIT_EXPECT_EQ(test, dev->size, sizeof(content));
+	KUNIT_EXPECT_EQ(test, refs_dev_read(dev, 6, buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_MEMEQ(test, buf, content + 6, sizeof(buf));
+	KUNIT_EXPECT_EQ(test, refs_dev_read(dev, 24, buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_EQ(test, refs_dev_read(dev, 25, buf, sizeof(buf)), -ERANGE);
+	refs_dev_put(dev);
+}
+
+static void filedev_open_errors(struct kunit *test)
+{
+	struct refs_dev *dev = NULL;
+
+	KUNIT_EXPECT_EQ(test, refs_filedev_open("/nonexistent/refs-test", &dev),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open("/", &dev), -EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open(NULL, &dev), -EINVAL);
+}
+
+static void allocation_failure(struct kunit *test)
+{
+	struct refs_dev *dev = NULL;
+	char path[512];
+
+	refs_user_fail_alloc_after(0);
+	KUNIT_EXPECT_EQ(test, refs_memdev_create(content, 4, &dev), -ENOMEM);
+	refs_user_fail_alloc_after(1);	/* the device works, its copy fails */
+	KUNIT_EXPECT_EQ(test, refs_memdev_create(content, 4, &dev), -ENOMEM);
+	refs_user_fail_alloc_after(0);
+	KUNIT_ASSERT_EQ(test, make_file(path, sizeof(path)), 0);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open(path, &dev), -ENOMEM);
+	unlink(path);
+	refs_user_fail_alloc_after(-1);
+	KUNIT_EXPECT_EQ(test, refs_memdev_create(content, 4, &dev), 0);
+	refs_dev_put(dev);
+}
+
+static int count_rows(void *ctx, const struct refs_row *row)
+{
+	(*(u32 *)ctx)++;
+	return 0;
+}
+
+/*
+ * Every allocation of a walk and of a lookup fails in turn (visited set,
+ * key buffers, pages): each attempt ends with -ENOMEM or succeeds, never
+ * crashes or leaks (the sanitizer build checks leaks).
+ */
+static void btree_allocation_failure(struct kunit *test)
+{
+	static const struct refs_bparams bp = { 14, 4096, 128 };
+	struct refs_dev *dev = NULL;
+	struct refs_pageref root;
+	struct refs_pctx pc;
+	struct refs_tree t = {};
+	struct refs_vbr v;
+	u8 sec[512], ref[48], key[16];
+	u64 ids[60];
+	u8 *vol = calloc(1, rb_bytes(&bp));
+	u32 npages, rows, i;
+	int n, ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, vol);
+	for (i = 0; i < 60; i++)
+		ids[i] = 0x700 + 2 * i;
+	KUNIT_ASSERT_EQ(test, rb_tree(vol, &bp, 1, 2, 0xE030, ids, 60, 4, 4, 0,
+				      ref, &npages), 0);
+	rb_vbr(sec, &bp);
+	KUNIT_ASSERT_EQ(test, refs_vbr_parse(sec, 512, rb_bytes(&bp), false, &v),
+			0);
+	KUNIT_ASSERT_EQ(test, refs_memdev_create(vol, rb_bytes(&bp), &dev), 0);
+	free(vol);
+	KUNIT_ASSERT_EQ(test, refs_pageref_parse(ref, 48, 48, 4, &root), 0);
+	pc.dev = dev;
+	pc.v = &v;
+	pc.volsig = RB_VOLSIG;
+	t.pc = &pc;
+	t.cmap = NULL;
+	t.root = &root;
+	t.table_id = 2;
+	t.cmp = refs_cmp_obj_key;
+
+	for (n = 0; n < 200; n++) {
+		rows = 0;
+		refs_user_fail_alloc_after(n);
+		ret = refs_tree_iter(&t, count_rows, &rows, NULL);
+		refs_user_fail_alloc_after(-1);
+		if (!ret)
+			break;
+		KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	}
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, rows, 60);
+	KUNIT_EXPECT_GT(test, n, 2);	/* pages and the visited set failed */
+
+	rb_obj_key(key, ids[37]);
+	for (n = 0; n < 50; n++) {
+		rows = 0;
+		refs_user_fail_alloc_after(n);
+		ret = refs_tree_lookup(&t, key, 16, count_rows, &rows, NULL);
+		refs_user_fail_alloc_after(-1);
+		if (!ret)
+			break;
+		KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	}
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, rows, 1);
+	refs_dev_put(dev);
+}
+
+/* Every allocation of a path resolution fails in turn: -ENOMEM or success */
+static void ns_resolve_allocation_failure(struct kunit *test)
+{
+	struct refs_bparams bp = rb_layouts[2];
+	struct rb_vol_opts o = { .nobj = 3, .per_leaf = 8, .ns = true,
+				 .ns_dirs = true };
+	struct refs_volume *vol = NULL;
+	struct refs_dev *dev = NULL;
+	struct refs_ns *ns = NULL;
+	static const char path[] = "/Docs/hl-a.bin";
+	struct refs_entry e;
+	u8 buf[64];
+	int n, ret;
+	u16 i;
+
+	bp.clusters = RB_BIG_CLUSTERS;
+	KUNIT_ASSERT_EQ(test, rb_volume_ex_dev(&bp, &o, &dev), 0);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+	KUNIT_ASSERT_EQ(test, refs_ns_open(vol, &ns), 0);
+	for (i = 0; path[i]; i++)
+		rb_put16(buf + 2 * i, path[i]);
+	for (n = 0; n < 400; n++) {
+		refs_user_fail_alloc_after(n);
+		ret = refs_ns_resolve(ns, buf, i, &e, NULL);
+		refs_user_fail_alloc_after(-1);
+		if (!ret && !e.rec_err)
+			break;
+		KUNIT_EXPECT_TRUE(test, ret == -ENOMEM || e.rec_err == -ENOMEM);
+	}
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, e.rec.link_count, 3);
+	KUNIT_EXPECT_GT(test, n, 5);
+	refs_ns_close(ns);
+	refs_volume_close(vol);
+	refs_dev_put(dev);
+}
+
+/* UTF-8 to UTF-16LE and back for display (spec 004 FR-060, T010) */
+/* SHA-256 test vectors (FIPS 180-4 examples, spec 005 T012) */
+static void sha256_vectors(struct kunit *test)
+{
+	static const char *const in[3] = {
+		"", "abc",
+		"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" };
+	static const char *const want[3] = {
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+		"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" };
+	static u8 million[1000];
+	struct refs_sha256 c;
+	u8 dig[32];
+	char hex[65];
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		refs_sha256_init(&c);
+		refs_sha256_update(&c, in[i], strlen(in[i]));
+		refs_sha256_final(&c, dig);
+		refs_sha256_hex(dig, hex);
+		KUNIT_EXPECT_EQ_MSG(test, strcmp(hex, want[i]), 0, "vector %d: %s", i, hex);
+	}
+	/* one million "a", in pieces of 1000 */
+	memset(million, 'a', sizeof(million));
+	refs_sha256_init(&c);
+	for (i = 0; i < 1000; i++)
+		refs_sha256_update(&c, million, sizeof(million));
+	refs_sha256_final(&c, dig);
+	refs_sha256_hex(dig, hex);
+	{
+		static const char m[] =
+			"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+
+		KUNIT_EXPECT_EQ(test, strcmp(hex, m), 0);
+	}
+}
+
+/* The sliced CRC-64 equals the generic one at every length and offset */
+static void crc64_sliced(struct kunit *test)
+{
+	static u8 buf[300];
+	u64 seed = 0x9E3779B97F4A7C15ULL;
+	size_t off, len;
+
+	for (off = 0; off < sizeof(buf); off++) {
+		seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+		buf[off] = seed >> 56;
+	}
+	for (off = 0; off < 9; off++)
+		for (len = 0; len + off <= sizeof(buf); len += 7)
+			KUNIT_EXPECT_EQ_MSG(test,
+					    refs_crc64_update(~0ULL, buf + off, len),
+					    refs_crc64_generic(~0ULL, buf + off, len),
+					    "offset %zu length %zu", off, len);
+	/* the check value of CRC-64/NVME: "123456789" */
+	KUNIT_EXPECT_EQ(test, refs_crc64_nvme("123456789", 9),
+			0xAE8B14860A799888ULL);
+}
+
+static char logged[128];
+static int logged_level = -1;
+
+static void capture(enum refs_log_level level, const char *line)
+{
+	logged_level = level;
+	snprintf(logged, sizeof(logged), "%s", line);
+}
+
+/* The logging hook (spec 007 T004): a core line reaches the hook */
+static void log_hook(struct kunit *test)
+{
+	refs_user_set_log_quiet(false);
+	refs_user_set_log_fn(capture);
+	refs_log(REFS_LOG_WARN, "invented %d", 42);
+	refs_user_set_log_fn(NULL);
+	refs_user_set_log_quiet(!getenv("REFS_TEST_LOG"));	/* as the runner */
+	KUNIT_EXPECT_EQ(test, logged_level, REFS_LOG_WARN);
+	KUNIT_EXPECT_EQ(test, strcmp(logged, "invented 42"), 0);
+}
+
+static struct kunit_case refs_user_test_cases[] = {
+	KUNIT_CASE(filedev_reads),
+	KUNIT_CASE(filedev_open_errors),
+	KUNIT_CASE(allocation_failure),
+	KUNIT_CASE(btree_allocation_failure),
+	KUNIT_CASE(ns_resolve_allocation_failure),
+	KUNIT_CASE(log_hook),
+	KUNIT_CASE(crc64_sliced),
+	KUNIT_CASE(sha256_vectors),
+	{}
+};
+
+static struct kunit_suite refs_user_test_suite = {
+	.name = "refs_user",
+	.test_cases = refs_user_test_cases,
+};
+
+kunit_test_suite(refs_user_test_suite);

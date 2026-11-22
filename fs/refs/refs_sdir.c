@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_sdir.c - the stream folder of the kernel driver (spec 009 T006):
+ * the mirror of a directory (its subdirectories, its other entries with
+ * named streams, its ":" folder when it has streams of its own) and the
+ * folder of one entry's streams, whose files are the streams. Every core
+ * call holds the volume lock; a listing is read once at open, as for
+ * real directories.
+ */
+#include <linux/fs.h>
+#include <linux/slab.h>
+
+#include "refs_fs.h"
+#include "refs_name.h"
+
+/**
+ * refs_has_streams() - does an entry have a stream Linux shows
+ * @sbi: the volume
+ * @e: the entry
+ *
+ * Return: true if so; a stream layer error counts as none.
+ */
+bool refs_has_streams(struct refs_sb_info *sbi, const struct refs_entry *e)
+{
+	bool has = false;
+
+	return !refs_map_has_streams(sbi->ns, e, &has) && has;
+}
+
+struct sfind {
+	const char *name;
+	size_t len;
+	u8 *name16;		/* 2 * REFS_NS_NAME_MAX bytes */
+	u16 units;
+	u64 size;
+	bool found;
+};
+
+static int sfind_one(void *ctx, const struct refs_map_stream *ms)
+{
+	struct sfind *f = ctx;
+
+	if (ms->len != f->len || memcmp(ms->name, f->name, f->len) ||
+	    ms->se->name_len > REFS_NS_NAME_MAX)
+		return 0;
+	memcpy(f->name16, ms->se->name, 2U * ms->se->name_len);
+	f->units = ms->se->name_len;
+	f->size = ms->se->size;
+	f->found = true;
+	return REFS_ITER_STOP;
+}
+
+/**
+ * refs_find_stream() - the stream of an entry that Linux shows as a name
+ * @sbi: the volume (lock held)
+ * @e: the entry
+ * @name: the display name
+ * @len: its length
+ * @name16: set to the stored name; 2 * REFS_NS_NAME_MAX bytes
+ * @units: set to its length in code units
+ * @size: set to the stream's size
+ *
+ * Return: 0, -ENOENT, or the stream layer's error.
+ */
+int refs_find_stream(struct refs_sb_info *sbi, const struct refs_entry *e,
+		     const char *name, size_t len, u8 *name16, u16 *units,
+		     u64 *size)
+{
+	struct sfind f = { name, len, name16 };
+	int ret;
+
+	ret = refs_map_streams(sbi->ns, e, sfind_one, &f);
+	if (ret == REFS_ITER_STOP)
+		ret = 0;
+	if (ret)
+		return ret;
+	if (!f.found)
+		return -ENOENT;
+	*units = f.units;
+	*size = f.size;
+	return 0;
+}
+
+/* The inode @name names in folder @dir, or -ENOENT; volume lock held */
+static struct inode *refs_sdir_find(struct inode *dir, const struct qstr *name,
+				    u8 *name16, u8 *stored)
+{
+	struct refs_sb_info *sbi = REFS_SB(dir->i_sb);
+	struct refs_inode_info *ri = REFS_I(dir);
+	struct refs_entry e;
+	size_t units;
+	int ret;
+
+	if (ri->kind == REFS_K_SLIST) {		/* a stream of the owner */
+		u16 sunits;
+		u64 ssize;
+
+		ret = refs_find_stream(sbi, &ri->e, name->name, name->len,
+				       name16, &sunits, &ssize);
+		if (ret)
+			return ERR_PTR(ret);
+		return refs_iget_virt(dir->i_sb, REFS_K_SFILE, &ri->e, name16,
+				      sunits, ssize);
+	}
+	/* a mirror: its ":" folder, a subfolder, a file's folder */
+	if (name->len == 1 && name->name[0] == ':') {
+		if (!refs_has_streams(sbi, &ri->e))
+			return ERR_PTR(-ENOENT);
+		return refs_iget_virt(dir->i_sb, REFS_K_SLIST, &ri->e, NULL, 0, 0);
+	}
+	if (refs_display_to_utf16(name->name, name->len, name16,
+				  REFS_NS_NAME_MAX, &units) || !units)
+		return ERR_PTR(-ENOENT);
+	ret = refs_ns_lookup(sbi->ns, ri->e.dir_id, name16, units, &e, stored);
+	if (!ret && e.rec_err)
+		ret = e.rec_err;
+	if (ret)
+		return ERR_PTR(ret);
+	if (e.is_dir && !refs_entry_is_link(&e))
+		return refs_iget_virt(dir->i_sb, REFS_K_MIRROR, &e, NULL, 0, 0);
+	if (!refs_has_streams(sbi, &e))
+		return ERR_PTR(-ENOENT);
+	return refs_iget_virt(dir->i_sb, REFS_K_SLIST, &e, NULL, 0, 0);
+}
+
+static struct dentry *refs_sdir_lookup(struct inode *dir, struct dentry *dentry,
+				       unsigned int flags)
+{
+	struct refs_sb_info *sbi = REFS_SB(dir->i_sb);
+	struct inode *inode;
+	u8 *name16;
+
+	if (dentry->d_name.len > NAME_BYTES)
+		return ERR_PTR(-ENAMETOOLONG);
+	name16 = kmalloc(4 * REFS_NS_NAME_MAX, GFP_KERNEL);
+	if (!name16)
+		return ERR_PTR(-ENOMEM);
+	mutex_lock(&sbi->lock);
+	inode = refs_sdir_find(dir, &dentry->d_name, name16,
+			       name16 + 2 * REFS_NS_NAME_MAX);
+	mutex_unlock(&sbi->lock);
+	kfree(name16);
+	if (inode == ERR_PTR(-ENOENT))
+		return d_splice_alias(NULL, dentry);
+	if (IS_ERR(inode) && PTR_ERR(inode) == -EUCLEAN)
+		return ERR_PTR(-EIO);
+	return d_splice_alias(inode, dentry);
+}
+
+const struct inode_operations refs_sdir_iops = {
+	.lookup = refs_sdir_lookup,
+	.getattr = refs_getattr,
+};
+
+/* An entry of a mirror that is not a subfolder, kept for the stream check */
+struct refs_pend {
+	struct refs_pend *next;
+	struct refs_entry e;
+	u8 name16[2 * REFS_NS_NAME_MAX];
+};
+
+struct mirror_ctx {
+	struct refs_dirlist *l;
+	struct refs_pend *pend;
+};
+
+/* Subfolders at once; other entries after the listing (no nested reads) */
+static int mirror_one(void *ctx, const struct refs_entry *e)
+{
+	struct mirror_ctx *mc = ctx;
+	struct refs_pend *p;
+	size_t len;
+
+	if (e->rec_err)
+		return 0;
+	if (e->is_dir && !refs_entry_is_link(e)) {
+		len = refs_entry_name(e, mc->l->buf);
+		if (!len)
+			return 0;
+		return refs_dirlist_add(mc->l, mc->l->buf, len,
+					refs_virt_ino(REFS_K_MIRROR, e, NULL, 0),
+					DT_DIR);
+	}
+	p = kmalloc(sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p->e = *e;
+	memcpy(p->name16, e->name, 2 * e->name_len);
+	p->e.name = p->name16;
+	p->next = mc->pend;
+	mc->pend = p;
+	return 0;
+}
+
+static int mirror_list(struct refs_sb_info *sbi, struct refs_inode_info *ri,
+		       struct refs_dirlist *l)
+{
+	struct mirror_ctx mc = { l, NULL };
+	struct refs_pend *p;
+	size_t len;
+	int ret = 0;
+
+	if (refs_has_streams(sbi, &ri->e))
+		ret = refs_dirlist_add(l, ":", 1,
+				       refs_virt_ino(REFS_K_SLIST, &ri->e, NULL, 0),
+				       DT_DIR);
+	if (!ret)
+		ret = refs_ns_list(sbi->ns, ri->e.dir_id, REFS_NS_INFO,
+				   mirror_one, &mc);
+	while ((p = mc.pend)) {
+		mc.pend = p->next;
+		if (!ret && refs_has_streams(sbi, &p->e)) {
+			len = refs_entry_name(&p->e, l->buf);
+			if (len)
+				ret = refs_dirlist_add(l, l->buf, len,
+						       refs_virt_ino(REFS_K_SLIST,
+								     &p->e, NULL, 0),
+						       DT_DIR);
+		}
+		kfree(p);
+	}
+	return ret;
+}
+
+struct slist_ctx {
+	struct refs_dirlist *l;
+	const struct refs_entry *owner;
+};
+
+static int slist_one(void *ctx, const struct refs_map_stream *ms)
+{
+	struct slist_ctx *sc = ctx;
+
+	return refs_dirlist_add(sc->l, ms->name, ms->len,
+				refs_virt_ino(REFS_K_SFILE, sc->owner,
+					      ms->se->name, ms->se->name_len),
+				DT_REG);
+}
+
+static int refs_sdir_open(struct inode *inode, struct file *file)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_dirlist *l = refs_dirlist_new();
+	struct slist_ctx sc = { l, &ri->e };
+	int ret;
+
+	if (!l)
+		return -ENOMEM;
+	mutex_lock(&sbi->lock);
+	if (ri->kind == REFS_K_MIRROR) {
+		ret = mirror_list(sbi, ri, l);
+	} else {
+		ret = refs_map_streams(sbi->ns, &ri->e, slist_one, &sc);
+		if (ret == REFS_ITER_STOP)
+			ret = 0;
+	}
+	mutex_unlock(&sbi->lock);
+	if (ret) {
+		refs_dirlist_free(l);
+		return ret == -EUCLEAN ? -EIO : ret;
+	}
+	file->private_data = l;
+	return 0;
+}
+
+const struct file_operations refs_sdir_fops = {
+	.open = refs_sdir_open,
+	.release = refs_dir_release,
+	.iterate_shared = refs_iterate,
+	.llseek = generic_file_llseek,
+	.read = generic_read_dir,
+};

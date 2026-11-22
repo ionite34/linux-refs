@@ -1,0 +1,164 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH REFS-EXTRACT 1 2026-11-20 "linux-refs 1.0.0" "User Commands"
+.nh
+.SH NAME
+refs-extract \- copy files and directory trees out of a ReFS volume
+.SH SYNOPSIS
+.B refs-extract
+.RB [ \-\-offset
+.IR BYTES " | " \fB\-\-partition\fP " " N ]
+.RB [ \-\-streams ]
+.RB [ \-\-driveletter
+.IR X ]
+.RB [ \-\-force ]
+.RB [ \-\-keep\-partial ]
+.RB [ \-\-json ]
+.I IMAGE PATH DEST
+.br
+.B refs-extract \-\-partitions
+.I IMAGE
+.SH DESCRIPTION
+.B refs-extract
+copies the file or directory tree at
+.I PATH
+of a ReFS volume into the directory
+.IR DEST ,
+which stands for the volume root:
+.I PATH
+is created at
+.IR DEST/PATH ,
+with the names as stored on the volume;
+.B /
+copies the whole volume.
+.I DEST
+is created when missing (its parent must exist).
+.PP
+What is copied:
+.IP \(bu 2
+file data, read and checked as by
+.BR refs-cat (1);
+holes of sparse files stay holes;
+.IP \(bu 2
+the last-write time (as the modification time) and the last-access
+time; directories get theirs after their contents;
+.IP \(bu 2
+hard links: the second and later names of a file are created with
+.BR link (2);
+.IP \(bu 2
+symlinks and junctions as Linux symlinks: relative targets with
+.B /
+for
+.BR \e ;
+absolute targets on the drive given by
+.B \-\-driveletter
+rewritten to a relative path inside
+.IR DEST ;
+other absolute targets (other drives, network paths, volume GUIDs) as
+stored, so they dangle;
+.IP \(bu 2
+other reparse points as ordinary files or directories with their data;
+.IP \(bu 2
+with
+.BR \-\-streams ,
+named streams as files
+.IR DEST/.refs-streams/<path>/<stream> ,
+those of a directory as
+.IR DEST/.refs-streams/<path>/:/<stream> ,
+the layout a mounted volume shows.
+Stream snapshots are not copied.
+.PP
+Owners, permissions and Windows attributes are not copied: files get mode
+0644 and directories 0755, less the umask.
+.PP
+A file that cannot be read (a checksum mismatch, a form this reader
+refuses, damage) is removed, or kept as
+.I NAME.partial
+with
+.BR \-\-keep\-partial ,
+and reported with its path, the offset and the reason; the rest is
+copied.
+A name that would leave its directory (one with \fB/\fR or NUL, or the
+name \fB\&.\fR\& or \fB\&..\fR\&) is not extracted; a name that is not valid UTF-16 is written with
+.BI \eu XXXX
+escapes and reported.
+.PP
+.B refs-extract
+reads
+.I IMAGE
+read-only and writes only below
+.IR DEST .
+It never follows a symlink inside
+.IR DEST ,
+also not one that was there before.
+.SH OPTIONS
+.TP
+.B \-\-streams
+Copy named streams too (see above).
+.TP
+.BI \-\-driveletter " X"
+The drive letter the volume had in Windows (as
+.B X
+or
+.BR X: ).
+Absolute link targets on that drive point into
+.IR DEST .
+Without it, all absolute targets are created as stored.
+.TP
+.B \-\-force
+Replace existing files and symlinks in
+.I DEST
+(never directories: those are merged into).
+Without it an existing entry is reported and left alone.
+.TP
+.B \-\-keep\-partial
+Keep the data read before a failure as
+.IR NAME.partial .
+.TP
+.B \-\-json
+Print the summary as one JSON object (files, directories, links,
+hard_links, streams, bytes, failed, names_escaped).
+.TP
+.BI \-\-offset " BYTES" "\fR, \fP" \-\-partition " N" "\fR, \fP" \-\-partitions
+As in
+.BR refs-info (1).
+.TP
+.BR \-\-help ", " \-\-version
+Show the usage or the version and exit.
+.SH IMAGES
+As in
+.BR refs-info (1):
+a partition, a raw disk image, a disk or a fixed VHD (GPT or MBR, 512- or
+4096-byte sectors); the one ReFS partition is found by itself.
+VHDX and qcow2 images, for example from a backup, are exposed read-only
+first:
+.PP
+.RS
+.nf
+modprobe nbd
+qemu-nbd \-\-read-only \-\-connect=/dev/nbd0 disk.qcow2
+refs-extract /dev/nbd0 /Shares/Finance /srv/restore
+qemu-nbd \-\-disconnect /dev/nbd0
+.fi
+.RE
+.SH EXIT STATUS
+.TP
+.B 0
+Everything was copied.
+.TP
+.B 1
+Something was not copied (each case is reported on stderr).
+.TP
+.B 2
+Cannot start: the volume cannot be opened,
+.I DEST
+cannot be created, or the arguments are wrong.
+.SH EXAMPLES
+.nf
+refs-extract vm-disk.vhd /Users/Public/Documents /srv/restore
+refs-extract \-\-streams \-\-driveletter D disk.raw / /mnt/copy
+refs-extract \-\-partition 2 \-\-json disk.raw /Data/a.xlsx /tmp/out
+.fi
+.SH SEE ALSO
+.BR refs-info (1),
+.BR refs-ls (1),
+.BR refs-cat (1)

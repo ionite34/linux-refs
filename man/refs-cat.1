@@ -1,0 +1,100 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH REFS-CAT 1 2026-11-20 "linux-refs 1.0.0" "User Commands"
+.nh
+.SH NAME
+refs-cat \- write a file, named stream or snapshot of a ReFS volume to
+stdout
+.SH SYNOPSIS
+.B refs-cat
+.RB [ \-\-offset
+.IR BYTES " | " \fB\-\-partition\fP " " N ]
+.RB [ \-\-stream
+.IR NAME " | " \fB\-\-snapshot\fP " " NAME ]
+.RB [ \-\-streams ]
+.RB [ \-\-sha256 ]
+.I IMAGE PATH
+.br
+.B refs-cat
+.RI [ options ]
+.B \-\-sha256
+.I IMAGE PATH PATH
+\&...
+.br
+.B refs-cat \-\-partitions
+.I IMAGE
+.SH DESCRIPTION
+.B refs-cat
+writes the data of the file
+.I PATH
+to standard output: resident data, extents, sparse ranges (as zeros),
+block-cloned and deduplicated data, and the live data of files with
+stream snapshots.
+Data of integrity-stream files is checked against its checksums before
+it is written; a mismatch stops the output before the damaged range.
+Compressed data is refused per file, never returned wrong.
+.PP
+.B refs-cat
+never writes to
+.IR IMAGE .
+.SH OPTIONS
+.TP
+.BI \-\-stream " NAME"
+The named stream
+.I NAME
+(an alternate data stream) instead of the file's data.
+.TP
+.BI \-\-snapshot " NAME"
+The stream snapshot
+.I NAME
+of the file.
+.TP
+.B \-\-streams
+List the file's (or directory's) named streams and snapshots: kind, size
+and name.
+.TP
+.B \-\-sha256
+Print the SHA-256 of the data instead of the data.
+With several
+.I PATH
+arguments one line
+.I "HASH  PATH"
+each, as
+.BR sha256sum (1)
+prints them.
+.TP
+.BI \-\-offset " BYTES" "\fR, \fP" \-\-partition " N" "\fR, \fP" \-\-partitions
+As in
+.BR refs-info (1).
+.TP
+.BR \-\-help ", " \-\-version
+Show the usage or the version and exit.
+.SH IMAGES
+As in
+.BR refs-info (1);
+VHDX and qcow2 images through
+.B qemu-nbd \-\-read-only
+first.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+A
+.I PATH
+or stream was not found, was refused, or a read failed (the output stops
+before the failing range; the message names the offset).
+.TP
+.B 2
+The volume cannot be opened, or the arguments are wrong.
+.SH EXAMPLES
+.nf
+refs-cat vm-disk.vhd /Data/report.docx > report.docx
+refs-cat \-\-streams vm-disk.vhd /Data/report.docx
+refs-cat \-\-stream Zone.Identifier vm-disk.vhd /Downloads/setup.exe
+refs-cat \-\-sha256 vm-disk.vhd /a.bin /b.bin
+.fi
+.SH SEE ALSO
+.BR refs-info (1),
+.BR refs-ls (1),
+.BR refs-extract (1)

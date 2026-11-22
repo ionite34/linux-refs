@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_record.c - file and directory records (spec 004 FR-020 to FR-022).
+ * A record is an embedded table (F-REC-002); this file reads only its
+ * standard information, the index root's 0x80-byte table-specific area
+ * (F-REC-009). The record's attribute rows are not read here.
+ */
+#include "refs_format.h"
+#include "refs_le.h"
+#include "refs_page.h"
+#include "refs_record.h"
+#include "refs_util.h"
+
+static bool file_schema(u32 s)
+{
+	return s == REFS_SCHEMA_FILE_31 || s == REFS_SCHEMA_FILE_34 ||
+	       s == REFS_SCHEMA_FILE_37 || s == REFS_SCHEMA_FILE_314;
+}
+
+static bool dir_schema(u32 s)
+{
+	return s == REFS_SCHEMA_DIRREC_31 || s == REFS_SCHEMA_DIRREC_34 ||
+	       s == REFS_SCHEMA_DIRREC_37 || s == REFS_SCHEMA_DIRREC_314;
+}
+
+/**
+ * refs_record_parse() - check a record and read its standard information
+ * @val: the row value that holds the record
+ * @len: its length
+ * @kind: which kind of record is expected
+ * @r: result
+ *
+ * The value must start with an index root (F-BTREE-016, F-BTREE-017) of
+ * fixed size 0x28 whose index header is at +0xA8, so that the standard
+ * information fills +0x28 to +0xA8 (F-REC-009), and whose schema is one of
+ * the file or directory record schemas, accepted by ID (F-REC-003,
+ * F-REC-004, F-REC-007). Attributes are reported as Windows reports them
+ * (F-NS-022): directories get 0x10, a file that stores 0 reports 0x80.
+ *
+ * Return: 0, -EOPNOTSUPP for another schema or layout, or
+ * -REFS_EFSCORRUPTED.
+ */
+int refs_record_parse(const u8 *val, u32 len, enum refs_rec_kind kind,
+		      struct refs_record *r)
+{
+	struct refs_iroot ir;
+	const u8 *si;
+
+	if (refs_iroot_parse(val, len, &ir))
+		return -REFS_EFSCORRUPTED;
+	if (ir.fixed != REFS_IROOT_MIN_FIXED || ir.ihdr_off != REFS_REC_IHDR_OFF)
+		return -EOPNOTSUPP;
+
+	memset(r, 0, sizeof(*r));
+	r->schema = ir.schema;
+	if (dir_schema(ir.schema))
+		r->is_dir = true;
+	else if (!file_schema(ir.schema))
+		return -EOPNOTSUPP;
+	if ((kind == REFS_REC_FILE && r->is_dir) ||
+	    (kind == REFS_REC_DIR && !r->is_dir))
+		return -REFS_EFSCORRUPTED;
+
+	si = val + REFS_REC_STDINFO_OFF;
+	r->t.creation = refs_le64(si + REFS_SI_CREATION_OFF);
+	r->t.write = refs_le64(si + REFS_SI_WRITE_OFF);
+	r->t.change = refs_le64(si + REFS_SI_CHANGE_OFF);
+	r->t.access = refs_le64(si + REFS_SI_ACCESS_OFF);
+	r->attributes_raw = refs_le32(si + REFS_SI_ATTR_OFF);
+	r->flags_raw = refs_le32(si + REFS_SI_FLAGS_OFF);
+	r->size = refs_le64(si + REFS_SI_SIZE_OFF);
+	r->alloc_size = refs_le64(si + REFS_SI_ALLOC_OFF);
+	r->reparse_tag = refs_le32(si + REFS_SI_REPARSE_OFF);
+	r->link_count = refs_le32(si + REFS_SI_LINKS_OFF);
+	if (!r->is_dir)
+		r->file_number = refs_le64(si + REFS_SI_FILENO_OFF);
+
+	r->attributes = r->attributes_raw;
+	/*
+	 * Directories: 0x10 is not stored; a 3.4 directory record can hold
+	 * the internal directory bit 0x10000000 instead, never shown
+	 * (F-NS-022)
+	 */
+	if (r->is_dir)
+		r->attributes = (r->attributes & ~REFS_ATTR_REF_DIRECTORY) |
+				REFS_ATTR_DIRECTORY;
+	else if (!r->attributes)
+		r->attributes = REFS_ATTR_NORMAL;
+	return 0;
+}

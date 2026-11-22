@@ -1,0 +1,883 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_ns.c - directories and their entries (spec 004 FR-010 to FR-013,
+ * FR-030, FR-050, FR-051). A directory is an object whose table has schema
+ * 0x130 (F-OBJ-024); its rows start with a 16-bit key type (F-NS-002 to
+ * F-NS-005). Only key type 0x30 rows are entries; metadata always comes
+ * from records, not from the copies in references (F-NS-018).
+ */
+#include "refs_le.h"
+#include "refs_ns.h"
+#include "refs_obj.h"
+#include "refs_upcase.h"
+#include "refs_util.h"
+
+#define KEY_OWN		0x10	/* F-NS-002 */
+#define KEY_FILENO	0x20	/* F-NS-004 */
+#define KEY_NAME	0x30	/* F-NS-003 */
+#define KEY_LINK	0x40	/* F-NS-005 */
+#define NAME_FILE	1	/* F-NS-008 */
+#define NAME_REF	2	/* F-NS-009 */
+#define REF_LEN		72	/* F-NS-017: 3.4 and 3.7 */
+#define REF_LEN_314	84	/* F-NS-017, VD-24: 3.14, 12 zero bytes more */
+#define REF_FILENO	0x00	/* F-NS-010 */
+#define REF_DIR		0x08	/* F-NS-011 */
+#define REF_TAG		0x44	/* F-NS-016 */
+#define LINK_KEY_LEN	24	/* F-NS-005 */
+#define NAME_KEY_MAX	(4 + 2 * REFS_NS_NAME_MAX)
+#define CASE_SENSITIVE	0x2	/* F-NS-024: standard information +0x24 */
+
+static void put_le64(u8 *p, u64 v)
+{
+	int i;
+
+	for (i = 0; i < 8; i++)
+		p[i] = v >> (8 * i);
+}
+
+static int ns_bad(u64 dir, const char *what)
+{
+	refs_err_ratelimited("directory 0x%llx: %s", (unsigned long long)dir,
+			     what);
+	return -REFS_EFSCORRUPTED;
+}
+
+/**
+ * refs_ns_open() - prepare a namespace on an open volume
+ * @vol: the volume; must stay open until refs_ns_close()
+ * @out: the namespace
+ *
+ * Loads the upcase table (F-NS-023) and checks that the root directory
+ * (F-OBJ-022) is a directory.
+ *
+ * Return: 0 or a negative errno.
+ */
+int refs_ns_open(struct refs_volume *vol, struct refs_ns **out)
+{
+	struct refs_ns *ns = refs_zalloc(sizeof(*ns));
+	struct refs_record r;
+	int ret;
+
+	if (!ns)
+		return -ENOMEM;
+	ns->vol = vol;
+	ret = refs_upcase_load(vol, &ns->upcase);
+	if (!ret)
+		ret = refs_ns_stat_dir(ns, REFS_NS_ROOT, &r);
+	if (ret) {
+		refs_ns_close(ns);
+		return ret;
+	}
+	*out = ns;
+	return 0;
+}
+
+/**
+ * refs_ns_close() - release a namespace (not its volume)
+ * @ns: the namespace, or NULL
+ */
+void refs_ns_close(struct refs_ns *ns)
+{
+	if (!ns)
+		return;
+	refs_upcase_free(ns->upcase);
+	refs_free(ns);
+}
+
+/*
+ * Key type of a directory row for comparisons. Every key has a 16-bit key
+ * type; 0x20 and 0x40 keys hold the file number at +0x08 (F-NS-026); name
+ * keys (0x30) are the type, the sub-type and UTF-16 units, also in the
+ * shortened separators of inner nodes (F-BTREE-061).
+ */
+static int dirkey_type(const u8 *k, u16 len, u16 *type)
+{
+	if (len < 4 || len % 2)
+		return -REFS_EFSCORRUPTED;
+	*type = refs_le16(k);
+	switch (*type) {
+	case KEY_OWN:
+	case KEY_NAME:
+		return 0;
+	case KEY_FILENO:
+	case KEY_LINK:
+		return len < 16 ? -REFS_EFSCORRUPTED : 0;
+	}
+	return -EOPNOTSUPP;
+}
+
+static int dirkey_cmp(const u16 *map, const u8 *a, u16 alen, const u8 *b,
+		      u16 blen, bool raw_ties, int *res)
+{
+	u16 ta, tb, na, nb, n, i;
+	int ret;
+
+	ret = dirkey_type(a, alen, &ta);
+	if (!ret)
+		ret = dirkey_type(b, blen, &tb);
+	if (ret)
+		return ret;
+	/* key type first, as a 16-bit number (F-NS-025) */
+	if (ta != tb) {
+		*res = ta < tb ? -1 : 1;
+		return 0;
+	}
+	if (ta == KEY_OWN) {
+		*res = 0;
+		return 0;
+	}
+	/* 0x20 and 0x40: by file number only (F-NS-026) */
+	if (ta != KEY_NAME) {
+		u64 fa = refs_le64(a + 8), fb = refs_le64(b + 8);
+
+		*res = fa < fb ? -1 : fa > fb;
+		return 0;
+	}
+	/*
+	 * Names: upcased units, unsigned, the first difference decides, a
+	 * prefix sorts first; the sub-type takes no part (F-NS-027). Names
+	 * equal after upcasing: raw units, unsigned (F-NS-028).
+	 */
+	na = (alen - 4) / 2;
+	nb = (blen - 4) / 2;
+	n = na < nb ? na : nb;
+	a += 4;
+	b += 4;
+	for (i = 0; i < n; i++) {
+		u16 ua = map[refs_le16(a + 2 * i)], ub = map[refs_le16(b + 2 * i)];
+
+		if (ua != ub) {
+			*res = ua < ub ? -1 : 1;
+			return 0;
+		}
+	}
+	if (na != nb) {
+		*res = na < nb ? -1 : 1;
+		return 0;
+	}
+	*res = 0;
+	for (i = 0; raw_ties && i < n; i++) {
+		u16 ra = refs_le16(a + 2 * i), rb = refs_le16(b + 2 * i);
+
+		if (ra != rb) {
+			*res = ra < rb ? -1 : 1;
+			break;
+		}
+	}
+	return 0;
+}
+
+/**
+ * refs_ns_key_cmp() - the key order of directory tables (F-NS-025 to
+ *	F-NS-028)
+ * @ctx: the volume's upcase table (REFS_UPCASE_ENTRIES units)
+ * @a: first key
+ * @alen: its length
+ * @b: second key
+ * @blen: its length
+ * @res: set to <0, 0 or >0
+ *
+ * Return: 0, -REFS_EFSCORRUPTED for a key without the form of its key
+ * type, -EOPNOTSUPP for an unknown key type.
+ */
+int refs_ns_key_cmp(const void *ctx, const u8 *a, u16 alen, const u8 *b,
+		    u16 blen, int *res)
+{
+	return dirkey_cmp(ctx, a, alen, b, blen, true, res);
+}
+
+/**
+ * refs_ns_key_cmp_nocase() - as refs_ns_key_cmp(), but names equal after
+ *	upcasing compare equal: the search of a case-insensitive lookup
+ *	(F-NS-028)
+ * @ctx: the volume's upcase table
+ * @a: first key
+ * @alen: its length
+ * @b: second key
+ * @blen: its length
+ * @res: set to <0, 0 or >0
+ *
+ * Return: as refs_ns_key_cmp().
+ */
+int refs_ns_key_cmp_nocase(const void *ctx, const u8 *a, u16 alen,
+			   const u8 *b, u16 blen, int *res)
+{
+	return dirkey_cmp(ctx, a, alen, b, blen, false, res);
+}
+
+/* The directory's table, checked to be a directory (FR-010) */
+static int dir_tree(struct refs_ns *ns, u64 dir_id, struct refs_object *o,
+		    struct refs_tree *t)
+{
+	u32 schema;
+	int ret;
+
+	ret = refs_obj_lookup(ns->vol, dir_id, o);
+	if (!ret)
+		ret = refs_obj_schema(ns->vol, o, &schema);
+	if (ret)
+		return ret;
+	if (schema != REFS_SCHEMA_DIRECTORY) {
+		refs_err_ratelimited("object 0x%llx is not a directory (schema 0x%x)",
+				     (unsigned long long)dir_id, schema);
+		return -ENOTDIR;
+	}
+	memset(t, 0, sizeof(*t));
+	t->pc = &ns->vol->pc;
+	t->cmap = &ns->vol->cmap;
+	t->root = &o->root;
+	t->table_id = dir_id;
+	t->cmp = refs_ns_key_cmp;	/* order checks in every walk */
+	t->cmp_ctx = ns->upcase;
+	return 0;
+}
+
+/**
+ * refs_ns_row_entry() - parse a key type 0x30 row of a directory
+ * @row: the row
+ * @dir_id: the directory's object ID
+ * @e: result; @e->rec is filled for sub-type 1 (the record is the value)
+ *
+ * Key: u16 0x30, u16 sub-type 1 or 2, the name in UTF-16LE with at least
+ * one code unit (F-NS-003). Sub-type 1: the value is the file record
+ * (F-NS-008), whose file number gives the file ID with @dir_id (F-NS-020).
+ * Sub-type 2: a reference of 72 or 84 bytes (F-NS-010 to F-NS-017); file
+ * number 0 names a subdirectory, otherwise a hard-linked file (F-NS-019).
+ *
+ * Return: 0, -EOPNOTSUPP for another sub-type, -REFS_EFSCORRUPTED for a
+ * damaged key or reference. A damaged record of a sub-type 1 row is not an
+ * error here: it is reported in @e->rec_err.
+ */
+int refs_ns_row_entry(const struct refs_row *row, u64 dir_id,
+		      struct refs_entry *e)
+{
+	u16 sub;
+
+	memset(e, 0, sizeof(*e));
+	if (row->key_len < 6 || row->key_len % 2 ||
+	    refs_le16(row->key) != KEY_NAME)
+		return ns_bad(dir_id, "name key");
+	sub = refs_le16(row->key + 2);
+	e->subtype = sub;
+	e->name = row->key + 4;
+	e->name_len = (row->key_len - 4) / 2;
+
+	if (sub == NAME_FILE) {
+		e->dir_id = dir_id;
+		e->rec_err = refs_record_parse(row->val, row->val_len,
+					       REFS_REC_FILE, &e->rec);
+		if (!e->rec_err)
+			e->file_number = e->rec.file_number;
+		return 0;
+	}
+	if (sub != NAME_REF)
+		return -EOPNOTSUPP;
+	if (row->val_len != REF_LEN && row->val_len != REF_LEN_314)
+		return ns_bad(dir_id, "reference size");
+	if (row->val_len == REF_LEN_314) {
+		static const u8 zeros[REF_LEN_314 - REF_LEN];
+
+		if (memcmp(row->val + REF_LEN, zeros, sizeof(zeros)))
+			return ns_bad(dir_id, "reference tail");
+	}
+	e->file_number = refs_le64(row->val + REF_FILENO);
+	e->dir_id = refs_le64(row->val + REF_DIR);
+	e->ref_reparse_tag = refs_le32(row->val + REF_TAG);
+	e->is_dir = !e->file_number;
+	if (!e->dir_id)
+		return ns_bad(dir_id, "reference without directory");
+	e->rec_err = -ENODATA;	/* resolved by the caller (FR-050) */
+	return 0;
+}
+
+struct own_ctx {
+	struct refs_record *r;
+	struct refs_recval *rv;	/* also copy the value when set */
+	u64 dir;
+	int ret;
+	bool found;
+};
+
+/* Keep a copy of a parsed record's value (spec 005 T005) */
+static int keep_recval(struct refs_recval *rv, const struct refs_row *row,
+		       u64 holder)
+{
+	rv->val = refs_zalloc(row->val_len);
+	if (!rv->val)
+		return -ENOMEM;
+	memcpy(rv->val, row->val, row->val_len);
+	rv->len = row->val_len;
+	rv->holder = holder;
+	return 0;
+}
+
+/* The directory's own record: the key type 0x10 row (F-NS-002) */
+static int own_row(void *ctx, const struct refs_row *row)
+{
+	struct own_ctx *oc = ctx;
+
+	if (row->key_len < 2 || refs_le16(row->key) != KEY_OWN)
+		return 0;
+	if (row->key_len != 4)
+		oc->ret = ns_bad(oc->dir, "own record key");
+	else
+		oc->ret = refs_record_parse(row->val, row->val_len, REFS_REC_DIR,
+					    oc->r);
+	if (!oc->ret && oc->rv)
+		oc->ret = keep_recval(oc->rv, row, oc->dir);
+	oc->found = true;
+	return REFS_ITER_STOP;
+}
+
+static int link_lookup(struct refs_ns *ns, u64 file_number, u64 dir_id,
+		       struct refs_record *r, struct refs_recval *rv);
+
+/* The own record from an opened directory table: its first row */
+static int own_record_rv(const struct refs_tree *t, u64 dir_id,
+			 struct refs_record *r, struct refs_recval *rv)
+{
+	struct own_ctx oc = { .r = r, .rv = rv, .dir = dir_id };
+	int ret;
+
+	ret = refs_tree_iter(t, own_row, &oc, NULL);
+	if (ret)
+		return ret;
+	if (!oc.found)
+		return ns_bad(dir_id, "no own record");
+	return oc.ret;
+}
+
+static int own_record(const struct refs_tree *t, u64 dir_id,
+		      struct refs_record *r)
+{
+	return own_record_rv(t, dir_id, r, NULL);
+}
+
+/**
+ * refs_ns_stat_dir() - a directory's own record
+ * @ns: the namespace
+ * @dir_id: the directory's object ID
+ * @r: result
+ *
+ * Walks the directory's table until its key type 0x10 row (F-NS-002,
+ * F-REC-004). Uniqueness of that row is checked by full listings.
+ *
+ * Return: 0, -ENOTDIR for an object that is not a directory, or a negative
+ * errno.
+ */
+int refs_ns_stat_dir(struct refs_ns *ns, u64 dir_id, struct refs_record *r)
+{
+	struct refs_object o;
+	struct refs_tree t = {};
+	int ret;
+
+	ret = dir_tree(ns, dir_id, &o, &t);
+	if (ret)
+		return ret;
+	return own_record(&t, dir_id, r);
+}
+
+struct list_ctx {
+	struct refs_ns *ns;
+	u64 dir;
+	unsigned int flags;
+	refs_entry_fn fn;
+	void *ctx;
+	u32 own;
+	bool stopped;
+};
+
+static int list_row(void *ctx, const struct refs_row *row)
+{
+	struct list_ctx *lc = ctx;
+	struct refs_entry e;
+	u16 type;
+	int ret;
+
+	if (row->key_len < 4)
+		return ns_bad(lc->dir, "row key");
+	type = refs_le16(row->key);
+	switch (type) {
+	case KEY_OWN:
+		if (row->key_len != 4)
+			return ns_bad(lc->dir, "own record key");
+		lc->own++;
+		return 0;
+	case KEY_FILENO:
+	case KEY_LINK:
+		return 0;	/* not entries (F-NS-004, F-NS-005) */
+	case KEY_NAME:
+		break;
+	default:
+		refs_err_ratelimited("directory 0x%llx: unknown key type 0x%x",
+				     (unsigned long long)lc->dir, type);
+		return -EOPNOTSUPP;
+	}
+
+	ret = refs_ns_row_entry(row, lc->dir, &e);
+	if (ret)
+		return ret;
+	if (e.subtype == NAME_REF && (lc->flags & REFS_NS_INFO))
+		e.rec_err = e.is_dir ?
+			refs_ns_stat_dir(lc->ns, e.dir_id, &e.rec) :
+			refs_ns_link_record(lc->ns, e.file_number, e.dir_id,
+					    &e.rec);
+	ret = lc->fn(lc->ctx, &e);
+	if (ret == REFS_ITER_STOP)
+		lc->stopped = true;
+	return ret;
+}
+
+/**
+ * refs_ns_list() - deliver the entries of a directory in table order
+ * @ns: the namespace
+ * @dir_id: the directory's object ID
+ * @flags: REFS_NS_INFO to resolve the records of subdirectories (file
+ *	records are always read, they are the row's value)
+ * @fn: called per entry; returns 0, REFS_ITER_STOP or a negative errno
+ * @ctx: passed to @fn
+ *
+ * A record that cannot be resolved is reported in the entry's rec_err and
+ * the listing continues (FR-051). A complete listing also checks that the
+ * directory has exactly one own record (FR-011).
+ *
+ * Return: 0, @fn's negative return, or a negative errno.
+ */
+int refs_ns_list(struct refs_ns *ns, u64 dir_id, unsigned int flags,
+		 refs_entry_fn fn, void *ctx)
+{
+	struct list_ctx lc = { ns, dir_id, flags, fn, ctx, 0, false };
+	struct refs_object o;
+	struct refs_tree t = {};
+	int ret;
+
+	ret = dir_tree(ns, dir_id, &o, &t);
+	if (ret)
+		return ret;
+	ret = refs_tree_iter(&t, list_row, &lc, NULL);
+	if (ret)
+		return ret;
+	/* only a complete listing has seen every own-record row */
+	if (!lc.stopped && lc.own != 1)
+		return ns_bad(dir_id, "own record missing or repeated");
+	return 0;
+}
+
+struct link_ctx {
+	struct refs_record *r;
+	struct refs_recval *rv;	/* also copy the value when set */
+	u64 file_number;
+	u64 dir;
+	int ret;
+	bool found;
+};
+
+/* The 0x40 row of a hard-linked file (F-NS-005) */
+static int link_row(void *ctx, const struct refs_row *row)
+{
+	struct link_ctx *lk = ctx;
+
+	if (row->key_len < 2 || refs_le16(row->key) != KEY_LINK)
+		return 0;
+	if (row->key_len != 24 || refs_le16(row->key + 2) != 0x8000 ||
+	    refs_le32(row->key + 4) ||
+	    refs_le64(row->key + 8) != lk->file_number)
+		return 0;
+	if (refs_le64(row->key + 16) != lk->dir) {
+		lk->ret = ns_bad(lk->dir, "link row of another directory");
+		return REFS_ITER_STOP;
+	}
+	lk->ret = refs_record_parse(row->val, row->val_len, REFS_REC_FILE,
+				    lk->r);
+	if (!lk->ret && lk->r->file_number != lk->file_number)
+		lk->ret = ns_bad(lk->dir, "link record file number");
+	if (!lk->ret && lk->rv)
+		lk->ret = keep_recval(lk->rv, row, lk->dir);
+	lk->found = true;
+	return REFS_ITER_STOP;
+}
+
+/**
+ * refs_ns_link_record() - the record of a hard-linked file
+ * @ns: the namespace
+ * @file_number: the file number from the name's reference (F-NS-010)
+ * @dir_id: the directory that holds the record (F-NS-011)
+ * @r: result
+ *
+ * The record is the value of the key type 0x40 row with key
+ * `40 00 00 80`, u32 0, file number, directory object ID (F-NS-005,
+ * F-NS-019). 3.4 has no hard links (VD-23): such a reference is refused
+ * below 3.7. Searched by key: 0x40 rows sort by file number on 3.7 and
+ * 3.14 (F-NS-026).
+ *
+ * Return: 0, -EOPNOTSUPP on volumes below 3.7, or a negative errno.
+ */
+int refs_ns_link_record(struct refs_ns *ns, u64 file_number, u64 dir_id,
+			struct refs_record *r)
+{
+	return link_lookup(ns, file_number, dir_id, r, NULL);
+}
+
+static int link_lookup(struct refs_ns *ns, u64 file_number, u64 dir_id,
+		       struct refs_record *r, struct refs_recval *rv)
+{
+	struct link_ctx lk = { .r = r, .rv = rv, .file_number = file_number,
+			       .dir = dir_id };
+	u8 key[LINK_KEY_LEN] = { KEY_LINK, 0, 0, 0x80 };
+	struct refs_object o;
+	struct refs_tree t = {};
+	int ret;
+
+	if (ns->vol->vbr.minor < 7) {
+		refs_err_ratelimited("hard-link reference on a ReFS 3.%u volume",
+				     ns->vol->vbr.minor);
+		return -EOPNOTSUPP;
+	}
+	ret = dir_tree(ns, dir_id, &o, &t);
+	if (ret)
+		return ret;
+	/* 0x40 rows sort by file number on 3.7 and 3.14 (F-NS-026) */
+	put_le64(key + 8, file_number);
+	put_le64(key + 16, dir_id);
+	ret = refs_tree_lookup(&t, key, sizeof(key), link_row, &lk, NULL);
+	if (ret == -ENOENT)
+		ret = 0;
+	if (ret)
+		return ret;
+	if (!lk.found)
+		return ns_bad(dir_id, "no record for a hard link");
+	return lk.ret;
+}
+
+struct find_ctx {
+	struct refs_ns *ns;
+	const u8 *name;
+	u16 len;
+	struct refs_entry *out;
+	u8 *namebuf;
+	u32 nocase;
+	bool exact;
+};
+
+static void keep(struct find_ctx *f, const struct refs_entry *e)
+{
+	*f->out = *e;
+	f->out->name = NULL;
+	if (f->namebuf && e->name_len <= REFS_NS_NAME_MAX) {
+		memcpy(f->namebuf, e->name, 2 * (size_t)e->name_len);
+		f->out->name = f->namebuf;
+	}
+}
+
+static int find_row(void *ctx, const struct refs_entry *e)
+{
+	struct find_ctx *f = ctx;
+
+	if (refs_name_eq_exact(e->name, e->name_len, f->name, f->len)) {
+		keep(f, e);
+		f->exact = true;
+		return REFS_ITER_STOP;
+	}
+	if (refs_name_eq_nocase(f->ns->upcase, e->name, e->name_len, f->name,
+				f->len)) {
+		if (!f->nocase++)
+			keep(f, e);
+	}
+	return 0;
+}
+
+/* A reference's record: the subdirectory's own or the hard link's */
+static void resolve_ref(struct refs_ns *ns, struct refs_entry *e)
+{
+	if (e->subtype == NAME_REF)
+		e->rec_err = e->is_dir ?
+			refs_ns_stat_dir(ns, e->dir_id, &e->rec) :
+			refs_ns_link_record(ns, e->file_number, e->dir_id,
+					    &e->rec);
+}
+
+/**
+ * refs_ns_lookup_scan() - find a name in a directory by reading all rows
+ * @ns: the namespace
+ * @dir_id: the directory's object ID
+ * @name: the name, UTF-16LE
+ * @name_len: its length in code units
+ * @out: the entry, with its record resolved (rec_err tells if it failed)
+ * @namebuf: room for the stored name (REFS_NS_NAME_MAX code units) or NULL;
+ *	out->name points into it when the stored name fits
+ *
+ * The cross-check of refs_ns_lookup() in the lab tests (FR-033). A name
+ * that matches exactly wins; else the single name that matches after
+ * upcasing (F-NS-007); several such names (case-sensitive directories
+ * only) are ambiguous and give -ENOENT. Does not look at the case flag.
+ *
+ * Return: 0, -ENOENT, or a negative errno.
+ */
+int refs_ns_lookup_scan(struct refs_ns *ns, u64 dir_id, const u8 *name,
+			u16 name_len, struct refs_entry *out, u8 *namebuf)
+{
+	struct find_ctx f = { ns, name, name_len, out, namebuf, 0, false };
+	int ret;
+
+	if (!name_len)
+		return -ENOENT;
+	ret = refs_ns_list(ns, dir_id, 0, find_row, &f);
+	if (ret)
+		return ret;
+	if (!f.exact && f.nocase != 1) {
+		if (f.nocase > 1)
+			refs_warn("directory 0x%llx: %u names differ only in case",
+				  (unsigned long long)dir_id, f.nocase);
+		return -ENOENT;
+	}
+	resolve_ref(ns, out);
+	return 0;
+}
+
+struct search_ctx {
+	struct find_ctx *f;
+	u64 dir;
+};
+
+static int search_row(void *ctx, const struct refs_row *row)
+{
+	struct search_ctx *sc = ctx;
+	struct refs_entry e;
+	int ret;
+
+	ret = refs_ns_row_entry(row, sc->dir, &e);
+	if (ret)
+		return ret;
+	keep(sc->f, &e);
+	sc->f->exact = true;
+	return 0;
+}
+
+/**
+ * refs_ns_lookup() - find a name in a directory
+ * @ns: the namespace
+ * @dir_id: the directory's object ID
+ * @name: the name, UTF-16LE
+ * @name_len: its length in code units
+ * @out: the entry, with its record resolved (rec_err tells if it failed)
+ * @namebuf: room for the stored name (REFS_NS_NAME_MAX code units) or NULL;
+ *	out->name points into it when the stored name fits
+ *
+ * Searches the directory's table (FR-033) by the key order F-NS-025 to
+ * F-NS-028, first for the exact code units, which are the answer in every
+ * directory. Without an exact match, a directory with the case-sensitive
+ * flag (F-NS-024) has no answer; any other directory is searched again
+ * ignoring case (FR-031), and the one such name is returned as stored.
+ *
+ * Return: 0, -ENOENT, -ENOTDIR, or a negative errno.
+ */
+int refs_ns_lookup(struct refs_ns *ns, u64 dir_id, const u8 *name,
+		   u16 name_len, struct refs_entry *out, u8 *namebuf)
+{
+	struct find_ctx f = { ns, name, name_len, out, namebuf, 0, false };
+	struct search_ctx sc = { &f, dir_id };
+	u8 key[NAME_KEY_MAX] = { KEY_NAME, 0, NAME_FILE, 0 };
+	struct refs_record dr;
+	struct refs_object o;
+	struct refs_tree t = {};
+	int ret;
+
+	if (!name_len || name_len > REFS_NS_NAME_MAX)
+		return -ENOENT;
+	ret = dir_tree(ns, dir_id, &o, &t);
+	if (ret)
+		return ret;
+	memcpy(key + 4, name, 2 * (size_t)name_len);
+	/* the exact name is the answer in every directory */
+	ret = refs_tree_lookup(&t, key, 4 + 2 * name_len, search_row, &sc,
+			       NULL);
+	if (ret == -ENOENT) {
+		ret = own_record(&t, dir_id, &dr);
+		if (ret)
+			return ret;
+		if (dr.flags_raw & CASE_SENSITIVE)
+			return -ENOENT;
+		t.cmp = refs_ns_key_cmp_nocase;
+		ret = refs_tree_lookup(&t, key, 4 + 2 * name_len, search_row,
+				       &sc, NULL);
+	}
+	if (ret)
+		return ret;
+	resolve_ref(ns, out);
+	return 0;
+}
+
+static bool is_dot(const u8 *c, u16 len, int dots)
+{
+	int i;
+
+	if (len != dots)
+		return false;
+	for (i = 0; i < dots; i++)
+		if (refs_le16(c + 2 * i) != '.')
+			return false;
+	return true;
+}
+
+/**
+ * refs_ns_resolve() - resolve a path from the root
+ * @ns: the namespace
+ * @path: '/'-separated UTF-16LE path; empty components and "." are
+ *	skipped, ".." goes back one directory (never above the root)
+ * @path_len: its length in code units
+ * @out: the entry the path names (the root directory for an empty path)
+ * @namebuf: as for refs_ns_lookup()
+ *
+ * At most REFS_NS_MAX_COMPONENTS components; a directory reached again on
+ * the same path is a cycle (FR-034).
+ *
+ * Return: 0, -ENOENT, -ENOTDIR (a component under a file), -ELOOP,
+ * -ENAMETOOLONG (too many components), or a negative errno.
+ */
+int refs_ns_resolve(struct refs_ns *ns, const u8 *path, u16 path_len,
+		    struct refs_entry *out, u8 *namebuf)
+{
+	u64 *stack = refs_zalloc(REFS_NS_MAX_COMPONENTS * sizeof(u64));
+	u32 depth = 0, comps = 0, j, pos = 0;	/* pos is 32-bit: no wrap */
+	int ret = 0;
+
+	if (!stack)
+		return -ENOMEM;
+	stack[depth++] = REFS_NS_ROOT;
+	memset(out, 0, sizeof(*out));
+	out->is_dir = true;
+	out->dir_id = REFS_NS_ROOT;
+	out->rec_err = -ENODATA;
+
+	while (pos < path_len) {
+		const u8 *c = path + 2 * pos;
+		u16 len = 0;
+
+		while (pos + len < path_len && refs_le16(c + 2 * len) != '/')
+			len++;
+		pos += len + 1;
+		if (++comps > REFS_NS_MAX_COMPONENTS) {
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+		if (!len || is_dot(c, len, 1))
+			continue;
+		if (!out->is_dir) {
+			ret = -ENOTDIR;
+			goto out;
+		}
+		if (is_dot(c, len, 2)) {
+			if (depth > 1)
+				depth--;
+			memset(out, 0, sizeof(*out));
+			out->is_dir = true;
+			out->dir_id = stack[depth - 1];
+			out->rec_err = -ENODATA;
+			continue;
+		}
+		ret = refs_ns_lookup(ns, stack[depth - 1], c, len, out, namebuf);
+		if (ret)
+			goto out;
+		if (out->is_dir) {
+			for (j = 0; j < depth; j++)
+				if (stack[j] == out->dir_id) {
+					ret = -ELOOP;
+					goto out;
+				}
+			stack[depth++] = out->dir_id;
+		}
+	}
+	/* a directory named by the path itself, or by "..": its record */
+	if (out->is_dir && out->rec_err)
+		out->rec_err = refs_ns_stat_dir(ns, out->dir_id, &out->rec);
+out:
+	refs_free(stack);
+	return ret;
+}
+
+struct name_rec_ctx {
+	struct refs_recval *rv;
+	u64 dir;
+	int ret;
+	bool found;
+};
+
+/* The sub-type 1 row with exactly the name searched: its file record */
+static int name_rec_row(void *ctx, const struct refs_row *row)
+{
+	struct name_rec_ctx *nc = ctx;
+
+	nc->found = true;
+	if (row->key_len < 4 || refs_le16(row->key + 2) != NAME_FILE) {
+		nc->ret = ns_bad(nc->dir, "entry is not a file record");
+		return REFS_ITER_STOP;
+	}
+	nc->ret = refs_record_parse(row->val, row->val_len, REFS_REC_FILE,
+				    &nc->rv->rec);
+	if (!nc->ret)
+		nc->ret = keep_recval(nc->rv, row, nc->dir);
+	return REFS_ITER_STOP;
+}
+
+/**
+ * refs_ns_record() - a copy of an entry's record value (spec 005 T005)
+ * @ns: the namespace
+ * @e: an entry from refs_ns_list(), refs_ns_lookup() or refs_ns_resolve();
+ *	a file named by a sub-type 1 row needs its stored name (@e->name)
+ * @rv: result; release with refs_recval_free()
+ *
+ * The row is found again where the entry's record lives: a directory's
+ * own record in its 0x10 row (F-NS-002), a hard-linked file's record in
+ * the 0x40 row of the directory the reference names (F-NS-005, F-NS-019),
+ * any other file's record in its 0x30 row, searched by the exact stored
+ * name (F-NS-008). The value is copied, and @rv->holder is the directory
+ * whose table holds the row: its pages below a multi-level record carry
+ * that ID (F-REC-008).
+ *
+ * Return: 0, -EINVAL for an entry without what is needed to find it, or a
+ * negative errno.
+ */
+int refs_ns_record(struct refs_ns *ns, const struct refs_entry *e,
+		   struct refs_recval *rv)
+{
+	u8 key[NAME_KEY_MAX] = { KEY_NAME, 0, NAME_FILE, 0 };
+	struct name_rec_ctx nc = { .rv = rv, .dir = e->dir_id };
+	struct refs_object o;
+	struct refs_tree t = {};
+	int ret;
+
+	memset(rv, 0, sizeof(*rv));
+	if (e->is_dir) {
+		ret = dir_tree(ns, e->dir_id, &o, &t);
+		if (!ret)
+			ret = own_record_rv(&t, e->dir_id, &rv->rec, rv);
+	} else if (e->subtype == NAME_REF) {
+		ret = link_lookup(ns, e->file_number, e->dir_id, &rv->rec, rv);
+	} else if (e->subtype == NAME_FILE && e->name && e->name_len &&
+		   e->name_len <= REFS_NS_NAME_MAX) {
+		ret = dir_tree(ns, e->dir_id, &o, &t);
+		if (!ret) {
+			memcpy(key + 4, e->name, 2 * (size_t)e->name_len);
+			ret = refs_tree_lookup(&t, key, 4 + 2 * e->name_len,
+					       name_rec_row, &nc, NULL);
+		}
+		if (!ret)
+			ret = nc.found ? nc.ret : -ENOENT;
+	} else {
+		return -EINVAL;
+	}
+	if (ret)
+		refs_recval_free(rv);
+	return ret;
+}
+
+/**
+ * refs_recval_free() - release a record copy
+ * @rv: the copy; may be empty
+ */
+void refs_recval_free(struct refs_recval *rv)
+{
+	refs_free(rv->val);
+	rv->val = NULL;
+	rv->len = 0;
+}

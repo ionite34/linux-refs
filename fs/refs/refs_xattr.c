@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_xattr.c - extended attributes of the kernel driver (spec 009 T007):
+ * user.<stream> for named streams up to 64 KiB (FR-002), the Windows
+ * attributes as ntfs3 offers them (FR-010, clarification 6: not listed)
+ * and system.refs_reparse for reparse points other than links (FR-011).
+ * Only the volume's own entries have them; all are read-only.
+ */
+#include <linux/fs.h>
+#include <linux/slab.h>
+#include <linux/xattr.h>
+
+#include "refs_fs.h"
+#include "refs_reparse.h"
+
+/* Reparse data other than a link: shown raw */
+static bool refs_has_raw_reparse(const struct refs_inode_info *ri)
+{
+	u32 tag = ri->e.rec.reparse_tag ? ri->e.rec.reparse_tag :
+		  ri->e.ref_reparse_tag;
+
+	return ri->kind == REFS_K_REAL && tag && !refs_entry_is_link(&ri->e);
+}
+
+static int refs_xattr_user_get(const struct xattr_handler *handler,
+			       struct dentry *unused, struct inode *inode,
+			       const char *name, void *buffer, size_t size)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_stream *s;
+	u32 done = 0;
+	u16 units;
+	u64 len;
+	u8 *name16;
+	int ret;
+
+	if (ri->kind != REFS_K_REAL || sbi->opts.mode == REFS_MAP_NONE)
+		return -ENODATA;
+	name16 = kmalloc(2 * REFS_NS_NAME_MAX, GFP_KERNEL);
+	if (!name16)
+		return -ENOMEM;
+	mutex_lock(&sbi->lock);
+	ret = refs_find_stream(sbi, &ri->e, name, strlen(name), name16, &units,
+			       &len);
+	if (ret == -ENOENT || (!ret && len > REFS_MAP_XATTR_MAX))
+		ret = -ENODATA;		/* larger streams: only in the folder */
+	if (!ret && buffer && size < len)
+		ret = -ERANGE;
+	if (!ret && buffer && len) {
+		ret = refs_stream_open(sbi->ns, &ri->e, REFS_S_NAMED, name16,
+				       units, &s);
+		if (!ret) {
+			ret = refs_stream_read(s, 0, buffer, len, &done);
+			refs_stream_close(s);
+		}
+		if (!ret && done != len)
+			ret = -EIO;
+	}
+	mutex_unlock(&sbi->lock);
+	kfree(name16);
+	if (ret)
+		return ret == -EUCLEAN ? -EIO : ret;
+	return len;
+}
+
+static int refs_xattr_system_get(const struct xattr_handler *handler,
+				 struct dentry *unused, struct inode *inode,
+				 const char *name, void *buffer, size_t size)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_reparse rp;
+	char full[64];
+	u8 val[4];
+	u32 len;
+	int a, ret;
+
+	if (ri->kind != REFS_K_REAL)
+		return -ENODATA;
+	if (!strcmp(name, "refs_reparse")) {
+		if (!refs_has_raw_reparse(ri))
+			return -ENODATA;
+		mutex_lock(&sbi->lock);
+		ret = refs_reparse_read(sbi->ns, &ri->e, &rp);
+		if (!ret) {
+			len = rp.buf_len;
+			if (buffer && size < len)
+				ret = -ERANGE;
+			else if (buffer)
+				memcpy(buffer, rp.buf, len);
+			refs_reparse_free(&rp);
+		}
+		mutex_unlock(&sbi->lock);
+		if (ret)
+			return ret == -EUCLEAN ? -EIO : ret;
+		return len;
+	}
+	snprintf(full, sizeof(full), "%s%s", XATTR_SYSTEM_PREFIX, name);
+	a = refs_map_attrib_of(full);
+	if (a < 0)
+		return -ENODATA;
+	len = refs_map_attrib(ri->e.rec.attributes, a, val);
+	if (buffer) {
+		if (size < len)
+			return -ERANGE;
+		memcpy(buffer, val, len);
+	}
+	return len;
+}
+
+static const struct xattr_handler refs_xattr_user = {
+	.prefix = XATTR_USER_PREFIX,
+	.get = refs_xattr_user_get,
+};
+
+static const struct xattr_handler refs_xattr_system = {
+	.prefix = XATTR_SYSTEM_PREFIX,
+	.get = refs_xattr_system_get,
+};
+
+const struct xattr_handler * const refs_xattr_handlers[] = {
+	&refs_xattr_user,
+	&refs_xattr_system,
+	NULL
+};
+
+/* The names listxattr returns, built in a growing buffer */
+struct refs_xlist {
+	char *buf;
+	size_t len, max;
+};
+
+static int refs_xlist_add(struct refs_xlist *x, const char *name)
+{
+	size_t n = strlen(name) + 1;
+
+	if (x->len + n > x->max) {
+		size_t m = x->max ? 2 * x->max + n : 256 + n;
+		char *p = krealloc(x->buf, m, GFP_KERNEL);
+
+		if (!p)
+			return -ENOMEM;
+		x->buf = p;
+		x->max = m;
+	}
+	memcpy(x->buf + x->len, name, n);
+	x->len += n;
+	return 0;
+}
+
+static int refs_xlist_stream(void *ctx, const struct refs_map_stream *ms)
+{
+	char xn[REFS_MAP_NAME_MAX + 1];
+
+	if (ms->se->size > REFS_MAP_XATTR_MAX ||
+	    refs_map_xattr_name(ms->name, ms->len, xn, sizeof(xn)) < 0)
+		return 0;		/* only in the stream folder */
+	return refs_xlist_add(ctx, xn);
+}
+
+/**
+ * refs_listxattr() - user.<stream> for streams up to 64 KiB, and
+ *	system.refs_reparse where present; the attribute xattrs are not
+ *	listed (as ntfs3)
+ * @dentry: the entry
+ * @buf: the names, or NULL for the size
+ * @size: room in @buf
+ *
+ * Return: the length of the names, or a negative errno.
+ */
+ssize_t refs_listxattr(struct dentry *dentry, char *buf, size_t size)
+{
+	struct inode *inode = d_inode(dentry);
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_xlist x = {};
+	ssize_t ret = 0;
+
+	if (ri->kind != REFS_K_REAL)
+		return 0;
+	mutex_lock(&sbi->lock);
+	if (sbi->opts.mode != REFS_MAP_NONE) {
+		ret = refs_map_streams(sbi->ns, &ri->e, refs_xlist_stream, &x);
+		if (ret == REFS_ITER_STOP)
+			ret = 0;
+	}
+	mutex_unlock(&sbi->lock);
+	if (!ret && refs_has_raw_reparse(ri))
+		ret = refs_xlist_add(&x, XATTR_SYSTEM_PREFIX "refs_reparse");
+	if (!ret) {
+		ret = x.len;
+		if (buf && size < x.len)
+			ret = -ERANGE;
+		else if (buf)
+			memcpy(buf, x.buf, x.len);
+	}
+	kfree(x.buf);
+	return ret == -EUCLEAN ? -EIO : ret;
+}
