@@ -259,7 +259,7 @@ Flaws found while preparing the release, and what was done about them:
   refused as damage now, each with a regression test. After the fixes
   the gate's checks ran again (builds, quality, the unit tests, `make
   itest`, `make itest-large`, and the kernel lab passes on every kernel,
-  built in, as a module and with KASAN) with no failure; of the 7.3.5
-  built-in pass, four of its eight batches had run when the run was
-  interrupted, the other four follow. The fuzz and kernel campaigns of the
-  gate were not rerun (the owner's decision: the fixes only add refusals).
+  built in, as a module and with KASAN) with no failure (the 7.3.5
+  built-in pass in two parts, as its first run was interrupted). The fuzz
+  and kernel campaigns of the gate were not rerun (the owner's decision:
+  the fixes only add refusals).
