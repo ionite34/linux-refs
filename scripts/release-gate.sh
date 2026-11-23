@@ -60,6 +60,9 @@ opts=("${opts[@]:0:${#opts[@]}-$#}")
 part=${1:-}
 commit=$(git rev-parse --short=12 HEAD)
 dirty=$(git status --porcelain --untracked-files=no | wc -l)
+# shellcheck source=tests/kernel/workvol.sh
+. tests/kernel/workvol.sh
+refs_workvol_check release-gate
 G=/mnt/vm/linux-refs-gate/$commit
 K=/mnt/vm/linux-refs-kernels/build
 mkdir -p "$G"

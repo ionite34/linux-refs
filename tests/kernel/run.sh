@@ -30,6 +30,9 @@ bz=${1:?usage: run.sh BZIMAGE [IMAGE...]}
 shift
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 logdir=${REFS_LOG_DIR:-/mnt/vm/linux-refs-logs}
+# shellcheck source=tests/kernel/workvol.sh
+. "$repo/tests/kernel/workvol.sh"
+refs_workvol_check run /mnt/vm/linux-refs-work "$logdir"
 mkdir -p /mnt/vm/linux-refs-work
 work=$(mktemp -d -p /mnt/vm/linux-refs-work run.XXXXXX)
 trap 'rm -rf "$work"' EXIT

@@ -16,6 +16,9 @@ ver=${1:?usage: build-kernel.sh VERSION [builtin|module|kasan|fuzz]}
 variant=${2:-builtin}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 K=${REFS_KERNEL_DIR:-/mnt/vm/linux-refs-kernels}
+# shellcheck source=tests/kernel/workvol.sh
+. "$repo/tests/kernel/workvol.sh"
+refs_workvol_check build-kernel "$K"
 src=$K/src
 tree=$K/tree/linux-$ver
 out=$K/build/$ver-$variant

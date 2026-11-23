@@ -41,6 +41,9 @@ done
 bz=${1:?usage: campaign.sh [options] BZIMAGE DIR}
 dir=${2:?usage: campaign.sh [options] BZIMAGE DIR}
 C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
+# shellcheck source=tests/kernel/workvol.sh
+. "$repo/tests/kernel/workvol.sh"
+refs_workvol_check campaign "$dir" /mnt/vm/linux-refs-work
 B=$repo/userspace/build
 CHUNK=24
 mkdir -p "$dir/bases"

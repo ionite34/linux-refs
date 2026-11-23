@@ -28,6 +28,13 @@ Building, testing and fuzzing from the source tree. For installing, see
 | `make fuzz-cov FUZZ_COV=fuzz_open` | Line coverage of the core (and the partition scanner) reached by a harness's corpus (`FUZZ_CORPUS=` to choose the corpus) |
 | `make clean` | Remove build output |
 
+The kernel tests, the lab passes, the campaign, the release gate and
+`make itest-large` write to the work volume `/mnt/vm` (kernel builds,
+VM work disks, logs, gate reports, extracted trees). Where `/mnt/vm` is a
+separate volume they refuse to start until it is mounted, so nothing is
+written to the bare mountpoint; where it is meant to be a plain directory,
+`touch /mnt/vm/.linux-refs-workvol` once (`tests/kernel/workvol.sh`).
+
 Fuzzing by hand: the harnesses are in `userspace/build/fuzz_*` after `make
 fuzz`; for long runs start them at low priority, for example `nice -n 19
 ionice -c3 taskset -c 12-19 ./fuzz_open -max_total_time=1800 -jobs=5

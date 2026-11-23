@@ -30,6 +30,9 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
 W=/mnt/vm/linux-refs-work
 L=${REFS_LOG_DIR:-/mnt/vm/linux-refs-logs}
+# shellcheck source=tests/kernel/workvol.sh
+. "$repo/tests/kernel/workvol.sh"
+refs_workvol_check lab-pass "$W" "$L"
 B=$repo/userspace/build
 cd "$repo" || exit 1
 mkdir -p "$W" "$L"

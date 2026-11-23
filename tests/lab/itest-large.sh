@@ -19,6 +19,9 @@ trap 'rm -rf "$tmp"' EXIT
 fails=0
 # where refs-extract writes: REFS_EXTRACT_DIR, else the scratch SSD
 xroot="${REFS_EXTRACT_DIR:-/mnt/vm/linux-refs-extract}"
+# shellcheck source=tests/kernel/workvol.sh
+. "$(dirname "$0")/../kernel/workvol.sh"
+refs_workvol_check itest-large "$xroot"
 mkdir -p "$xroot" || exit 1
 # spec 007: the FUSE mount pass (REFS_FUSE= another build)
 . tests/lab/fuse-lib.sh
