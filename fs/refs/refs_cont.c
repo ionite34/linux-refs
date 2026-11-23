@@ -20,14 +20,18 @@ static int cont_bad(const char *what)
  * @m: the map
  * @v: geometry
  *
- * The room is bounded by the volume size: a volume of C clusters has at
- * most C / n + 1 containers, n = clusters per container.
+ * The room is bounded by the volume size: a volume of C clusters holds at
+ * most C / n + 1 plain containers, n = clusters per container, and every
+ * compacted container was one of them before its data moved into the
+ * compaction reserves (F-FEAT-032, F-FEAT-050: compaction adds rows, so
+ * a compressed volume can have more rows than C / n + 1); twice that
+ * bounds the table.
  *
  * Return: 0 or -ENOMEM.
  */
 int refs_cmap_init(struct refs_cmap *m, const struct refs_vbr *v)
 {
-	u64 max = v->clusters / v->clusters_per_container + 1;
+	u64 max = 2 * (v->clusters / v->clusters_per_container + 1);
 
 	memset(m, 0, sizeof(*m));
 	if (max > U32_MAX / sizeof(*m->e))

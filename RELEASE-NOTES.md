@@ -111,9 +111,10 @@ only stop was the harness check of `fuzz_vbr` described above
 
 After the gate, a check of the code against new format facts found six
 gaps in the driver's checks, one of them a buffer overflow on a hostile
-volume (a name longer than the format allows). All six are fixed in
-1.0.0, with regression tests, the unit tests, `make itest` and the kernel
-lab passes (section 10 of TESTING.md).
+volume (a name longer than the format allows), and a new lab image showed
+that a volume with several compressed containers was refused as a whole.
+All are fixed in 1.0.0, with regression tests, the unit tests, `make
+itest` and the kernel lab passes (section 10 of TESTING.md).
 
 ## Known limits
 

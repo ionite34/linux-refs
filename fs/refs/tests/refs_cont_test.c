@@ -124,8 +124,11 @@ static void cont_row_refusals(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, refs_vbr_parse(sec, sizeof(sec), rb_bytes(bp),
 					     false, &v), 0);
 	KUNIT_ASSERT_EQ(test, refs_cmap_init(&m, &v), 0);
-	/* a 128-cluster volume holds at most 128 / 64 + 1 containers */
-	KUNIT_EXPECT_EQ(test, m.max, 3);
+	/*
+	 * a 128-cluster volume holds at most 128 / 64 + 1 plain containers,
+	 * the table twice that (compaction adds rows)
+	 */
+	KUNIT_EXPECT_EQ(test, m.max, 6);
 
 	/* range count other than 1 (FR-061) */
 	KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, crow(&c, bp, 2, 16, 8, 0)),
@@ -168,11 +171,11 @@ static void cont_row_refusals(struct kunit *test)
 			-REFS_EFSCORRUPTED);
 	KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, crow(&c, bp, 2, 16, 8, 1)),
 			-REFS_EFSCORRUPTED);
-	/* room: three containers fit, a fourth does not */
-	for (id = 4; id < 6; id++)
+	/* room: six rows fit, a seventh does not */
+	for (id = 4; id < 9; id++)
 		KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, crow(&c, bp, id, 16,
 								 8, 1)), 0);
-	KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, crow(&c, bp, 6, 16, 8, 1)),
+	KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, crow(&c, bp, 9, 16, 8, 1)),
 			-REFS_EFSCORRUPTED);
 	refs_cmap_free(&m);
 }
