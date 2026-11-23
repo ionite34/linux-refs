@@ -222,6 +222,29 @@ static void cont_compressed_refused(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, lcn, 25);
 		refs_cmap_free(&m);
 	}
+
+	/*
+	 * a compacted row may have 1 to 4 ranges (F-CONT-013, two on
+	 * EXP-097): accepted at open and refused per file, not the volume;
+	 * a plain row with two ranges stays refused, 0 or 5 is damage
+	 */
+	for (i = 0; i <= 5; i++) {
+		KUNIT_ASSERT_EQ(test, refs_cmap_init(&m, &v), 0);
+		crow(&c, bp, 2, 16, 8, i);
+		rb_put32(c.val + REFS_CONT_FLAGS_OFF, REFS_CONT_FLAG_COMPRESSED |
+						      REFS_CONT_FLAG_COMPACTED);
+		KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, &c.row),
+				i >= 1 && i <= 4 ? 0 : -REFS_EFSCORRUPTED);
+		if (i >= 1 && i <= 4)
+			KUNIT_EXPECT_EQ(test, refs_vlcn_to_lcn(&m, 2 * 2 * N + 1,
+							      &lcn),
+					-EOPNOTSUPP);
+		refs_cmap_free(&m);
+	}
+	KUNIT_ASSERT_EQ(test, refs_cmap_init(&m, &v), 0);
+	KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, crow(&c, bp, 2, 16, 8, 2)),
+			-EOPNOTSUPP);
+	refs_cmap_free(&m);
 }
 
 struct root_ctx {

@@ -85,17 +85,33 @@ int refs_cmap_add_row(struct refs_cmap *m, const struct refs_row *row)
 	if (c.id < 2)		/* there are no containers 0 and 1 (F-CONT-002) */
 		return cont_bad("container ID below 2");
 	count = refs_le32(val + REFS_CONT_RANGE_COUNT_OFF);
+	c.flags = refs_le32(val + REFS_CONT_FLAGS_OFF);
+	/*
+	 * A compacted container (flag 0x8) has 1 to 4 ranges of virtual LCNs
+	 * in other containers (F-CONT-013; two seen on EXP-097). 1.0 never
+	 * translates through it (refs_vlcn_to_lcn() refuses it by its flags,
+	 * per file), so its ranges are only checked for their count and room.
+	 */
+	if (c.flags & REFS_CONT_FLAG_COMPACTED) {
+		if (!count || count > 4 ||
+		    row->val_len < REFS_CONT_FIXED_SIZE +
+				   count * REFS_CONT_RANGE_SIZE)
+			return cont_bad("compacted range count");
+		c.start = 0;
+		c.len = 0;
+		goto add;
+	}
 	if (count != 1) {
 		refs_err_ratelimited("container %llu has %u ranges; only 1 is supported",
 				     (unsigned long long)c.id, count);
 		return -EOPNOTSUPP;
 	}
-	c.flags = refs_le32(val + REFS_CONT_FLAGS_OFF);
 	c.start = refs_le64(val + row->val_len - REFS_CONT_RANGE_SIZE);
 	c.len = refs_le64(val + row->val_len - REFS_CONT_RANGE_SIZE + 8);
 	if (!c.len || c.len > m->n || check_add_overflow(c.start, c.len, &end) ||
 	    end > m->vol_clusters)
 		return cont_bad("range outside the volume");
+add:
 	if (m->count && c.id <= m->e[m->count - 1].id)
 		return cont_bad("IDs not ascending");
 	if (m->count == m->max)

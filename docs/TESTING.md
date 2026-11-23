@@ -263,10 +263,15 @@ Flaws found while preparing the release, and what was done about them:
   built-in pass in two parts, as its first run was interrupted). The fuzz
   and kernel campaigns of the gate were not rerun (the owner's decision:
   the fixes only add refusals).
-- **A whole compressed volume refused** (found 2026-11-23 on a new lab
-  image: two compressed containers on one Windows 11 volume). The driver
-  bounded the number of container-table rows by the containers the volume
-  can hold, but compression adds rows, so the whole volume was refused as
-  damaged instead of only its compressed files. The bound is now twice
-  that. The unit tests and `make itest` (with that image: every file read
-  except the compressed ones, which are refused) passed after the fix.
+- **A whole compressed volume refused** (found 2026-11-23 on two new lab
+  images of Windows 11 volumes with several compressed containers). Two
+  causes: the driver bounded the number of container-table rows by the
+  containers the volume can hold, but compression adds rows; and it
+  refused any row with more than one range when the volume was opened,
+  while Windows stores a compressed container in two ranges when its data
+  crosses a reserve area. Either way the whole volume was refused instead
+  of only its compressed files. The bound is now twice that, and a
+  compressed container's row may have up to four ranges (its files are
+  refused per file, as before). The unit tests and `make itest` (with both
+  images: every file read except the compressed ones) passed after the
+  fixes.
