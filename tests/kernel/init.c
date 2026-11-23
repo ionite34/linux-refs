@@ -143,6 +143,12 @@ static void mount_checks(const char *dev)
 	      r ? strerror(errno) : "remount rw succeeded");
 	check("still read-only", strstr(mount_line("/mnt"), " refs ro,") != NULL,
 	      mount_line("/mnt"));
+	/* a remount with options (libmount repeats fstab's): checked, kept */
+	r = mount(NULL, "/mnt", NULL, MS_REMOUNT | MS_RDONLY,
+		  "uid=0,driveletter=d,streams=xattr");
+	check("remount with options", r == 0, strerror(errno));
+	r = mount(NULL, "/mnt", NULL, MS_REMOUNT | MS_RDONLY, "streams=bogus");
+	check("remount with a bad option refused", r == -1, "accepted");
 	check("umount", umount("/mnt") == 0, strerror(errno));
 
 	r = mount(dev, "/mnt", "refs", MS_RDONLY,

@@ -257,7 +257,10 @@ static int refs_get_tree(struct fs_context *fc)
 	return get_tree_bdev(fc, refs_fill_super);
 }
 
-/* A remount may keep or set read-only, never clear it (Principle I) */
+/*
+ * A remount may keep or set read-only, never clear it (Principle I); its
+ * options were checked by refs_parse_param() and are not applied
+ */
 static int refs_reconfigure(struct fs_context *fc)
 {
 	if (!(fc->sb_flags & SB_RDONLY))
@@ -281,14 +284,16 @@ static const struct fs_context_operations refs_context_ops = {
 	.free = refs_free_fc,
 };
 
+/*
+ * A remount gets option storage too: the VFS passes its options to
+ * refs_parse_param() (libmount repeats the fstab options on a remount),
+ * which writes into it. They are checked there and not applied: a mount
+ * keeps the options it was mounted with (refs_reconfigure()).
+ */
 static int refs_init_fs_context(struct fs_context *fc)
 {
 	struct refs_mount_opts *o;
 
-	if (fc->purpose == FS_CONTEXT_FOR_RECONFIGURE) {
-		fc->ops = &refs_context_ops;
-		return 0;
-	}
 	o = kzalloc(sizeof(*o), GFP_KERNEL);
 	if (!o)
 		return -ENOMEM;
@@ -298,7 +303,8 @@ static int refs_init_fs_context(struct fs_context *fc)
 	o->dmask = 0022;
 	fc->fs_private = o;
 	fc->ops = &refs_context_ops;
-	fc->sb_flags |= SB_RDONLY;
+	if (fc->purpose != FS_CONTEXT_FOR_RECONFIGURE)
+		fc->sb_flags |= SB_RDONLY;
 	return 0;
 }
 

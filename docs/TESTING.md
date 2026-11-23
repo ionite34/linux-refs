@@ -275,3 +275,11 @@ Flaws found while preparing the release, and what was done about them:
   refused per file, as before). The unit tests and `make itest` (with both
   images: every file read except the compressed ones) passed after the
   fixes.
+- **A kernel crash on a remount with options** (found 2026-11-23 by an
+  independent code review). The kernel driver did not set up its option
+  storage for a remount, so a remount with any of its options (for
+  example `mount -o remount,ro,uid=0`, or libmount repeating the
+  `/etc/fstab` options) dereferenced a NULL pointer. Only root can
+  remount; it is not reachable from a disk. Fixed: a remount's options
+  are checked and kept unchanged. The test VM's mount checks remount with
+  options and with a bad one (refused), with no kernel report.
