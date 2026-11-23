@@ -50,6 +50,9 @@ static int parse_root_list(const u8 *buf, u32 size, struct refs_ckpt *ck,
 		arr_off = REFS_CKPT_ROOT_LIST_OFF;
 		*list_end = arr_off + 4 * count;
 	}
+	/* roots and payload start at 0xB0 + 4 x count or later (F-CKPT-021) */
+	if (*list_end < REFS_CKPT_ROOT_MIN_BASE + 4 * count)
+		*list_end = REFS_CKPT_ROOT_MIN_BASE + 4 * count;
 
 	for (i = 0; i < count; i++) {
 		off = refs_le32(buf + arr_off + 4 * i);

@@ -78,6 +78,8 @@ int refs_cmap_add_row(struct refs_cmap *m, const struct refs_row *row)
 		return cont_bad("row value too short");
 	if (refs_le64(val + REFS_CONT_ID_OFF) != c.id)
 		return cont_bad("key and value IDs differ");
+	if (c.id < 2)		/* there are no containers 0 and 1 (F-CONT-002) */
+		return cont_bad("container ID below 2");
 	count = refs_le32(val + REFS_CONT_RANGE_COUNT_OFF);
 	if (count != 1) {
 		refs_err_ratelimited("container %llu has %u ranges; only 1 is supported",

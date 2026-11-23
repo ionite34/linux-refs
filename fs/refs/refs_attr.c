@@ -69,6 +69,9 @@ static bool all_zero(const u8 *p, u32 n)
 	return true;
 }
 
+/* Stream and attribute names: 1 to 255 code units (F-NS-038) */
+#define ATTR_NAME_MAX	255
+
 static int key_simple(const u8 *k, u16 len, struct refs_attr *a)
 {
 	if (len < SIMPLE_HDR + 2 || len % 2 || refs_le16(k + 2))
@@ -85,7 +88,7 @@ static int key_simple(const u8 *k, u16 len, struct refs_attr *a)
 	case REFS_ATTR_LOGGED:	/* not seen in this form (F-FEAT-042) */
 		a->name = k + SIMPLE_HDR;
 		a->name_len = (len - SIMPLE_HDR) / 2;
-		return 0;
+		return a->name_len > ATTR_NAME_MAX ? -REFS_EFSCORRUPTED : 0;
 	}
 	return -EOPNOTSUPP;
 }
@@ -121,7 +124,7 @@ static int key_compact(const u8 *k, u16 len, struct refs_attr *a)
 	    len >= COMP_HDR + 2 && !(len % 2)) {
 		a->name = k + COMP_HDR;
 		a->name_len = (len - COMP_HDR) / 2;
-		return 0;
+		return a->name_len > ATTR_NAME_MAX ? -REFS_EFSCORRUPTED : 0;
 	}
 	if (t2 == SUB_PARENT_NAME && a->type == 0x39)
 		return 0;
@@ -476,6 +479,8 @@ int refs_attr_value(const struct refs_attr *a, u16 data_csum,
 	v->alloc = refs_le64(p + VAL_ALLOC_OFF);
 	v->size = refs_le64(p + VAL_SIZE_OFF);
 	v->vdl = refs_le64(p + VAL_VDL_OFF);
+	if ((v->alloc | v->size | v->vdl) >> 63)	/* F-REC-091 */
+		return val_bad("size of 2^63 or more");
 	switch (v->flags) {
 	case REFS_VAL_SNAPSHOT:
 		v->snap_elem = refs_le64(p + VAL_SNAP_ELEM_OFF);

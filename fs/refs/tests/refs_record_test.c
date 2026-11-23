@@ -123,6 +123,15 @@ static void record_refusals(struct kunit *test)
 	rb_put32(val + REFS_IROOT_IHDR_OFF, 0x10000);
 	KUNIT_EXPECT_EQ(test, refs_record_parse(val, sizeof(val), REFS_REC_ANY,
 						&r), -REFS_EFSCORRUPTED);
+	/* sizes below 2^63 (F-REC-091) */
+	rb_record(val, bp, false, &src);
+	rb_put64(val + REFS_REC_STDINFO_OFF + REFS_SI_SIZE_OFF, 1ULL << 63);
+	KUNIT_EXPECT_EQ(test, refs_record_parse(val, RB_REC_LEN, REFS_REC_ANY,
+						&r), -REFS_EFSCORRUPTED);
+	rb_record(val, bp, false, &src);
+	rb_put64(val + REFS_REC_STDINFO_OFF + REFS_SI_ALLOC_OFF, U64_MAX);
+	KUNIT_EXPECT_EQ(test, refs_record_parse(val, RB_REC_LEN, REFS_REC_ANY,
+						&r), -REFS_EFSCORRUPTED);
 }
 
 static struct kunit_case refs_record_test_cases[] = {

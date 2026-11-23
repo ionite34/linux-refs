@@ -88,6 +88,7 @@
 #define REFS_CKPT_ROOT_ARRAY_LEN_OFF	0x98	/* F-CKPT-016, indirect, u32 */
 #define REFS_CKPT_FLAG_INDIRECT		0x0200	/* F-CKPT-026 */
 #define REFS_CKPT_ROOT_COUNT		13	/* F-CKPT-015, the verified value */
+#define REFS_CKPT_ROOT_MIN_BASE		0xB0	/* F-CKPT-021, F-CKPT-023 */
 #define REFS_CKPT_ROOT_ALIGN		8	/* F-CKPT-019, F-CKPT-021 */
 #define REFS_MINOR_INDIRECT_ROOTS	11	/* F-CKPT-022, from 3.11 */
 

@@ -299,6 +299,23 @@ static void ns_row_parser(struct kunit *test)
 	row.val_len = 80;
 	KUNIT_EXPECT_EQ(test, refs_ns_row_entry(&row, 0x600, &e),
 			-REFS_EFSCORRUPTED);
+	/* 255 code units at most (F-NS-038): 256 is corrupt */
+	{
+		static u8 lkey[4 + 2 * 256];
+
+		memset(lkey, 0, sizeof(lkey));
+		rb_put16(lkey, 0x30);
+		rb_put16(lkey + 2, 2);
+		row.key = lkey;
+		row.val_len = 72;
+		row.key_len = 4 + 2 * 255;
+		KUNIT_EXPECT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+		row.key_len = 4 + 2 * 256;
+		KUNIT_EXPECT_EQ(test, refs_ns_row_entry(&row, 0x600, &e),
+				-REFS_EFSCORRUPTED);
+		row.key = key;
+		row.key_len = 6;
+	}
 	/* a hard-link reference: a file, not a directory (F-NS-019) */
 	row.val_len = 72;
 	rb_put64(val, 7);

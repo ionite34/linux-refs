@@ -132,6 +132,11 @@ static void cont_row_refusals(struct kunit *test)
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, crow(&c, bp, 2, 16, 8, 2)),
 			-EOPNOTSUPP);
+	/* there are no containers 0 and 1 (F-CONT-002) */
+	KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, crow(&c, bp, 1, 16, 8, 1)),
+			-REFS_EFSCORRUPTED);
+	KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, crow(&c, bp, 0, 16, 8, 1)),
+			-REFS_EFSCORRUPTED);
 	/* key length, fixed key half, short value, IDs differ */
 	crow(&c, bp, 2, 16, 8, 1);
 	c.row.key_len = 8;

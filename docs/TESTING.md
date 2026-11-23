@@ -219,8 +219,7 @@ billion runs in all, no finding in the core or the tools.
 
 ## 10. Corrections
 
-Two flaws in the test setup were found while preparing the release. Both
-are fixed, and the release gate ran after both fixes.
+Flaws found while preparing the release, and what was done about them:
 
 - **KASAN was not active** in the first "KASAN" passes (found 2026-11-21):
   the minimal kernel configuration enables `SLUB_TINY`, which excludes
@@ -246,3 +245,21 @@ are fixed, and the release gate ran after both fixes.
   million fuzzing runs during development, and in the gate it was also
   exercised through `fuzz_open` and the kernel campaign (which mutates
   boot records, under KASAN).
+- **Six gaps in the driver's checks** (found 2026-11-23, after the gate,
+  while checking the code against new format facts). The serious one: a
+  stored name longer than 255 UTF-16 code units, which the format does
+  not allow, was not refused, and the kernel driver, `refs-fuse` and
+  `refs-extract` copied it into 510-byte buffers, a buffer overflow on a
+  hostile volume. The fuzz harnesses exercise the core, which kept such a
+  name where it lay, and the kernel campaign's mutations never built a
+  valid row with a key that long. The other five were smaller: an extent
+  whose first and last clusters lie in different containers, container
+  IDs 0 and 1, a snapshot that names element 8, sizes of 2^63 or more,
+  and the lower bound of checkpoint root and payload offsets. All six are
+  refused as damage now, each with a regression test. After the fixes
+  the gate's checks ran again (builds, quality, the unit tests, `make
+  itest`, `make itest-large`, and the kernel lab passes on every kernel,
+  built in, as a module and with KASAN) with no failure; of the 7.3.5
+  built-in pass, four of its eight batches had run when the run was
+  interrupted, the other four follow. The fuzz and kernel campaigns of the
+  gate were not rerun (the owner's decision: the fixes only add refusals).

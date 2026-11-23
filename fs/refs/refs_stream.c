@@ -131,6 +131,9 @@ static int add_layer(struct refs_stream *s, u64 elem, u64 parent,
 	struct refs_layer *n;
 	u32 i;
 
+	/* element 8 is never a layer (F-FEAT-016) */
+	if (elem == ELEM_NONE)
+		return st_bad(s, "a layer with element ID 8");
 	for (i = 0; i < s->nlay; i++)
 		if (s->lay[i].elem == elem)
 			return st_bad(s, "two layers with one element ID");
@@ -238,6 +241,9 @@ static int build_chain(struct refs_stream *s, u64 start)
 	u64 e = start;
 	u32 i;
 
+	/* a snapshot naming element 8 names no layer (F-FEAT-016) */
+	if (start == ELEM_NONE)
+		return st_bad(s, "layer chain starts at element 8");
 	s->chain = refs_zalloc(s->nlay * sizeof(*s->chain) + 1);
 	if (!s->chain)
 		return -ENOMEM;
@@ -298,6 +304,8 @@ static int read_summary(struct refs_stream *s, const struct refs_layer *l,
 		*vdl = refs_le64(a + SUM37_VDL);
 		*bytes = refs_le64(a + SUM37_BYTES);
 	}
+	if ((*alloc | *size | *vdl) >> 63)	/* F-REC-091 */
+		return st_bad(s, "size of 2^63 or more");
 	/* bit 0x1 is part of both forms (F-REC-080); others are unknown */
 	if (!(*flags & SUM_FLAG_ONE))
 		return st_bad(s, "summary flags without bit 0x1");
@@ -372,6 +380,14 @@ static int check_ext(void *ctx, const struct refs_row *row)
 		return 0;	/* never read: no translation (F-REC-085) */
 	if (e.lcn > U64_MAX - e.count)
 		return st_bad(s, "extent LCN range");
+	/*
+	 * first and last cluster in one container: with that, contiguous
+	 * real LCNs mean the whole extent lies in its single range
+	 * (F-CONT-011)
+	 */
+	if (e.lcn / (2 * s->vol->cmap.n) !=
+	    (e.lcn + e.count - 1) / (2 * s->vol->cmap.n))
+		return st_bad(s, "extent not inside one container");
 	ret = refs_vlcn_to_lcn(&s->vol->cmap, e.lcn, &first);
 	if (!ret)
 		ret = refs_vlcn_to_lcn(&s->vol->cmap, e.lcn + e.count - 1, &last);

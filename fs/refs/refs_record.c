@@ -70,6 +70,8 @@ int refs_record_parse(const u8 *val, u32 len, enum refs_rec_kind kind,
 	r->flags_raw = refs_le32(si + REFS_SI_FLAGS_OFF);
 	r->size = refs_le64(si + REFS_SI_SIZE_OFF);
 	r->alloc_size = refs_le64(si + REFS_SI_ALLOC_OFF);
+	if ((r->size | r->alloc_size) >> 63)	/* F-REC-091 */
+		return -REFS_EFSCORRUPTED;
 	r->reparse_tag = refs_le32(si + REFS_SI_REPARSE_OFF);
 	r->link_count = refs_le32(si + REFS_SI_LINKS_OFF);
 	if (!r->is_dir)

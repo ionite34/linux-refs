@@ -15,7 +15,8 @@
 #   e, f  fault-injected builder volumes (rb-write, 8 modes; e: layouts
 #      0 to 2, f: 3 to 5): mounted and walked, no report, oops, hang
 #      or write (spec 008 SC-004)
-# Skipped: upgrade31 before images and ReFS 1.x (release 1.1 and 1.2).
+# Skipped: upgrade31 before images, ReFS 3.1 on 4096-byte sectors and
+# ReFS 1.x (release 1.1 and 1.2).
 #
 # Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g c d e f)
 # A batch holds at most 25 images (with the output disk, vda to vdz).
@@ -66,7 +67,13 @@ done
 
 # shellcheck disable=SC2034 # used through the nameref below
 b=("$C"/upgrade/*.raw "$C"/upgrade31/*_mid.raw "$C"/upgrade31/*_after.raw
-   "$C"/4kn/*.raw "$C"/win11/refs-3.14/*.vhd)
+   "$C"/win11/refs-3.14/*.vhd)
+# 4kn: 3.14 only; ReFS 3.1 on 4096-byte sectors (EXP-089, EXP-090) is
+# release 1.1 (refused in 1.0)
+for r in "$C"/4kn/*.raw; do
+	[[ -f $r && $(jq -r .refs_version "${r%.raw}.meta.json") != 3.1 ]] &&
+		b+=("$r")
+done
 g=()
 for r in "$C"/compression/*.raw; do
 	[[ -f $r ]] && g+=("$r$(meta_opts "$r")")

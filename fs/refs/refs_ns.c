@@ -238,8 +238,8 @@ static int dir_tree(struct refs_ns *ns, u64 dir_id, struct refs_object *o,
  * @dir_id: the directory's object ID
  * @e: result; @e->rec is filled for sub-type 1 (the record is the value)
  *
- * Key: u16 0x30, u16 sub-type 1 or 2, the name in UTF-16LE with at least
- * one code unit (F-NS-003). Sub-type 1: the value is the file record
+ * Key: u16 0x30, u16 sub-type 1 or 2, the name in UTF-16LE with 1 to 255
+ * code units (F-NS-003, F-NS-038). Sub-type 1: the value is the file record
  * (F-NS-008), whose file number gives the file ID with @dir_id (F-NS-020).
  * Sub-type 2: a reference of 72 or 84 bytes (F-NS-010 to F-NS-017); file
  * number 0 names a subdirectory, otherwise a hard-linked file (F-NS-019).
@@ -261,6 +261,9 @@ int refs_ns_row_entry(const struct refs_row *row, u64 dir_id,
 	e->subtype = sub;
 	e->name = row->key + 4;
 	e->name_len = (row->key_len - 4) / 2;
+	/* at most 255 code units (F-NS-038); callers copy names by it */
+	if (e->name_len > REFS_NS_NAME_MAX)
+		return ns_bad(dir_id, "name longer than 255 code units");
 
 	if (sub == NAME_FILE) {
 		e->dir_id = dir_id;
