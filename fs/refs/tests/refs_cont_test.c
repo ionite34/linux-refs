@@ -236,8 +236,8 @@ static void cont_compressed_refused(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, &c.row),
 				i >= 1 && i <= 4 ? 0 : -REFS_EFSCORRUPTED);
 		if (i >= 1 && i <= 4)
-			KUNIT_EXPECT_EQ(test, refs_vlcn_to_lcn(&m, 2 * 2 * N + 1,
-							      &lcn),
+			KUNIT_EXPECT_EQ(test,
+					refs_vlcn_to_lcn(&m, 2 * 2 * N + 1, &lcn),
 					-EOPNOTSUPP);
 		refs_cmap_free(&m);
 	}
