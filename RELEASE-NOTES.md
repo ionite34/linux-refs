@@ -1,6 +1,6 @@
 # linux-refs 1.0.0 release notes
 
-Release date: RELEASE-DATE-PENDING. Release gate: passed on commit ee3c58a
+Release date: 2026-11-23. Release gate: passed on commit ee3c58a
 (2026-11-22), with one documented exception (below).
 
 The first release of linux-refs: read-only access to Microsoft ReFS
