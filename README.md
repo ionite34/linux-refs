@@ -63,10 +63,10 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it does not do (yet)
 
-It cannot read EFS-encrypted files, ReFS 1.x (Windows Server
-2012) or ReFS 3.2 and 3.3 (early Windows 10) volumes, Storage Spaces or
-BitLocker volumes (unlock those first, for example with dislocker), and it
-never writes. Exactly what is and is not supported, per version and per
+It cannot read EFS-encrypted files (planned for 1.3), ReFS 1.x (Windows
+Server 2012, planned for 1.2) or ReFS 3.2 and 3.3 (early Windows 10)
+volumes, Storage Spaces (planned for 1.4) or BitLocker volumes (unlock
+those first, for example with dislocker), and it never writes. Exactly what is and is not supported, per version and per
 feature: [docs/SUPPORT.md](docs/SUPPORT.md).
 
 ## How it was made and tested
@@ -99,12 +99,17 @@ linux-refs was written with the assistance of Claude AI (Anthropic).
 
 ## Roadmap
 
-- **1.1:** compressed files (LZ4, ZSTD), faster metadata reads (Windows
-  Server 2016 volumes, ReFS 3.1, are already in).
-- **1.2:** ReFS 1.x (Windows Server 2012), stream snapshots as files,
-  extended attributes.
-- **1.3:** Storage Spaces, EFS decryption with your own key (tools and
-  FUSE only), more kinds of reparse points.
+Released: 1.0 (ReFS 3.4 to 3.14) and 1.1 (ReFS 3.1, compressed files,
+faster metadata reads).
+
+- **1.2:** ReFS 1.x (Windows Server 2012 and 2012 R2), stream snapshots
+  as files, extended attributes.
+- **1.3:** EFS decryption with your own key (tools and FUSE only), more
+  kinds of reparse points (WSL file types, sockets, cloud placeholders).
+  The first release with security fixes for its series; planned as the
+  long-term-support series.
+- **1.4:** Storage Spaces (simple, mirror and parity), through the
+  separate project linux-storage-spaces.
 - **2.0:** write support.
 
 ## Legal

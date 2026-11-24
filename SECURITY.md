@@ -13,9 +13,17 @@ first, then the problem is described in the release notes.
 
 ## Supported releases
 
+Releases before 1.3 get no separate fix releases: a security problem found
+in them is fixed in the next release, so please use the newest one. From
+1.3.0 on, the 1.3 series receives security fixes (1.3.x); it is planned
+as the long-term-support series.
+
 | Release | Security fixes |
 |---|---|
-| 1.0.x | yes |
+| 1.3.x | yes, from 1.3.0 (planned long-term support) |
+| 1.2.x | no: fixed in the next release |
+| 1.1.x | no |
+| 1.0.x | no |
 
 ## Threat model
 
