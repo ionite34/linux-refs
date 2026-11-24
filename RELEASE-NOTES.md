@@ -46,10 +46,13 @@ Release date: 2026-11-24. Release gate: passed on commit
 
 ## Known issues in 1.2.0
 
-- **Cold `stat` on 64 KiB ReFS 3.14 volumes is up to 14 % slower than in
-  1.1** (about 2 microseconds per file: 15 to 20 ms for 10,000 files with
-  nothing cached). Measured with 1.1 and 1.2 back to back on the same
-  machine; every other measurement equals 1.1. To be addressed in 1.3.
+- **Cold `stat` and directory walks on 64 KiB ReFS 3.14 volumes are a
+  little slower than in 1.1** (with nothing cached: `stat` about 4 %, a
+  tree walk about 7 %, some 1.5 microseconds per file; with warm caches
+  1.2 is 8 to 12 % faster). The release gate's first measurement put it
+  at up to 14 %; six alternating runs of 1.1 and 1.2 afterwards showed the
+  smaller figures, below the gate's 10 % limit. The difference comes with
+  the ReFS 1.x support; no single costly step was found.
 
 ---
 

@@ -389,9 +389,12 @@ commit 0f112c9, 2026-11-24, with one accepted known issue, below):
   was also doing other heavy work, and the numbers swung by 10 to 35 %.
   On a quiet machine, 1.1.0 and 1.2.0 were then measured back to back
   (1.1, 1.2, 1.1): 1.2 equals 1.1 except one metric, the cold `stat` of
-  every file on the 64 KiB Server 2025 volume, 10 to 14 % slower (about 2
-  microseconds per file), while 1.1 against itself showed no drift. That
-  is a known issue of 1.2.0 (release notes) to be addressed in 1.3. Since
+  every file on the 64 KiB Server 2025 volume, 10 to 14 % slower, while
+  1.1 against itself showed no drift. Six alternating runs of that volume
+  afterwards put the real difference lower: cold `stat` about 4 %, a cold
+  tree walk about 7 % (some 1.5 microseconds per file), warm 8 to 12 %
+  faster than 1.1; it came with the ReFS 1.x support (a bisection), and no
+  single costly step was found. It is listed as a known issue of 1.2.0. Since
   then a speed failure against stored numbers is checked this way, with
   the previous release measured again alongside, before it counts.
 - **ReFS 1.x.** Every lab volume of Windows Server 2012 and 2012 R2 (1.1
