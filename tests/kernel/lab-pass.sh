@@ -8,16 +8,19 @@
 #      damaged file fails with EIO; with nocsum it reads as stored),
 #      cache/efs (encrypted files refused)
 #   b  upgrade, upgrade31 (before, mid, after), 4kn, win11
-#   g  compression (every file read, spec 013),
-#      cache/reparse (raw reparse data as an xattr), ZERO (not ReFS)
+#   g  compression (every file read, spec 013), extended attributes (spec 015),
+#      stream snapshots (cache/snapshots, spec 014), cache/reparse (raw
+#      reparse data as an xattr), ZERO (not ReFS)
 #   c  cache/large (about 34 GiB of file data)
 #   d  cache/capped (ReFS 3.5, 3.6, 3.8 to 3.13; F-V3X-013)
+#   j  ReFS 1.x builder volumes, clean and with faults (spec 016 T008)
 #   e, f, h  fault-injected builder volumes (rb-write, 8 modes; e: layouts
 #      0 to 2, f: 3 to 5, h: the 3.1 layouts 6 and 7, spec 011): mounted
 #      and walked, no report, oops, hang or write (spec 008 SC-004)
-# Skipped: ReFS 1.x (release 1.2).
+#   k  ReFS 1.1 and 1.2 (spec 016 T012): cache/refs-1.1, cache/refs-1.2,
+#      cache/move1x (VBR 1.1 with 1.2 checkpoints among them)
 #
-# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g c d e f h)
+# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g k c d e f h j)
 # A batch holds at most 25 images (with the output disk, vda to vdz).
 # Cache from REFS_CACHE (default ~/Projects/linux-refs-images/cache);
 # damaged copies in /mnt/vm/linux-refs-work, made on first use.
@@ -79,7 +82,22 @@ done
 for r in "$C"/reparse/*.raw; do	# spec 009 T011
 	[[ -f $r ]] && g+=("$r")
 done
+for r in "$C"/ea/*.raw; do	# extended attributes (spec 015)
+	[[ -f $r ]] && g+=("$r")
+done
+for r in "$C"/snapshots/*.raw; do	# stream snapshots (spec 014)
+	[[ -f $r ]] && g+=("$r")
+done
+# WSL's owner, group and mode with the mount option wsl (spec 015 T004)
+[[ -f $C/ea/exp103_after.raw ]] && g+=("$C/ea/exp103_after.raw::wsl")
 g+=(ZERO)
+
+# ReFS 1.x (spec 016 T012)
+# shellcheck disable=SC2034 # used through the nameref below
+k=()
+for r in "$C"/refs-1.1/*.vhd "$C"/refs-1.2/*.vhd "$C"/move1x/*.raw; do
+	[[ -f $r ]] && k+=("$r$(meta_opts "$r")")
+done
 
 # shellcheck disable=SC2034 # used through the nameref below
 c=("$C"/large/*.raw)
@@ -111,9 +129,19 @@ for l in 0 1 2 3 4 5 6 7; do
 		fi
 	done
 done
+# ReFS 1.x builder volumes, clean and with faults (spec 016 T008); made
+# afresh each time (they are small to make, the builder may change)
+# shellcheck disable=SC2034 # used through the nameref below
+j=()
+for m in v11 v12 v12-badsupb v12-badckpt v12-badobj v12-badcsum v12-baddir \
+	v11-unclean; do
+	r=$W/hostile/$m.img
+	"$B/rb-write" 0 "$m" "$r" || { echo "lab-pass: rb-write $m failed"; exit 1; }
+	j+=("$r::hostile")
+done
 
 fail=0
-for x in "${@:-a b g c d e f h}"; do
+for x in "${@:-a b g k c d e f h j}"; do
 	for y in $x; do
 		declare -n arr=$y
 		t=900

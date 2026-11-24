@@ -5,6 +5,7 @@
  * writes only below DEST.
  *
  * Usage: refs-extract [--offset BYTES | --partition N] [--streams]
+ *        [--xattrs] [--wsl]
  *                     [--driveletter X] [--force] [--keep-partial] [--json]
  *                     IMAGE PATH DEST
  *
@@ -17,7 +18,8 @@
  * --driveletter drive rewritten into DEST, others as stored); other
  * reparse points are extracted as files or directories with their data
  * (F-REC-087 to F-REC-089). With --streams the named streams go to
- * DEST/.refs-streams/<path>/<stream>. A file that cannot be read is
+ * DEST/.refs-streams/<path>/<stream>, with --snapshots the stream snapshots
+ * to DEST/.refs-streams/<path>/:snapshots/<name> (spec 014). A file that cannot be read is
  * removed (or kept as NAME.partial) and reported; the rest goes on.
  * Nothing is followed through symlinks inside DEST: directories are
  * opened with O_NOFOLLOW, hard links through RESOLVE_BENEATH.
@@ -35,8 +37,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
+#include "refs_ea.h"
 #include "refs_le.h"
 #include "refs_ns.h"
 #include "refs_reparse.h"
@@ -55,6 +59,7 @@
 static struct refs_tool tool = {
 	.name = "refs-extract",
 	.usage = "refs-extract [--offset BYTES | --partition N] [--streams]\n"
+		 "                    [--snapshots] [--xattrs] [--wsl]\n"
 		 "                    [--driveletter X] [--force] [--keep-partial] [--json]\n"
 		 "                    IMAGE PATH DEST\n"
 		 "       refs-extract --partitions IMAGE",
@@ -63,6 +68,12 @@ static struct refs_tool tool = {
 		"DEST/PATH; \"/\" copies the whole volume). Reads IMAGE read-only.\n\n"
 		"  --streams          also copy named streams, to\n"
 		"                     DEST/.refs-streams/<path>/<stream>\n"
+		"  --snapshots        also copy stream snapshots, to\n"
+		"                     DEST/.refs-streams/<path>/:snapshots/<name>\n"
+		"  --xattrs           write the extended attributes as the xattrs\n"
+		"                     user.refs_ea.<NAME>\n"
+		"  --wsl              set owner, group and permissions from WSL's\n"
+		"                     metadata (owner and group need root)\n"
 		"  --driveletter X    absolute link targets on drive X: point into\n"
 		"                     DEST (others are created as stored)\n"
 		"  --force            replace existing files in DEST\n"
@@ -79,12 +90,16 @@ struct hardlink {
 
 struct counts {
 	u64 files, dirs, links, hardlinks, streams, bytes, failed, escaped;
+	u64 eas;
+	u64 snapshots;
 };
 
 struct ctx {
 	struct refs_ns *ns;
 	int destfd;
 	bool streams, force, keep_partial, json;
+	bool xattrs, wsl;	/* --xattrs, --wsl (spec 015 T005) */
+	bool snapshots;		/* --snapshots (spec 014 T006) */
 	char drive;		/* upper case, 0 without --driveletter */
 	struct counts n;
 	struct hardlink *hl;
@@ -361,13 +376,14 @@ struct slist {
 		u16 len;
 	} *s;
 	size_t n, max;
+	bool snap;		/* collect snapshots instead of streams */
 };
 
 static int collect_stream(void *ctx, const struct refs_stream_ent *se)
 {
 	struct slist *l = ctx;
 
-	if (se->snapshot)		/* not extracted (FR-021) */
+	if (se->snapshot != l->snap)
 		return 0;
 	if (l->n == l->max) {
 		size_t m = l->max ? 2 * l->max : 8;
@@ -387,29 +403,32 @@ static int collect_stream(void *ctx, const struct refs_stream_ent *se)
 /*
  * --streams: the named streams of @e to DEST/.refs-streams/<path>/, those of
  * a directory to DEST/.refs-streams/<path>/:/ (spec 009 clarification 2: a
- * Windows name never holds ':', so they never meet its children's folders)
+ * Windows name never holds ':', so they never meet its children's folders).
+ * --snapshots (@snap): a file's stream snapshots to
+ * DEST/.refs-streams/<path>/:snapshots/ (spec 014).
  */
-static void extract_streams(struct ctx *c, const char *path,
-			    const struct refs_entry *e)
+static void extract_named(struct ctx *c, const char *path,
+			  const struct refs_entry *e, bool snap)
 {
-	struct slist l = {};
+	struct slist l = { .snap = snap };
 	char name[NAME_BYTES], spath[PATH_MAX_BYTES];
-	const char *own = e->is_dir ? "/:" : "";
+	const char *own = snap ? "/:snapshots" : e->is_dir ? "/:" : "";
 	size_t i;
 	int ret, fd = -1, pfd;
 
 	ret = refs_stream_list(c->ns, e, collect_stream, &l);
 	if (ret)
-		report(c, path, "named streams: %s (%d)", refs_tool_errtext(ret),
-		       ret);
+		report(c, path, "%s: %s (%d)",
+		       snap ? "stream snapshots" : "named streams",
+		       refs_tool_errtext(ret), ret);
 	for (i = 0; i < l.n; i++) {
 		if (linux_name(c, path, l.s[i].name, l.s[i].len, name))
 			continue;
 		if (fd < 0) {
 			fd = stream_dir(c, path);
-			if (fd >= 0 && e->is_dir) {
+			if (fd >= 0 && *own) {
 				pfd = fd;
-				fd = open_dir(c, pfd, ":", path);
+				fd = open_dir(c, pfd, own + 1, path);
 				close(pfd);
 			}
 		}
@@ -417,13 +436,28 @@ static void extract_streams(struct ctx *c, const char *path,
 			break;
 		snprintf(spath, sizeof(spath), STREAM_DIR "/%s%s%s%s", path, own,
 			 *path || *own ? "/" : "", name);
-		if (!write_stream(c, fd, name, spath, e, REFS_S_NAMED,
-				  l.s[i].name, l.s[i].len, NULL))
+		if (write_stream(c, fd, name, spath, e,
+				 snap ? REFS_S_SNAPSHOT : REFS_S_NAMED,
+				 l.s[i].name, l.s[i].len, NULL))
+			continue;
+		if (snap)
+			c->n.snapshots++;
+		else
 			c->n.streams++;
 	}
 	if (fd >= 0)
 		close(fd);
 	free(l.s);
+}
+
+/* --streams and --snapshots for @e */
+static void extract_streams(struct ctx *c, const char *path,
+			    const struct refs_entry *e)
+{
+	if (c->streams)
+		extract_named(c, path, e, false);
+	if (c->snapshots && !e->is_dir)
+		extract_named(c, path, e, true);
 }
 
 /*
@@ -559,6 +593,65 @@ static void extract_dir(struct ctx *c, int fd, const char *path, u64 dir_id,
 			int depth);
 
 /* One entry @e as @name in @dirfd; @path is its path below DEST */
+/*
+ * --xattrs: every EA of @e as user.refs_ea.<NAME> on @fd (spec 015
+ * decision 1); --wsl: owner, group and permission bits from WSL's EAs
+ * (decision 2; set-ID and sticky bits not taken over). Failures are
+ * reported; the file stays.
+ */
+static void extract_eas(struct ctx *c, int fd, const char *path,
+			const struct refs_entry *e)
+{
+	char xn[REFS_EA_XATTR_NAME_MAX + 1];
+	struct refs_ea_set set;
+	struct refs_ea_wsl w;
+	int ret;
+	u32 i;
+
+	ret = refs_ea_read(c->ns, e, &set);
+	if (ret) {
+		report(c, path, "extended attributes: %s (%d)",
+		       refs_tool_errtext(ret), ret);
+		return;
+	}
+	for (i = 0; c->xattrs && i < set.n; i++) {
+		if (refs_ea_xattr_name(&set.e[i], REFS_EA_XATTR_USER, xn,
+				       sizeof(xn)) < 0)
+			continue;
+		if (fsetxattr(fd, xn, set.e[i].val, set.e[i].val_len, 0))
+			report(c, path, "xattr %s: %s", xn, strerror(errno));
+		else
+			c->n.eas++;
+	}
+	refs_ea_wsl(&set, &w);
+	refs_ea_free(&set);
+	if (!c->wsl)
+		return;
+	if ((w.have & (REFS_WSL_UID | REFS_WSL_GID)) &&
+	    fchown(fd, w.have & REFS_WSL_UID ? w.uid : (uid_t)-1,
+		   w.have & REFS_WSL_GID ? w.gid : (gid_t)-1))
+		report(c, path, "owner from WSL: %s", strerror(errno));
+	if ((w.have & REFS_WSL_MODE) && fchmod(fd, w.mode & 0777))
+		report(c, path, "mode from WSL: %s", strerror(errno));
+}
+
+/* The EAs of a file just written, by name in @dirfd */
+static void extract_file_eas(struct ctx *c, int dirfd, const char *name,
+			     const char *path, const struct refs_entry *e)
+{
+	int fd;
+
+	if (!c->xattrs && !c->wsl)
+		return;
+	fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		report(c, path, "extended attributes: %s", strerror(errno));
+		return;
+	}
+	extract_eas(c, fd, path, e);
+	close(fd);
+}
+
 static void extract_entry(struct ctx *c, int dirfd, const char *name,
 			  const char *path, const struct refs_entry *e,
 			  int depth)
@@ -575,7 +668,7 @@ static void extract_entry(struct ctx *c, int dirfd, const char *name,
 	if (tag) {
 		ret = make_link(c, dirfd, name, path, e);
 		if (ret <= 0) {
-			if (!ret && c->streams && !e->is_dir)
+			if (!ret && (c->streams || c->snapshots) && !e->is_dir)
 				extract_streams(c, path, e);
 			return;
 		}
@@ -591,6 +684,8 @@ static void extract_entry(struct ctx *c, int dirfd, const char *name,
 		extract_dir(c, fd, path, e->dir_id, depth + 1);
 		if (c->streams)
 			extract_streams(c, path, e);
+		if (c->xattrs || c->wsl)
+			extract_eas(c, fd, path, e);
 		times_of(&e->rec, ts);
 		futimens(fd, ts);
 		close(fd);
@@ -608,9 +703,10 @@ static void extract_entry(struct ctx *c, int dirfd, const char *name,
 			 &e->rec))
 		return;
 	c->n.files++;
+	extract_file_eas(c, dirfd, name, path, e);
 	if (e->rec.link_count > 1)
 		hl_add(c, e, path);
-	if (c->streams)
+	if (c->streams || c->snapshots)
 		extract_streams(c, path, e);
 }
 
@@ -746,15 +842,22 @@ static void summary(const struct ctx *c)
 		printf("{\"files\":%" PRIu64 ",\"directories\":%" PRIu64
 		       ",\"links\":%" PRIu64 ",\"hard_links\":%" PRIu64
 		       ",\"streams\":%" PRIu64 ",\"bytes\":%" PRIu64
-		       ",\"failed\":%" PRIu64 ",\"names_escaped\":%" PRIu64 "}\n",
+		       ",\"failed\":%" PRIu64 ",\"names_escaped\":%" PRIu64,
 		       n->files, n->dirs, n->links, n->hardlinks, n->streams,
 		       n->bytes, n->failed, n->escaped);
+		if (c->xattrs)
+			printf(",\"eas\":%" PRIu64, n->eas);
+		if (c->snapshots)
+			printf(",\"snapshots\":%" PRIu64, n->snapshots);
+		printf("}\n");
 		return;
 	}
 	printf("refs-extract: %" PRIu64 " files, %" PRIu64 " directories, %"
-	       PRIu64 " links, %" PRIu64 " hard links, %" PRIu64
-	       " streams, %" PRIu64 " bytes; %" PRIu64 " not copied%s\n",
-	       n->files, n->dirs, n->links, n->hardlinks, n->streams, n->bytes,
+	       PRIu64 " links, %" PRIu64 " hard links, %" PRIu64 " streams, ",
+	       n->files, n->dirs, n->links, n->hardlinks, n->streams);
+	if (c->snapshots)
+		printf("%" PRIu64 " snapshots, ", n->snapshots);
+	printf("%" PRIu64 " bytes; %" PRIu64 " not copied%s\n", n->bytes,
 	       n->failed, n->escaped ? ", some names escaped" : "");
 }
 
@@ -766,6 +869,9 @@ int main(int argc, char **argv)
 		{ "force", no_argument, NULL, 'f' },
 		{ "keep-partial", no_argument, NULL, 'k' },
 		{ "json", no_argument, NULL, 'j' },
+		{ "xattrs", no_argument, NULL, 'x' },
+		{ "wsl", no_argument, NULL, 'w' },
+		{ "snapshots", no_argument, NULL, 'S' },
 		{}
 	};
 	static u8 stored[2 * REFS_NS_NAME_MAX];
@@ -782,6 +888,9 @@ int main(int argc, char **argv)
 		case 's':
 			c.streams = true;
 			break;
+		case 'S':
+			c.snapshots = true;
+			break;
 		case 'd':
 			if (strlen(optarg) > 2 || (optarg[1] && optarg[1] != ':') ||
 			    !((optarg[0] | 0x20) >= 'a' && (optarg[0] | 0x20) <= 'z'))
@@ -796,6 +905,12 @@ int main(int argc, char **argv)
 			break;
 		case 'j':
 			c.json = true;
+			break;
+		case 'x':
+			c.xattrs = true;
+			break;
+		case 'w':
+			c.wsl = true;
 			break;
 		default:
 			refs_tool_usage(&tool);

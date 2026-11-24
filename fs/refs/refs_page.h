@@ -49,6 +49,8 @@ struct refs_pctx {
  * @cops: with @cref: the cache @data belongs to
  * @cache: that cache
  * @cref: the cache's reference to @data (read-only), or NULL
+ * @v1x: a ReFS 1.x page (spec 016): 0x30-byte header, 0x20-byte index
+ *	header, full u32 key index entries (F-V1X-005, F-V1X-011, F-V1X-034)
  */
 struct refs_page {
 	u8 *data;
@@ -68,11 +70,13 @@ struct refs_page {
 	const struct refs_pcache_ops *cops;
 	void *cache;
 	void *cref;
+	bool v1x;
 };
 
 /* Flags of refs_page_parse() and refs_page_read() */
 #define REFS_PAGE_ROOT		0x1	/* the page is the root of its tree */
 #define REFS_PAGE_COMPACT	0x2	/* compact rows allowed in a leaf */
+#define REFS_PAGE_V1X		0x4	/* a ReFS 1.x page (spec 016) */
 
 /**
  * struct refs_row - one live row of a page; the pointers point into the
@@ -108,6 +112,8 @@ struct refs_iroot {
 };
 
 int refs_iroot_parse(const u8 *ir, u32 avail, struct refs_iroot *out);
+int refs_iroot_parse_ex(const u8 *ir, u32 avail, bool v1x,
+			struct refs_iroot *out);
 int refs_page_parse(struct refs_page *pg, const u64 *lcns, u32 volsig,
 		    u64 table_id, unsigned int flags);
 int refs_page_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,

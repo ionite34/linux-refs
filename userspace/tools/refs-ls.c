@@ -16,6 +16,7 @@
 #include <time.h>
 
 #include "refs_ns.h"
+#include "refs_ea.h"
 #include "refs_reparse.h"
 #include "refs_stream.h"
 #include "refs_tool.h"
@@ -122,8 +123,9 @@ static void attr_text(u32 a, char *out, size_t size)
 		snprintf(out + n, size - n, "+0x%x", a);
 }
 
-/* What -l and --json add: link target, named streams (FR-030) */
+/* What -l and --json add: link target, named streams (FR-030), EAs */
 struct details {
+	struct refs_ea_set eas;	/* extended attributes (spec 015 T005) */
 	bool link;		/* a symlink or junction with a target */
 	struct refs_reparse rp;
 	char subst[3 * 2 * REFS_NS_NAME_MAX + 8];
@@ -198,6 +200,46 @@ static void get_details(const char *path, const struct refs_entry *e,
 			refs_tool_errtext(ret), ret);
 		status = 1;
 	}
+	ret = refs_ea_read(gns, e, &d->eas);
+	if (ret) {
+		fprintf(stderr, "refs-ls: %s: extended attributes: %s (%d)\n",
+			path, refs_tool_errtext(ret), ret);
+		status = 1;
+	}
+}
+
+/* --json: "eas":[{"name":"...","flags":N,"value":"<base64>"}] */
+static void json_eas(const struct refs_ea_set *s)
+{
+	static const char b64[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	u32 i, k;
+
+	printf(",\"eas\":[");
+	for (i = 0; i < s->n; i++) {
+		const struct refs_ea *e = &s->e[i];
+		char name[256];
+
+		memcpy(name, e->name, e->name_len);
+		name[e->name_len] = 0;
+		printf("%s{\"name\":", i ? "," : "");
+		json_str(name);
+		printf(",\"flags\":%u,\"value\":\"", e->flags);
+		for (k = 0; k < e->val_len; k += 3) {
+			u32 v = e->val[k] << 16, n = e->val_len - k;
+
+			if (n > 1)
+				v |= e->val[k + 1] << 8;
+			if (n > 2)
+				v |= e->val[k + 2];
+			putchar(b64[v >> 18 & 63]);
+			putchar(b64[v >> 12 & 63]);
+			putchar(n > 1 ? b64[v >> 6 & 63] : '=');
+			putchar(n > 2 ? b64[v & 63] : '=');
+		}
+		printf("\"}");
+	}
+	putchar(']');
 }
 
 /*
@@ -273,6 +315,7 @@ static void print_entry(const char *path, const char *name,
 			}
 			printf(",\"streams\":[%.*s]", (int)d.list_len,
 			       d.list ? d.list : "");
+			json_eas(&d.eas);
 		}
 		putchar('}');
 		goto out;
@@ -297,6 +340,8 @@ static void print_entry(const char *path, const char *name,
 	if ((r->reparse_tag || e->ref_reparse_tag) && !d.link)
 		printf(" reparse=0x%08x",
 		       r->reparse_tag ? r->reparse_tag : e->ref_reparse_tag);
+	if (d.eas.n)
+		printf(" eas=%u", d.eas.n);	/* spec 015 T005 */
 	printf(" %s", recursive ? path : name);
 	if (d.link) {
 		fputs(" -> ", stdout);
@@ -306,6 +351,7 @@ static void print_entry(const char *path, const char *name,
 	(void)t[0];
 out:
 	refs_reparse_free(&d.rp);
+	refs_ea_free(&d.eas);
 	free(d.list);
 }
 

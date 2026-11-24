@@ -6,6 +6,7 @@
  */
 #include "refs_le.h"
 #include "refs_obj.h"
+#include "refs_stream.h"
 #include "refs_upcase.h"
 #include "refs_util.h"
 
@@ -14,6 +15,8 @@
 #define UPCASE_TEXT	"Upcase Table"
 #define UPCASE_TEXT_LEN	12
 #define UPCASE_BYTES	(2 * REFS_UPCASE_ENTRIES)
+#define V1X_VOLTAB	0x500	/* F-V1X-042: the volume table */
+#define V1X_UPCASE_ROW	0x530	/* F-V1X-042: its upcase row (u64 key) */
 
 struct upcase_ctx {
 	u8 *buf;	/* the table bytes as they arrive */
@@ -92,6 +95,61 @@ static int load_copy(struct refs_volume *vol, u64 id, u16 *map)
 	return ret;
 }
 
+struct v1x_ctx {
+	struct refs_volume *vol;
+	u8 *buf;
+	int ret;
+	bool found;
+};
+
+/* Row 0x530 of the volume table: an embedded stream table (F-V1X-042) */
+static int v1x_row(void *ctx, const struct refs_row *row)
+{
+	struct v1x_ctx *u = ctx;
+
+	if (row->key_len != 8 || refs_le64(row->key) != V1X_UPCASE_ROW)
+		return 0;
+	u->found = true;
+	u->ret = refs_stream_read_v1x_table(u->vol, V1X_VOLTAB, row->val,
+					    row->val_len, u->buf, UPCASE_BYTES);
+	return REFS_ITER_STOP;
+}
+
+/*
+ * ReFS 1.x (spec 016 T005, F-V1X-042): the table is the first 0x20000
+ * bytes of the stream in row 0x530 of the volume table (object 0x500),
+ * the 65,536 entries directly; it differs from the 3.x table and decides
+ * the order of the volume's directories, so it is never replaced by it
+ */
+static int load_v1x(struct refs_volume *vol, u16 *map)
+{
+	struct v1x_ctx u = { .vol = vol };
+	struct refs_object o;
+	struct refs_tree t = {};
+	u32 i;
+	int ret;
+
+	ret = refs_obj_lookup(vol, V1X_VOLTAB, &o);
+	if (ret)
+		return ret;
+	u.buf = refs_zalloc(UPCASE_BYTES);
+	if (!u.buf)
+		return -ENOMEM;
+	t.pc = &vol->pc;
+	t.root = &o.root;
+	t.table_id = V1X_VOLTAB;
+	ret = refs_tree_iter(&t, v1x_row, &u, NULL);
+	if (!ret && !u.found)
+		ret = upcase_bad("no row 0x530 in the volume table");
+	if (!ret)
+		ret = u.ret;
+	if (!ret)
+		for (i = 0; i < REFS_UPCASE_ENTRIES; i++)
+			map[i] = refs_le16(u.buf + 2 * i);
+	refs_free(u.buf);
+	return ret;
+}
+
 /**
  * refs_upcase_load() - read the volume's upcase table
  * @vol: the volume
@@ -113,6 +171,15 @@ int refs_upcase_load(struct refs_volume *vol, u16 **out)
 
 	if (!map)
 		return -ENOMEM;
+	if (vol->vbr.v1x) {
+		ret = load_v1x(vol, map);
+		if (ret) {
+			refs_free(map);
+			return ret;
+		}
+		*out = map;
+		return 0;
+	}
 	ret = load_copy(vol, UPCASE_OBJ, map);
 	if (ret) {
 		refs_warn("upcase table 0x7 unreadable (%d), using 0x8", ret);

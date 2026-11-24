@@ -128,13 +128,15 @@ or older version, on 6 layouts), mounted where they mount and walked;
 plus damaged copies of lab volumes with a corrupted integrity file, which
 must give `EIO` for exactly that file.
 
-**Userspace fuzzing.** Ten libFuzzer harnesses with AddressSanitizer
+**Userspace fuzzing.** Twelve libFuzzer harnesses with AddressSanitizer
 (including LeakSanitizer) and UndefinedBehaviorSanitizer, one for every
 parser: `fuzz_vbr` (boot record), `fuzz_supb` (superblock), `fuzz_ckpt`
 (checkpoint), `fuzz_page` (metadata pages), `fuzz_btree` (B+ tree walks),
 `fuzz_ns` (directories and names), `fuzz_data` (file data, extents,
 checksums), `fuzz_dev` (the block reading layer), `fuzz_part` (partition
-tables and VHD footers) and `fuzz_open` (whole volumes). Fuzz builds accept
+tables and VHD footers), `fuzz_compress` (compressed data, 1.1),
+`fuzz_ea` (extended attributes, 1.2; `fuzz_data` and `fuzz_open` also
+read the EAs of their records) and `fuzz_open` (whole volumes). Fuzz builds accept
 checksum mismatches so mutated input reaches the parsers. Campaigns during
 development ran hundreds of millions of inputs (for example 211 million on
 the boot record parser alone); the corpora reached 85.5 % of the lines of
@@ -367,3 +369,42 @@ commit 85f4c8e, 2026-11-23, without exceptions):
   benchmark's own work, so a long benchmark step looked like a hang; it
   counts every entry, read and stat now. And `make itest` now includes the
   volumes with extended attributes.
+
+## 12. New in 1.2
+
+What release 1.2 added to the tests, and its release gate (passed on
+commit 0f112c9, 2026-11-24, with one accepted known issue, below):
+
+- **The release gate.** `checks` (24 of 25: quality, unit and image
+  tests, the facts check, every test kernel built, the lab passes on
+  6.18, 6.18.64, 7.0.14 and 7.3.5 built in and as modules and under
+  KASAN) and the four fuzzing segments, with the budget of 1.1 (15 minutes
+  per harness, 20,000 mutated volumes per kernel campaign). The twelve
+  userspace harnesses ran 6.0 billion inputs; the kernel campaigns tried
+  25,559 volumes each (5,559 corpus volumes and 20,000 mutated ones) on
+  the KASAN kernel and on the fuzz kernel. No finding. (How many of those
+  volumes mounted and were read in full was not kept for this gate: the
+  campaign log of each segment replaced the previous one.)
+- **The benchmark and the known issue.** The 25th check, the benchmark
+  against 1.1.0's stored numbers, failed: while it ran, the test machine
+  was also doing other heavy work, and the numbers swung by 10 to 35 %.
+  On a quiet machine, 1.1.0 and 1.2.0 were then measured back to back
+  (1.1, 1.2, 1.1): 1.2 equals 1.1 except one metric, the cold `stat` of
+  every file on the 64 KiB Server 2025 volume, 10 to 14 % slower (about 2
+  microseconds per file), while 1.1 against itself showed no drift. That
+  is a known issue of 1.2.0 (release notes) to be addressed in 1.3. Since
+  then a speed failure against stored numbers is checked this way, with
+  the previous release measured again alongside, before it counts.
+- **ReFS 1.x.** Every lab volume of Windows Server 2012 and 2012 R2 (1.1
+  and 1.2, base and feature volumes, volumes later used by Server 2016 to
+  2025, and volumes not shut down cleanly) reads every file equal to the
+  manifest through the tools, `refs-fuse` and the kernel driver (6.18.64
+  built in, as a module and under KASAN, 7.0.14 and 7.3.5). The test
+  builder makes 1.1 and 1.2 volumes with six kinds of damage, each refused
+  as it must be, also in the fault-injected kernel batch; the fuzz
+  harnesses and the kernel campaign have 1.x seeds and bases.
+- **Stream snapshots and extended attributes.** The snapshot lab volumes
+  (3.7 and 3.14, 4 KiB and 64 KiB clusters) show every snapshot as a file
+  with Windows' content, through both drivers and `refs-extract
+  --snapshots`; the extended attribute volumes show every EA as an xattr.
+  A twelfth fuzz harness, `fuzz_ea`, drives the EA parser.

@@ -33,6 +33,7 @@
  * @mode: streams= (spec 009 clarification 4)
  * @sdir: streamdir=, or NULL for the default name (kmalloc'd)
  * @cache_mb: cache_mb=, the verified-page cache in MiB (spec 012 T007)
+ * @wsl: wsl, owner, group and permission bits from WSL's EAs (spec 015)
  */
 struct refs_mount_opts {
 	kuid_t uid;
@@ -45,6 +46,7 @@ struct refs_mount_opts {
 	enum refs_map_mode mode;
 	char *sdir;
 	unsigned int cache_mb;
+	bool wsl;
 };
 
 /**
@@ -78,9 +80,19 @@ struct refs_sb_info {
  * Inode kinds: the volume's own entries, and the stream folder of spec 009
  * (clarifications 1, 2, 5): the mirror of a directory, the folder of one
  * entry's streams (a file's folder, or a directory's ":" folder), a
- * stream file. Virtual inodes keep the owner's entry.
+ * stream file; and for files with stream snapshots (spec 014) the
+ * ":snapshots" folder in the stream folder and one file per snapshot.
+ * Virtual inodes keep the owner's entry. The values are part of the inode
+ * numbers (refs_virt_ino()) and never change.
  */
-enum refs_kind { REFS_K_REAL, REFS_K_MIRROR, REFS_K_SLIST, REFS_K_SFILE };
+enum refs_kind {
+	REFS_K_REAL,
+	REFS_K_MIRROR,
+	REFS_K_SLIST,
+	REFS_K_SFILE,
+	REFS_K_SNAPLIST,
+	REFS_K_SNAPFILE,
+};
 
 static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
 {
@@ -95,7 +107,8 @@ static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
  * @case_sensitive: a directory whose names are case-sensitive (F-NS-024)
  * @stream: a file's data stream, opened on first use (refs_file.c)
  * @kind: enum refs_kind
- * @sname: REFS_K_SFILE: the stream name as stored (kmalloc'd)
+ * @sname: REFS_K_SFILE, REFS_K_SNAPFILE: the stream or snapshot name as
+ *	stored (kmalloc'd)
  * @slen: its length in code units
  * @mirror: REFS_K_MIRROR: its listing, built on the first open and shared
  *	by later ones (the volume does not change while mounted; spec 012

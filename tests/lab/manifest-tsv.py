@@ -22,6 +22,7 @@ def swap(p):
 def main():
     m = json.load(open(sys.argv[1], encoding="utf-8"))
     excl = set(m.get("excluded", []))
+    v1x = str((m.get("volume") or {}).get("refs_version", "")).startswith("1.")
     for e in m["entries"]:
         p = e["path"]
         top = p.split("/")[0]
@@ -30,6 +31,8 @@ def main():
         fid = bytes.fromhex(e["file_id"])
         fno = int.from_bytes(fid[8:16], "little")
         did = int.from_bytes(fid[16:24], "little")
+        if v1x:      # ReFS 1.x: the directory first (F-V1X-019)
+            fno, did = did, fno
         is_dir = e["type"] in ("dir", "junction") or \
             (e["type"] == "symlink" and fno == 0)
         rows = [(0, p)]

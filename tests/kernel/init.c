@@ -427,10 +427,10 @@ static int walk_one(const char *path, const struct stat *st, int flag,
 	fprintf(listing, "{\"disk\":\"%s\",\"path\":", walk_disk);
 	json_str(listing, path + walk_root + 1);
 	fprintf(listing, ",\"type\":\"%c\",\"size\":%llu,\"nlink\":%u,\"ino\":%llu,"
-		"\"mode\":%u,\"has_btime\":%d", type,
+		"\"mode\":%u,\"uid\":%u,\"gid\":%u,\"has_btime\":%d", type,
 		(unsigned long long)sx.stx_size, sx.stx_nlink,
 		(unsigned long long)sx.stx_ino, sx.stx_mode & 07777,
-		!!(sx.stx_mask & STATX_BTIME));
+		sx.stx_uid, sx.stx_gid, !!(sx.stx_mask & STATX_BTIME));
 	ts(listing, "mtime", sx.stx_mtime);
 	ts(listing, "atime", sx.stx_atime);
 	ts(listing, "ctime", sx.stx_ctime);
@@ -456,7 +456,8 @@ static int walk_one(const char *path, const struct stat *st, int flag,
 
 /*
  * Mount disk @d (its partitions first, then the whole disk) at @mnt; a disk
- * whose serial ends in "nocsum" with that option (spec 009 FR-041)
+ * whose serial ends in "nocsum" with that option (spec 009 FR-041), one
+ * whose serial ends in "wsl" with that option (spec 015 T004)
  */
 static int mount_disk(const char *d, char *dev, size_t size, const char *mnt)
 {
@@ -466,7 +467,7 @@ static int mount_disk(const char *d, char *dev, size_t size, const char *mnt)
 
 	disk_serial(d, serial, sizeof(serial));
 	opts = strstr(serial, "nocsum") ? "driveletter=D,nocsum" :
-	       "driveletter=D";
+	       strstr(serial, "wsl") ? "driveletter=D,wsl" : "driveletter=D";
 	for (i = 1; i <= 8; i++) {
 		snprintf(dev, size, "/dev/%s%d", d, i);
 		if (access(dev, F_OK) == 0 &&

@@ -62,5 +62,7 @@ enum refs_rec_kind {
 
 int refs_record_parse(const u8 *val, u32 len, enum refs_rec_kind kind,
 		      struct refs_record *r);
+int refs_record_parse_ex(const u8 *val, u32 len, enum refs_rec_kind kind,
+			 bool v1x, struct refs_record *r);
 
 #endif /* REFS_RECORD_H */

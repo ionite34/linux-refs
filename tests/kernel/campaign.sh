@@ -4,8 +4,9 @@
 # campaign.sh: damaged volumes through the kernel driver (spec 010 T004).
 # Image i of a campaign is either input i of the fuzz_open corpora as a
 # disk image (fuzz-image; i below the corpus size) or a seeded mutation
-# (fuzz/mutate.py) of a base image: the builder volumes (6 layouts, plain
-# and with a namespace), the 3.4/3.7/3.14 features images, the 4Kn image.
+# (fuzz/mutate.py) of a base image: the builder volumes (8 layouts, plain
+# and with a namespace; the 1.1 and 1.2 builder volumes), the 3.4/3.7/3.14
+# features images, the 4Kn image.
 # Images go through the test VM in chunks of 24 in the ::hostile mode
 # (mount, walk, read every file, stream and xattr; only a report, oops,
 # hang or write counts); KUnit is off in these boots. A chunk with a
@@ -25,6 +26,11 @@
 #                       (cache/compression, spec 013 T008: a trial; at
 #                       about 550 MB of data per mutated copy they are not
 #                       in the default list)
+#   --bases ea          the lab volumes with extended attributes instead
+#                       (cache/ea, spec 015 T006: a trial)
+#   --bases v1x         ReFS 1.1 and 1.2 instead: the builder volumes
+#                       (rb-write v11, v12) and the 1.x lab volumes
+#                       (cache/refs-1.1, cache/refs-1.2; spec 016 T010)
 # Exit status: 0 no finding, 1 findings (listed in DIR/results.log), 2 usage.
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -80,6 +86,20 @@ if [[ $basesel == compression ]]; then
 	for b in "$C"/compression/*_after.raw; do
 		[[ -f $b ]] && bases+=("$b")
 	done
+elif [[ $basesel == ea ]]; then
+	for b in "$C"/ea/*_after.raw; do
+		[[ -f $b ]] && bases+=("$b")
+	done
+elif [[ $basesel == v1x ]]; then
+	for m in v11 v12; do
+		b=$dir/bases/$m.img
+		[[ -f $b ]] || "$B/rb-write" 0 "$m" "$b" ||
+			{ echo "campaign: rb-write $m failed"; exit 1; }
+		bases+=("$b")
+	done
+	for b in "$C"/refs-1.1/*.vhd "$C"/refs-1.2/*.vhd; do
+		[[ -f $b ]] && bases+=("$b")
+	done
 elif [[ $basesel != default ]]; then
 	echo "campaign: unknown bases $basesel"
 	exit 2
@@ -92,6 +112,14 @@ for l in 0 1 2 3 4 5 6 7; do	# 6, 7: 3.1 (spec 011)
 			{ echo "campaign: rb-write $l $m failed"; exit 1; }
 		bases+=("$b")
 	done
+done
+# the ReFS 1.1 and 1.2 builder volumes (spec 016)
+for m in v11 v12; do
+	[[ $basesel == default ]] || break
+	b=$dir/bases/$m.img
+	[[ -f $b ]] || "$B/rb-write" 0 "$m" "$b" ||
+		{ echo "campaign: rb-write $m failed"; exit 1; }
+	bases+=("$b")
 done
 for b in "$C"/refs-3.4/features_c4k_*.vhd "$C"/refs-3.7/features_c64k_*.vhd \
 	"$C"/refs-3.14/features_c4k_*.vhd "$C"/4kn/*.raw; do

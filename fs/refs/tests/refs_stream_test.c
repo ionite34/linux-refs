@@ -1313,7 +1313,10 @@ struct snapfile {
  * A file with two snapshots, like two-snaps.bin (F-FEAT-017): base layer
  * 0x1001 (snap1, 4 clusters), 0x1002 (snap2, rewrites cluster 0), live
  * 0x1000 (rewrites cluster 2). @fault: 0 none, 1 header counts 2 layers,
- * 2 a missing parent, 3 a cycle, 4 snap2's sizes differ from its layer.
+ * 2 a missing parent, 3 a cycle, 4 snap2's sizes differ from its layer,
+ * 5 snap2 named ".." (no Linux name), 6 snap1 names a layer that does not
+ * exist (a form the facts do not cover), 7 snap1 with the value flags of a
+ * snapshot of a sparse file (0x9C000000, F-FEAT-062).
  */
 static void snap_make(struct kunit *test, struct dvol *d, struct snapfile *f,
 		      int fault)
@@ -1347,12 +1350,39 @@ static void snap_make(struct kunit *test, struct dvol *d, struct snapfile *f,
 		drow(&f->r, k, n, f->tab[i], tlen);
 	}
 	n = key_stream(k, false, "snap1");
-	drow(&f->r, k, n, f->sv[0], snap_value(f->sv[0], 0x1001, 4 * cs));
-	n = key_stream(k, false, "snap2");
+	drow(&f->r, k, n, f->sv[0],
+	     snap_value(f->sv[0], fault == 6 ? 0x1005 : 0x1001, 4 * cs));
+	if (fault == 7)
+		rb_put32(f->sv[0], 0x9C000000);
+	n = key_stream(k, false, fault == 5 ? ".." : "snap2");
 	drow(&f->r, k, n, f->sv[1],
 	     snap_value(f->sv[1], 0x1002, fault == 4 ? 3 * cs : 4 * cs));
 	make_rec(test, &d->bp, &f->r, 4 * cs, 4 * cs,
 		 rb_rec_schema(&d->bp, false), &f->rv);
+}
+
+/* The snapshots Linux shows (spec 014): names and sizes */
+struct snapseen {
+	u32 n;
+	char names[4][8];
+	u64 size[4];
+};
+
+static int snap_seen(void *ctx, const struct refs_map_stream *ms)
+{
+	struct snapseen *ss = ctx;
+
+	if (!ms->se->snapshot)
+		return -EINVAL;
+	if (ss->n < 4) {
+		u16 l = ms->len < 7 ? ms->len : 7;
+
+		memcpy(ss->names[ss->n], ms->name, l);
+		ss->names[ss->n][l] = 0;
+		ss->size[ss->n] = ms->se->size;
+	}
+	ss->n++;
+	return 0;
 }
 
 /* Stream snapshots: live data and each snapshot (F-FEAT-011 to F-FEAT-019) */
@@ -1363,7 +1393,7 @@ static void stream_snapshots(struct kunit *test)
 
 	for (i = 0; i < ARRAY_SIZE(layouts); i++) {
 		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
-		struct snapfile *sf = kunit_kzalloc(test, 5 * sizeof(*sf),
+		struct snapfile *sf = kunit_kzalloc(test, 8 * sizeof(*sf),
 						    GFP_KERNEL);
 		/* what each view must read, cluster by cluster */
 		struct rb_ext live[4], s2[4], s1[1];
@@ -1375,7 +1405,7 @@ static void stream_snapshots(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, sf);
 		KUNIT_ASSERT_EQ(test, dvol_init(d, layouts[i], 0), 0);
 		cs = d->bp.cluster_size;
-		for (f = 0; f < 5; f++)
+		for (f = 0; f < 8; f++)
 			snap_make(test, d, &sf[f], f);
 		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
 		live[0] = (struct rb_ext){ 0, 1, C4(140), 0x50 };
@@ -1410,6 +1440,48 @@ static void stream_snapshots(struct kunit *test)
 								   &shown), 0);
 			KUNIT_EXPECT_EQ(test, shown, sn.n - sn.snaps);
 		}
+		/* the snapshots Linux shows: both, with their sizes (T001) */
+		{
+			struct snapseen ss = {};
+
+			KUNIT_ASSERT_EQ(test, refs_map_snapshots_rec(d->vol,
+								     &sf[0].rv,
+								     snap_seen,
+								     &ss), 0);
+			KUNIT_EXPECT_EQ(test, ss.n, 2);
+			KUNIT_EXPECT_EQ(test, strcmp(ss.names[0], "snap1"), 0);
+			KUNIT_EXPECT_EQ(test, strcmp(ss.names[1], "snap2"), 0);
+			KUNIT_EXPECT_EQ(test, ss.size[0], 4 * cs);
+			KUNIT_EXPECT_EQ(test, ss.size[1], 4 * cs);
+			/* ".." is skipped with a log line (T002) */
+			memset(&ss, 0, sizeof(ss));
+			KUNIT_ASSERT_EQ(test, refs_map_snapshots_rec(d->vol,
+								     &sf[5].rv,
+								     snap_seen,
+								     &ss), 0);
+			KUNIT_EXPECT_EQ(test, ss.n, 1);
+			/* a snapshot naming no layer: listed, refused on read */
+			memset(&ss, 0, sizeof(ss));
+			KUNIT_ASSERT_EQ(test, refs_map_snapshots_rec(d->vol,
+								     &sf[6].rv,
+								     snap_seen,
+								     &ss), 0);
+			KUNIT_EXPECT_EQ(test, ss.n, 2);
+			KUNIT_EXPECT_EQ(test,
+					open_name(d, &sf[6].rv, REFS_S_SNAPSHOT,
+						  "snap1", &s),
+					-REFS_EFSCORRUPTED);
+			KUNIT_ASSERT_EQ(test,
+					open_name(d, &sf[6].rv, REFS_S_SNAPSHOT,
+						  "snap2", &s), 0);
+			refs_stream_close(s);
+			/* a snapshot of a sparse file reads as any other */
+			KUNIT_ASSERT_EQ(test,
+					open_name(d, &sf[7].rv, REFS_S_SNAPSHOT,
+						  "snap1", &s), 0);
+			check_reads(test, &d->bp, s, s1, 1, 4 * cs);
+			refs_stream_close(s);
+		}
 		KUNIT_ASSERT_EQ(test, open_name(d, &sf[0].rv, REFS_S_SNAPSHOT,
 						"snap2", &s), 0);
 		refs_stream_stat(s, &si);
@@ -1436,6 +1508,103 @@ static void stream_snapshots(struct kunit *test)
 						"snap1", &s), -REFS_EFSCORRUPTED);
 		KUNIT_EXPECT_EQ(test, open_name(d, &sf[4].rv, REFS_S_SNAPSHOT,
 						"snap2", &s), -REFS_EFSCORRUPTED);
+		dvol_close(d);
+	}
+}
+
+/*
+ * Rows without data in a layered file (F-FEAT-060, F-FEAT-061): base layer
+ * 0x1001 (snap1, 4 data clusters), live layer 0x1000 with a hole marker
+ * (0x60), a 3.14 tombstone (0x48, LCN field = VCN), a 3.7 tombstone (0x58,
+ * an LCN no translation could map) and a weak copy (0x450). The live file
+ * reads zeros, zeros, zeros and the weak copy's data: the parent never
+ * shows through. @flags3 replaces the weak copy's flags (refusals);
+ * @alloc is the standard information's allocated size, which a snapshot
+ * leaves stale (F-FEAT-064).
+ */
+static void layered_make(struct kunit *test, struct dvol *d,
+			 struct snapfile *f, u16 flags3, u64 alloc)
+{
+	struct rb_ext base[1] = { { 0, 4, C4(130), 0x50 } };
+	struct rb_ext live[4] = {
+		{ 0, 1, C4(140), 0x60 }, { 1, 1, 1, 0x48 },
+		{ 2, 1, 0xFFFFFFF000ULL, 0x58 }, { 3, 1, C4(150), flags3 },
+	};
+	u32 cs = d->bp.cluster_size, tlen;
+	struct rb_sum sum = { 4 * cs, 4 * cs, 4 * cs, 4 * cs, 0x1 };
+	u8 k[96];
+	u16 n;
+
+	memset(&f->r, 0, sizeof(f->r));
+	memset(f->hdr, 0, sizeof(f->hdr));
+	rb_put64(f->hdr, 0x1002);
+	rb_put64(f->hdr + 8, 2);
+	n = key_elem(k, 8, 8, 1);
+	drow(&f->r, k, n, f->hdr, 40);
+	f->tab[0] = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+	f->tab[1] = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f->tab[0]);
+	KUNIT_ASSERT_NOT_NULL(test, f->tab[1]);
+	tlen = rb_stream_table(f->tab[0], &d->bp, false, base, 1, &sum);
+	n = key_elem(k, 0x1001, 8, 0);
+	drow(&f->r, k, n, f->tab[0], tlen);
+	tlen = rb_stream_table(f->tab[1], &d->bp, false, live, 4, &sum);
+	n = key_elem(k, 0x1000, 0x1001, 0);
+	drow(&f->r, k, n, f->tab[1], tlen);
+	n = key_stream(k, false, "snap1");
+	drow(&f->r, k, n, f->sv[0], snap_value(f->sv[0], 0x1001, 4 * cs));
+	make_rec(test, &d->bp, &f->r, 4 * cs, alloc,
+		 rb_rec_schema(&d->bp, false), &f->rv);
+}
+
+static void stream_layer_rows(struct kunit *test)
+{
+	static const unsigned int layouts[] = { 1, 2, 4, 5 };	/* 3.7, 3.14 */
+	static const u16 refused[] = { 0x68, 0x4D0, 0x448, 0x440 };
+	unsigned int i, f;
+
+	for (i = 0; i < ARRAY_SIZE(layouts); i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct snapfile *sf = kunit_kzalloc(test, 6 * sizeof(*sf),
+						    GFP_KERNEL);
+		struct rb_ext live[1], s1[1];
+		struct refs_stream *s;
+		u32 cs;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, sf);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, layouts[i], 0), 0);
+		cs = d->bp.cluster_size;
+		layered_make(test, d, &sf[0], 0x450, 4 * cs);
+		for (f = 0; f < ARRAY_SIZE(refused); f++)
+			layered_make(test, d, &sf[1 + f], refused[f], 4 * cs);
+		layered_make(test, d, &sf[5], 0x450, cs);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		live[0] = (struct rb_ext){ 3, 1, C4(150), 0x50 };
+		s1[0] = (struct rb_ext){ 0, 4, C4(130), 0x50 };
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &sf[0].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		check_reads(test, &d->bp, s, live, 1, 4 * cs);
+		refs_stream_close(s);
+		KUNIT_ASSERT_EQ(test, open_name(d, &sf[0].rv, REFS_S_SNAPSHOT,
+						"snap1", &s), 0);
+		check_reads(test, &d->bp, s, s1, 1, 4 * cs);
+		refs_stream_close(s);
+		/* a stale allocated size with two layers (F-FEAT-064) */
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &sf[5].rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		check_reads(test, &d->bp, s, live, 1, 4 * cs);
+		refs_stream_close(s);
+		/* other flags stay refused (F-REC-081) */
+		for (f = 0; f < ARRAY_SIZE(refused); f++) {
+			int ret = refs_stream_open_rec(d->vol, &sf[1 + f].rv,
+						       REFS_S_DATA, NULL, 0, &s);
+
+			KUNIT_EXPECT_EQ_MSG(test, ret, -EOPNOTSUPP,
+					    "flags 0x%x", refused[f]);
+		}
 		dvol_close(d);
 	}
 }
@@ -1734,6 +1903,7 @@ static struct kunit_case refs_stream_test_cases[] = {
 	KUNIT_CASE(stream_checksums),
 	KUNIT_CASE(stream_set_refusals),
 	KUNIT_CASE(stream_snapshots),
+	KUNIT_CASE(stream_layer_rows),
 	KUNIT_CASE(stream_named),
 	KUNIT_CASE(stream_seed_records),
 	{}

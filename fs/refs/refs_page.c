@@ -38,26 +38,89 @@ static int page_bad(const struct refs_page *pg, const char *what)
  */
 int refs_iroot_parse(const u8 *ir, u32 avail, struct refs_iroot *out)
 {
+	return refs_iroot_parse_ex(ir, avail, false, out);
+}
+
+/*
+ * The root selector a 1.x table of @schema carries at index root +0x06
+ * (F-V1X-034): 0 for the object, schema and parent-child tables, 0xE010
+ * for the allocators, 1 for directories, records and stream tables; -1
+ * for a schema whose selector no fact gives
+ */
+static int v1x_selector(u32 schema)
+{
+	switch (schema) {
+	case 0xE030:
+	case 0xE040:
+	case 0xE060:
+		return 0;
+	case 0xE010:
+		return 0xE010;
+	case 0x110:
+	case 0x120:
+	case 0x130:
+	case 0x140:
+	case 0x150:
+		return 1;
+	}
+	return -1;
+}
+
+/**
+ * refs_iroot_parse_ex() - refs_iroot_parse() for 3.x or ReFS 1.x
+ * @ir: start of the index root
+ * @avail: bytes available from @ir
+ * @v1x: a 1.x index root (spec 016 T002): its index header is 0x20 bytes
+ *	(F-V1X-011), the schema is stored twice (+0x0C, +0x10, F-V1X-035)
+ *	and +0x06 is the root selector of that schema (F-V1X-034). A root
+ *	whose selector differs starts a chain of roots, which no 1.x volume
+ *	we have holds: refused.
+ * @out: result
+ *
+ * Return: 0, -REFS_EFSCORRUPTED, or -EOPNOTSUPP for a 1.x root chain.
+ */
+int refs_iroot_parse_ex(const u8 *ir, u32 avail, bool v1x,
+			struct refs_iroot *out)
+{
+	u32 ihdr_size = v1x ? REFS_V1X_IHDR_SIZE : REFS_IHDR_SIZE;
+
 	if (avail < REFS_IROOT_MIN_FIXED)
 		return -REFS_EFSCORRUPTED;
 	out->ihdr_off = refs_le32(ir + REFS_IROOT_IHDR_OFF);
 	out->fixed = refs_le16(ir + REFS_IROOT_FIXED_SIZE_OFF);
 	if (out->fixed < REFS_IROOT_MIN_FIXED || out->ihdr_off <= out->fixed ||
-	    !refs_in_bounds(avail, out->ihdr_off, REFS_IHDR_SIZE))
+	    !refs_in_bounds(avail, out->ihdr_off, ihdr_size))
 		return -REFS_EFSCORRUPTED;
 	out->schema = refs_le32(ir + REFS_IROOT_SCHEMA_OFF);
 	out->pages_below = refs_le64(ir + REFS_IROOT_PAGES_BELOW_OFF);
 	out->tree_rows = refs_le64(ir + REFS_IROOT_ROW_COUNT_OFF);
+	if (v1x) {
+		if (refs_le32(ir + REFS_V1X_IROOT_SCHEMA2_OFF) != out->schema)
+			return -REFS_EFSCORRUPTED;
+		if (v1x_selector(out->schema) !=
+		    refs_le16(ir + REFS_V1X_IROOT_SEL_OFF))
+			return -EOPNOTSUPP;
+	}
 	return 0;
 }
 
-/* Index root at 0x50 of a root page (F-BTREE-016 to F-BTREE-024) */
+/*
+ * Index root at 0x50 of a root page (F-BTREE-016 to F-BTREE-024), at 0x30
+ * on 1.x (F-V1X-011)
+ */
 static int parse_index_root(struct refs_page *pg)
 {
+	u32 hdr = pg->v1x ? REFS_V1X_HDR_SIZE : REFS_HDR_SIZE;
 	struct refs_iroot ir;
+	int ret;
 
-	if (refs_iroot_parse(pg->data + REFS_HDR_SIZE, pg->size - REFS_HDR_SIZE,
-			     &ir))
+	ret = refs_iroot_parse_ex(pg->data + hdr, pg->size - hdr, pg->v1x, &ir);
+	if (ret == -EOPNOTSUPP) {
+		refs_err_ratelimited("table 0x%llx: a 1.x root chain",
+				     (unsigned long long)pg->table_id);
+		return ret;
+	}
+	if (ret)
 		return page_bad(pg, "index root sizes");
 	pg->schema = ir.schema;
 	pg->pages_below = ir.pages_below;
@@ -100,6 +163,9 @@ static int check_row(const struct refs_page *pg, u32 off, u32 rows_end)
 	if (!refs_in_bounds(rows_end, off, REFS_ROW_HDR_SIZE))
 		return page_bad(pg, "row header outside the row area");
 	flags = refs_le16(r + REFS_ROW_FLAGS_OFF);
+	/* 1.x has no compact rows (F-V1X-016: extent rows are plain rows) */
+	if ((flags & REFS_ROW_FLAG_COMPACT) && pg->v1x)
+		return page_bad(pg, "row flags");
 	if (flags & REFS_ROW_FLAG_COMPACT)
 		return check_compact_row(pg, off, rows_end, flags);
 	size = refs_le32(r + REFS_ROW_SIZE_OFF);
@@ -119,6 +185,61 @@ static int check_row(const struct refs_page *pg, u32 off, u32 rows_end)
 }
 
 static int parse_node(struct refs_page *pg);
+
+/*
+ * Key index entry @i: the row offset from the index header, 16 bits on 3.x
+ * (F-BTREE-038), the full u32 on 1.x (F-V1X-034)
+ */
+static u32 kidx_off(const struct refs_page *pg, u32 i)
+{
+	u32 e = refs_le32(pg->data + pg->kidx + REFS_KIDX_ENTRY_SIZE * i);
+
+	return pg->v1x ? e : e & REFS_KIDX_OFF_MASK;
+}
+
+/*
+ * ReFS 1.x (spec 016 T002): the 0x30-byte header (F-V1X-005) holds the
+ * page's own block number and its table ID (+0x10 zero, +0x18 the ID;
+ * the driver checks only the block, F-V1X-030, but every page of the lab
+ * volumes carries both, so both are required); +0x08 (a clock) and
+ * +0x20 to +0x2F (a byte 1 and a counter of failed writes) are not
+ * checked. The tree body starts at +0x30 (F-V1X-011): the u32 there
+ * leads to the index header, 8 on pages that are not roots.
+ */
+static int parse_header_v1x(struct refs_page *pg, u64 block, u64 table_id,
+			    bool expect_root)
+{
+	const u8 *d = pg->data, *h;
+	u32 ptr;
+
+	if (pg->size < REFS_V1X_HDR_SIZE + 4 + REFS_V1X_IHDR_SIZE)
+		return page_bad(pg, "page too small");
+	if (refs_le64(d + REFS_V1X_HDR_BLOCK_OFF) != block)
+		return page_bad(pg, "own block number");
+	if (refs_le64(d + REFS_V1X_HDR_TABLE_HI_OFF) ||
+	    refs_le64(d + REFS_V1X_HDR_TABLE_OFF) != table_id)
+		return page_bad(pg, "table ID");
+	ptr = refs_le32(d + REFS_V1X_HDR_SIZE);
+	if (!refs_in_bounds(pg->size, (u64)REFS_V1X_HDR_SIZE + ptr,
+			    REFS_V1X_IHDR_SIZE))
+		return page_bad(pg, "index header outside the page");
+	pg->ihdr = REFS_V1X_HDR_SIZE + ptr;
+	h = d + pg->ihdr;
+	pg->level = h[REFS_IHDR_LEVEL_OFF];
+	pg->node_flags = h[REFS_IHDR_NODE_FLAGS_OFF];
+	pg->root = pg->node_flags & REFS_NODE_ROOT;
+	if (pg->root != expect_root)
+		return page_bad(pg, "root flag");
+	if (pg->root) {
+		int ret = parse_index_root(pg);
+
+		if (ret)
+			return ret;
+	} else if (ptr != REFS_PAGE_NONROOT_IHDR_PTR) {
+		return page_bad(pg, "index header offset");
+	}
+	return parse_node(pg);
+}
 
 /**
  * refs_page_parse() - check a page whose checksum was already verified
@@ -147,6 +268,9 @@ int refs_page_parse(struct refs_page *pg, const u64 *lcns, u32 volsig,
 
 	pg->table_id = table_id;
 	pg->compact = flags & REFS_PAGE_COMPACT;
+	pg->v1x = flags & REFS_PAGE_V1X;
+	if (pg->v1x)
+		return parse_header_v1x(pg, lcns[0], table_id, expect_root);
 	if (pg->size < REFS_HDR_SIZE + 4 + REFS_IHDR_SIZE)
 		return page_bad(pg, "page too small");
 	if (memcmp(d + REFS_HDR_SIG_OFF, REFS_SIG_PAGE, REFS_SIG_LEN))
@@ -208,9 +332,12 @@ static int parse_node(struct refs_page *pg)
 	rs = refs_le32(h + REFS_IHDR_ROWS_START_OFF);
 	re = refs_le32(h + REFS_IHDR_ROWS_END_OFF);
 	ks = refs_le32(h + REFS_IHDR_KIDX_START_OFF);
-	ke = refs_le32(h + REFS_IHDR_KIDX_END_OFF);
+	/* 1.x: a 0x20-byte header, the key index end at +0x18 (F-V1X-011) */
+	ke = refs_le32(h + (pg->v1x ? REFS_V1X_IHDR_KIDX_END_OFF :
+			    REFS_IHDR_KIDX_END_OFF));
 	pg->nrows = refs_le32(h + REFS_IHDR_ROW_COUNT_OFF);
-	if (rs < REFS_IHDR_SIZE || rs % 8 || rs > re || re > ks || ks > ke ||
+	if (rs < (pg->v1x ? REFS_V1X_IHDR_SIZE : REFS_IHDR_SIZE) ||
+	    rs % 8 || rs > re || re > ks || ks > ke ||
 	    ke > space || (ke - ks) / REFS_KIDX_ENTRY_SIZE < pg->nrows)
 		return page_bad(pg, "index header bounds");
 	/*
@@ -223,8 +350,7 @@ static int parse_node(struct refs_page *pg)
 
 	/* every live row (F-BTREE-038, F-BTREE-045) */
 	for (i = 0; i < pg->nrows; i++) {
-		u32 off = refs_le32(d + pg->kidx + REFS_KIDX_ENTRY_SIZE * i) &
-			  REFS_KIDX_OFF_MASK;
+		u32 off = kidx_off(pg, i);
 		int ret;
 
 		if (off < rs)
@@ -244,9 +370,7 @@ static int parse_node(struct refs_page *pg)
  */
 void refs_page_row(const struct refs_page *pg, u32 i, struct refs_row *row)
 {
-	u32 off = pg->ihdr +
-		  (refs_le32(pg->data + pg->kidx + REFS_KIDX_ENTRY_SIZE * i) &
-		   REFS_KIDX_OFF_MASK);
+	u32 off = pg->ihdr + kidx_off(pg, i);
 	const u8 *r = pg->data + off;
 
 	row->flags = refs_le16(r + REFS_ROW_FLAGS_OFF);
@@ -291,8 +415,9 @@ int refs_node_embedded(struct refs_page *pg, const u8 *val, u32 len,
 	pg->borrowed = true;
 	pg->table_id = table_id;
 	pg->compact = flags & REFS_PAGE_COMPACT;
+	pg->v1x = flags & REFS_PAGE_V1X;
 	pg->root = true;
-	if (refs_iroot_parse(val, len, &ir))
+	if (refs_iroot_parse_ex(val, len, pg->v1x, &ir))
 		return page_bad(pg, "embedded index root");
 	pg->schema = ir.schema;
 	pg->pages_below = ir.pages_below;
@@ -330,7 +455,9 @@ void refs_page_put(struct refs_page *pg)
  * @flags: as for refs_page_parse()
  * @out: the page; release with refs_page_put()
  *
- * Every cluster is translated on its own (F-CONT-011). The checksum must
+ * Every cluster is translated on its own (F-CONT-011); on ReFS 1.x the
+ * page is the 16 KiB block the reference names, untranslated (F-V1X-004,
+ * F-V1X-006), and @cmap is not used. The checksum must
  * be CRC-64 (F-CSUM-012) and match the whole page (F-CSUM-014). With a
  * verified-page cache (spec 012) a page read and verified before under
  * the same real locations, expected checksum and table is taken from it;
@@ -364,6 +491,10 @@ int refs_page_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 	key.table_id = table_id;
 	key.size = pg->size;
 	key.csum_type = ref->csum_type;
+	if (v->v1x) {
+		key.lcn[0] = ref->lcn[0];	/* a block number, F-V1X-004 */
+		flags |= REFS_PAGE_V1X;
+	}
 	for (i = 0; i < v->clusters_per_page; i++) {
 		u64 lcn = ref->lcn[i];
 
@@ -390,6 +521,11 @@ int refs_page_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 	for (i = 0; i < v->clusters_per_page; i++) {
 		ret = refs_read_cluster(pc->dev, v, key.lcn[i],
 					pg->data + i * v->cluster_size);
+		if (ret)
+			goto fail;
+	}
+	if (v->v1x) {
+		ret = refs_read_v1x_block(pc->dev, v, key.lcn[0], pg->data);
 		if (ret)
 			goto fail;
 	}

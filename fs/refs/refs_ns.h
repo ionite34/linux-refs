@@ -81,6 +81,8 @@ int refs_ns_open(struct refs_volume *vol, struct refs_ns **out);
 void refs_ns_close(struct refs_ns *ns);
 int refs_ns_row_entry(const struct refs_row *row, u64 dir_id,
 		      struct refs_entry *e);
+int refs_ns_row_entry_ex(const struct refs_row *row, u64 dir_id, bool v1x,
+			 struct refs_entry *e);
 int refs_ns_stat_dir(struct refs_ns *ns, u64 dir_id, struct refs_record *r);
 int refs_ns_list(struct refs_ns *ns, u64 dir_id, unsigned int flags,
 		 refs_entry_fn fn, void *ctx);

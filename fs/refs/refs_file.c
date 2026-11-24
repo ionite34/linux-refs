@@ -57,10 +57,12 @@ static int refs_stream_get(struct inode *inode, struct refs_stream **s)
 	int ret;
 
 	if (!ri->stream) {
-		/* a stream file of the stream folder: its named stream */
-		if (ri->kind == REFS_K_SFILE)
+		/* a stream or snapshot file of the stream folder */
+		if (ri->kind == REFS_K_SFILE || ri->kind == REFS_K_SNAPFILE)
 			ret = refs_stream_open(REFS_SB(inode->i_sb)->ns, &ri->e,
-					       REFS_S_NAMED, ri->sname, ri->slen,
+					       ri->kind == REFS_K_SFILE ?
+					       REFS_S_NAMED : REFS_S_SNAPSHOT,
+					       ri->sname, ri->slen,
 					       &ri->stream);
 		else
 			ret = refs_stream_open(REFS_SB(inode->i_sb)->ns, &ri->e,

@@ -79,9 +79,12 @@ static void ref_parse_refusals(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_pageref_parse(buf, sizeof(buf), 0x30, 2, &r),
 			0);
 
-	/* cluster count out of range */
+	/*
+	 * cluster count out of range; 0 selects the 0x18-byte 1.x form (spec
+	 * 016), which a 3.x reference does not match (its +0x0B is not 8)
+	 */
 	KUNIT_EXPECT_EQ(test, refs_pageref_parse(buf, sizeof(buf), 0x30, 0, &r),
-			-REFS_EFSCORRUPTED);
+			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, refs_pageref_parse(buf, sizeof(buf), 0x30, 5, &r),
 			-REFS_EFSCORRUPTED);
 }

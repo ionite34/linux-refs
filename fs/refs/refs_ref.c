@@ -15,7 +15,9 @@
  * @avail: bytes available from @p
  * @ref_size: size of the reference as given by the containing structure
  *	(superblock +0x7C, checkpoint +0x5C, 0x30 in rows; F-CSUM-008)
- * @nlcns: number of clusters of the referenced page (1 to 4)
+ * @nlcns: number of clusters of the referenced page (1 to 4), or 0 for
+ *	the 0x18-byte reference of ReFS 1.x, whose block number is given in
+ *	@ref->lcn[0] (F-V1X-006)
  * @ref: result
  *
  * Accepts checksum type 1 with a 4-byte digest and type 2 with an 8-byte
@@ -26,6 +28,38 @@
  * Return: 0, -EOPNOTSUPP for another checksum layout, or
  * -REFS_EFSCORRUPTED when the reference does not fit or is inconsistent.
  */
+/*
+ * ReFS 1.x (spec 016 T002, F-V1X-006, F-V1X-030): 0x18 bytes, block number
+ * at +0x00, the checksum type at +0x0A, its offset from +0x08 at +0x0B
+ * (8), a u32 length at +0x0C and the checksum at +0x10; the u16 at +0x08 is
+ * not used. The same checksum types as on 3.x.
+ */
+static int pageref_parse_v1x(const u8 *p, size_t avail, size_t ref_size,
+			     struct refs_pageref *ref)
+{
+	u32 dlen;
+	u8 type;
+
+	if (ref_size < REFS_V1X_REF_DIGEST_OFF || ref_size > avail)
+		return -REFS_EFSCORRUPTED;
+	memset(ref->lcn, 0, sizeof(ref->lcn));
+	ref->lcn[0] = refs_le64(p + REFS_V1X_REF_BLOCK_OFF);
+	type = p[REFS_V1X_REF_CSUM_TYPE_OFF];
+	dlen = refs_le32(p + REFS_V1X_REF_DIGEST_LEN_OFF);
+	if (p[REFS_V1X_REF_DIGEST_POS_OFF] != REFS_REF_DIGEST_POS)
+		return -EOPNOTSUPP;
+	if (!(type == REFS_CSUM_CRC32C && dlen == 4) &&
+	    !(type == REFS_CSUM_CRC64 && dlen == 8))
+		return -EOPNOTSUPP;
+	if (!refs_in_bounds(ref_size, REFS_V1X_REF_DIGEST_OFF, dlen))
+		return -REFS_EFSCORRUPTED;
+	ref->csum_type = type;
+	ref->digest_len = dlen;
+	ref->digest = dlen == 4 ? refs_le32(p + REFS_V1X_REF_DIGEST_OFF) :
+				  refs_le64(p + REFS_V1X_REF_DIGEST_OFF);
+	return 0;
+}
+
 int refs_pageref_parse(const u8 *p, size_t avail, size_t ref_size,
 		       unsigned int nlcns, struct refs_pageref *ref)
 {
@@ -33,6 +67,8 @@ int refs_pageref_parse(const u8 *p, size_t avail, size_t ref_size,
 	u32 dlen;
 	u8 type;
 
+	if (!nlcns)		/* a 1.x volume (clusters_per_page 0) */
+		return pageref_parse_v1x(p, avail, ref_size, ref);
 	if (nlcns < 1 || nlcns > REFS_REF_LCNS ||
 	    ref_size < REFS_REF_DIGEST_OFF || ref_size > avail)
 		return -REFS_EFSCORRUPTED;

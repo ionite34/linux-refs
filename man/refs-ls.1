@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-LS 1 2026-11-23 "linux-refs 1.1.0" "User Commands"
+.TH REFS-LS 1 2026-11-24 "linux-refs 1.2.0" "User Commands"
 .nh
 .SH NAME
 refs-ls \- list directories of a ReFS volume
@@ -80,6 +80,13 @@ when the entry has named streams or stream snapshots, else
 .BR \- ;
 .IP \(bu 2
 the link count and the file ID (32 hex digits);
+.IP \(bu 2
+for a reparse point other than a link its tag
+.RB ( reparse=0x ...),
+and for an entry with extended attributes their number
+.RB ( eas= N);
+.B \-\-json
+lists the extended attributes with their names, flags and values (base64);
 .IP \(bu 2
 the name, and for symlinks and junctions
 .B \->

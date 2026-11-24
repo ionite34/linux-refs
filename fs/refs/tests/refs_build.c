@@ -2084,6 +2084,118 @@ out:
 	return len;
 }
 
+/**
+ * rb_ea_list() - an EA list (0xE0 value) and its EA information (0xD0
+ * value), F-FEAT-054 to F-FEAT-056: 12-byte value headers, entries padded
+ * to 4 bytes
+ * @in: the EAs
+ * @n: their number
+ * @list: the 0xE0 value (needs 12 + the padded entries)
+ * @info: the 0xD0 value (RB_EA_INFO_LEN bytes)
+ *
+ * Return: the length of @list.
+ */
+u32 rb_ea_list(const struct rb_ea *in, u32 n, u8 *list, u8 *info)
+{
+	u32 pos = 12, packed = 0, need = 0, i;
+
+	for (i = 0; i < n; i++) {
+		u8 nlen = strlen(in[i].name);
+		u32 len = 8 + nlen + 1 + in[i].vlen;
+		u32 padded = (len + 3) & ~3U;
+
+		memset(list + pos, 0, padded);
+		rb_put32(list + pos, padded);
+		list[pos + 4] = in[i].flags;
+		list[pos + 5] = nlen;
+		rb_put16(list + pos + 6, in[i].vlen);
+		memcpy(list + pos + 8, in[i].name, nlen);
+		if (in[i].vlen)
+			memcpy(list + pos + 9 + nlen, in[i].val, in[i].vlen);
+		pos += padded;
+		packed += 4 + nlen + 1 + in[i].vlen;
+		need += !!(in[i].flags & 0x80);
+	}
+	rb_put32(list, 0);
+	rb_put32(list + 4, pos - 12);
+	rb_put32(list + 8, 12);
+	memset(info, 0, RB_EA_INFO_LEN);
+	rb_put32(info + 4, 8);
+	rb_put32(info + 8, 12);
+	rb_put16(info + 12, packed);
+	rb_put16(info + 14, need);
+	rb_put32(info + 16, pos - 12);
+	return pos;
+}
+
+/* An attribute under a compact one-sub-key key (F-FEAT-054), in @parts */
+static void seed_ea_attr(struct seedrec *r, u16 type, const u8 *val, u32 len,
+			 u32 parts)
+{
+	u32 i, step = (len + parts - 1) / parts, off = 0;
+
+	for (i = 0; i < parts && off < len && r->n < 12; i++) {
+		u32 n = len - off < step ? len - off : step;
+		u8 *k = r->keys[r->n];
+
+		memset(k, 0, 16);
+		rb_put32(k, len);
+		rb_put32(k + 4, off);
+		rb_put16(k + 8, 1);
+		rb_put16(k + 10, 0x8000);
+		rb_put16(k + 12, type);
+		r->rows[r->n] = (struct rb_row){ k, 16, val + off, n, 0, false };
+		r->n++;
+		off += n;
+	}
+}
+
+/*
+ * A record value with extended attributes for fuzz seeds (spec 015 T006):
+ * the four WSL EAs, an EA with FILE_NEED_EA and one of 2,000 bytes
+ * (invented values), the list split over @parts rows (1 to 8). Only 3.8
+ * and later read them (F-FEAT-054); other layouts give the same record,
+ * refused as unsupported. @out needs a page. Returns its length.
+ */
+u32 rb_seed_ea_record(u8 *out, const struct refs_bparams *bp, u32 parts)
+{
+	static const u64 lcns[4] = { 1, 2, 3, 4 };
+	static const u8 uid[4] = { 0xE8, 0x03 }, mode[4] = { 0xA4, 0x81 };
+	static const u8 dev[8] = { 8, 0, 0, 0, 1 }, one[1] = { 'y' };
+	struct refs_record src = { .link_count = 1, .file_number = 2 };
+	struct seedrec *r = refs_zalloc(sizeof(*r));
+	u8 *page = refs_zalloc(rb_page_size(bp));
+	u8 *big = refs_zalloc(2000), *list = refs_zalloc(2200);
+	u8 info[RB_EA_INFO_LEN];
+	struct rb_ea in[6] = {
+		{ "$LXUID", 0, uid, 4 }, { "$LXGID", 0, uid, 4 },
+		{ "$LXMOD", 0, mode, 4 }, { "$LXDEV", 0, dev, 8 },
+		{ "NEEDED", 0x80, one, 1 }, { "USER.NOTE", 0, NULL, 2000 },
+	};
+	u32 len = 0, ll, i;
+
+	if (!r || !page || !big || !list || !parts || parts > 8)
+		goto out;
+	for (i = 0; i < 2000; i++)
+		big[i] = 'a' + i % 26;
+	in[5].val = big;
+	ll = rb_ea_list(in, 6, list, info);
+	seed_ea_attr(r, 0xD0, info, sizeof(info), 1);
+	seed_ea_attr(r, 0xE0, list, ll, parts);
+	{
+		struct rb_iroot ir = { rb_rec_schema(bp, false), 0, r->n };
+
+		rb_page(page, bp, lcns, 0x701, 0, &ir, r->rows, r->n);
+		len = rb_record_from_root(out, page, bp, false, &src);
+	}
+out:
+	refs_free(r);
+	refs_free(page);
+	refs_free(big);
+	refs_free(list);
+	return len;
+}
+
 /* True when the next page would cross the region limit */
 static bool first_lcn_room(const struct rb_tree_args *a, u32 total, u32 cpp,
 			   u64 limit)

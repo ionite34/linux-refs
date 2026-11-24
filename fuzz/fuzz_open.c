@@ -2,8 +2,9 @@
 /*
  * fuzz_open.c - libFuzzer harness for the whole open-and-walk path (spec
  * 003 T022, spec 004 T014). Input: one byte selecting a synthetic volume
- * (builder layout; the second six values select namespace volumes, which
- * are also listed recursively and searched by name),
+ * (builder layout; the next eight values select namespace volumes, which
+ * are also listed recursively and searched by name, and the last two the
+ * ReFS 1.1 and 1.2 builder volumes of spec 016, walked the same way),
  * then patches: 4 bytes offset (taken modulo the volume size), 1 byte
  * length, that many bytes. The patches go through the overlay device over
  * an unchanged copy of the volume; then the volume is opened, every global
@@ -11,12 +12,15 @@
  */
 #include "fuzz_common.h"
 #include "refs_ns.h"
+#include "refs_ea.h"
 #include "refs_stream.h"
 #include "refs_upcase.h"
 #include "refs_obj.h"
 #include "tests/refs_overlay.h"
 
-static struct refs_dev *base[2 * RB_NLAYOUTS];
+/* the plain layouts, the namespace volumes, then ReFS 1.1 and 1.2 */
+#define NBASES	(2 * RB_NLAYOUTS + 2)
+static struct refs_dev *base[NBASES];
 
 /* A device that reads from a base device and does not own it */
 static int borrow_read(struct refs_dev *dev, u64 off, void *buf, size_t len)
@@ -84,9 +88,13 @@ static int fuzz_ent(void *ctx, const struct refs_stream_ent *se)
 	return 0;
 }
 
-/* Open an entry's unnamed data, read a little, list its streams */
+/*
+ * Open an entry's unnamed data, read a little, list its streams, read its
+ * extended attributes
+ */
 static void fuzz_streams(struct refs_ns *ns, const struct refs_entry *e)
 {
+	struct refs_ea_set set;
 	struct refs_stream *s;
 	u8 buf[512];
 	u32 done;
@@ -97,6 +105,8 @@ static void fuzz_streams(struct refs_ns *ns, const struct refs_entry *e)
 		refs_stream_close(s);
 	}
 	refs_stream_list(ns, e, fuzz_ent, NULL);
+	if (!refs_ea_read(ns, e, &set))
+		refs_ea_free(&set);
 }
 
 static void walk_namespace(struct refs_volume *vol)
@@ -158,7 +168,16 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 	if (size < 1)
 		return 0;
 	refs_user_set_log_quiet(true);
-	sel = data[0] % (2 * RB_NLAYOUTS);
+	sel = data[0] % NBASES;
+	if (!base[sel] && sel >= 2 * RB_NLAYOUTS) {	/* spec 016 T009 */
+		u64 bytes;
+		u8 *img = rb_v1x_volume(sel - 2 * RB_NLAYOUTS + 1, RB_V1X_OK,
+					&bytes);
+
+		FUZZ_ASSERT(img);
+		FUZZ_ASSERT(!refs_memdev_create(img, bytes, &base[sel]));
+		refs_free(img);
+	}
 	if (!base[sel]) {
 		struct refs_bparams bp = rb_layouts[sel % RB_NLAYOUTS];
 		struct rb_vol_opts o = { .nobj = 3, .per_leaf = 8, .ns = true,
@@ -189,8 +208,8 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 	}
 
 	if (!refs_volume_open(ov, NULL, &vol)) {
-		for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
-			const struct refs_global_root *g = &refs_global_roots[i];
+		for (i = 0; i < vol->ck.nroots; i++) {
+			const struct refs_global_root *g = &vol->ck.groots[i];
 			struct refs_tree t = {
 				.pc = &vol->pc, .cmap = g->real ? NULL : &vol->cmap,
 				.root = &vol->ck.roots[i], .table_id = g->table_id };

@@ -16,6 +16,10 @@
  * @volsig: XOR of the four GUID words, found in every page header
  *	(F-SUPB-007, F-BTREE-004)
  * @ckpt_lcn: real LCNs of the two checkpoint copies (F-SUPB-014)
+ * @key: 1.x: the copy selection key at +0x48 (F-V1X-031)
+ *
+ * On ReFS 1.x @lcn and @ckpt_lcn are 16 KiB block numbers and @volsig is
+ * 0 (no page carries one, F-V1X-005).
  */
 struct refs_supb {
 	int copy;
@@ -23,6 +27,7 @@ struct refs_supb {
 	u8 guid[16];
 	u32 volsig;
 	u64 ckpt_lcn[REFS_SUPB_CKPT_COUNT];
+	u64 key;
 };
 
 int refs_supb_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,

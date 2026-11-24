@@ -13,6 +13,7 @@
  * parts were checked (F-STRM-007).
  */
 #include "refs_attr.h"
+#include "refs_ea.h"
 #include "refs_le.h"
 #include "refs_util.h"
 
@@ -108,10 +109,12 @@ static int key_compact(const u8 *k, u16 len, struct refs_attr *a)
 	a->form = REFS_AKEY_COMPACT;
 	a->nsub = refs_le16(k);
 	a->type = refs_le16(k + 4);
+	/* one sub-key: 0xC0, resident data, the EA attributes (F-FEAT-054) */
 	if (a->nsub == 1)
 		return len == COMP_HDR && !t2 &&
-		       (a->type == 0xC0 || a->type == REFS_ATTR_DATA) ?
-		       0 : -EOPNOTSUPP;
+		       (a->type == 0xC0 || a->type == REFS_ATTR_DATA ||
+			a->type == REFS_ATTR_EA_INFO ||
+			a->type == REFS_ATTR_EA_LIST) ? 0 : -EOPNOTSUPP;
 	if (a->nsub != 2)
 		return -EOPNOTSUPP;
 	if (t2 == SUB_ELEM && a->type == REFS_ATTR_DATA &&
@@ -438,7 +441,8 @@ static int val_bad(const char *what)
  * slack after it ignored. Flags (F-FEAT-026): 0x80 only 0; 0xB0 0
  * (resident), 0x10000000 (reference, body length exactly 0x68, stream ID
  * at +0x3C, F-STRM-016) or 0x1C000000 (snapshot: element ID +0x44, time
- * +0x4C, F-FEAT-016). Resident and reference values have the data offset
+ * +0x4C, F-FEAT-016; 0x9C000000 for a snapshot of a sparse file,
+ * F-FEAT-062). Resident and reference values have the data offset
  * 0x30 (F-REC-047, F-STRM-006); resident data must fit the body; resident
  * 0x80 values also have F-REC-048 zero and at +0x38 the low half 2 and the
  * high half 0 or @data_csum (F-REC-053).
@@ -458,6 +462,10 @@ int refs_attr_value(const struct refs_attr *a, u16 data_csum,
 	if (a->len < VAL_HDR)
 		return val_bad("too short");
 	v->flags = refs_le32(p);
+	if (v->flags == REFS_VAL_SNAP_SPARSE && a->type == REFS_ATTR_STREAM) {
+		v->flags = REFS_VAL_SNAPSHOT;
+		v->snap_sparse = true;
+	}
 	body = refs_le32(p + VAL_BODY_LEN_OFF);
 	if (refs_le16(p + VAL_BODY_OFF_OFF) != VAL_HDR ||
 	    body > a->len - VAL_HDR)

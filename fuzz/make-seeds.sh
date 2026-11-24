@@ -14,7 +14,11 @@ for l in 0 1 2 3 4 5 6 7; do		# 6, 7: 3.1 (spec 011)
 	for k in 0 1 2 3 4; do			# fuzz_data seed records
 		"$B/rb-write" "$l" "rec$k" "$tmp/rec$l-$k"
 	done
+	for p in 1 3; do			# with EAs (spec 015 T006)
+		"$B/rb-write" "$l" "rea$p" "$tmp/rea$l-$p"
+	done
 done
+"$B/rb-write" 0 v12 "$tmp/v12.img"	# a ReFS 1.2 volume (spec 016 T009)
 python3 -I - "$tmp" "$out" <<'PY'
 import os, struct, sys
 tmp, out = sys.argv[1], sys.argv[2]
@@ -49,9 +53,24 @@ for l, (minor, cs) in enumerate(layouts):
         lcns = struct.pack("<4Q", 4, 5, 6, 7)
         key = struct.pack("<Q", 2) + b"\0\0\0\0\1\0\0\0"
         put("fuzz_btree", "l%d-cont" % l, bytes([l, 2]) + lcns + key + vol[:16 * cs])
-# fuzz_open: namespace volumes are selectors NL to 2 NL - 1
+# fuzz_open: namespace volumes are selectors NL to 2 NL - 1, the ReFS 1.1
+# and 1.2 builder volumes 2 NL and 2 NL + 1 (spec 016 T009)
 for l in range(NL):
     put("fuzz_open", "ns%d" % l, bytes([NL + l]))
+put("fuzz_open", "v11", bytes([2 * NL]))
+put("fuzz_open", "v12", bytes([2 * NL + 1]))
+# fuzz_supb, fuzz_ckpt, fuzz_page: selector bit 0x20, the 1.x forms (16 KiB
+# blocks of the 1.2 builder volume: superblock 0x1E, checkpoint 0x21, the
+# object table's root page 0x40)
+v12 = open(os.path.join(tmp, "v12.img"), "rb").read()
+blk = lambda b: v12[b * 16384:(b + 1) * 16384]
+put("fuzz_vbr", "v12", struct.pack("<Q", len(v12)) + v12[:512])
+put("fuzz_vbr", "v11", struct.pack("<Q", len(v12)) + v12[:0x29] + b"\x01" +
+    v12[0x2A:512])	# the checksum no longer fits: a refusal seed
+put("fuzz_supb", "v12", bytes([0x20]) + blk(0x1E))
+put("fuzz_ckpt", "v12", bytes([0x20]) + blk(0x21))
+put("fuzz_page", "v12-objtab", bytes([0x80 | 0x20]) + blk(0x40))
+put("fuzz_page", "v12-rootdir", bytes([0x80 | 0x20]) + blk(0x51))
 
 # fuzz_ns: a file and a directory record (F-REC-002, F-REC-009), name rows
 # with a file record and with a subdirectory reference (F-NS-003, F-NS-010),
@@ -88,6 +107,11 @@ for l in range(NL):
     for k in range(5):
         put("fuzz_data", "rec%d-%d" % (l, k),
             bytes([l]) + open(os.path.join(tmp, "rec%d-%d" % (l, k)), "rb").read())
+# records with EAs, the list in 1 and 3 rows (spec 015 T006)
+for l in range(NL):
+    for p in (1, 3):
+        put("fuzz_data", "ea%d-%d" % (l, p),
+            bytes([l]) + open(os.path.join(tmp, "rea%d-%d" % (l, p)), "rb").read())
 put("fuzz_data", "key-simple", bytes([NL, 1]) + bytes([0xB0, 0, 0, 0]) +
     "big".encode("utf-16-le"))
 put("fuzz_data", "key-compact", bytes([NL, 0]) +
@@ -123,6 +147,29 @@ put("fuzz_data", "reparse-junction",
     bytes([2 * NL]) + link(0xA0000003, "\\??\\D:\\dir", "D:\\dir", None))
 put("fuzz_data", "reparse-guid", bytes([2 * NL]) +
     struct.pack("<IHH", 0x1234, 4, 0) + bytes(range(16)) + b"data")
+
+# fuzz_ea (spec 015 T006): u8 length of the EA information, the EA
+# information, the EA list (F-FEAT-054 to F-FEAT-058; invented values)
+def ea_values(eas):
+    body = b""
+    packed = need = 0
+    for name, flags, val in eas:
+        e = struct.pack("<IBBH", 0, flags, len(name), len(val)) + name + b"\0" + val
+        e += bytes(-len(e) % 4)
+        body += struct.pack("<I", len(e)) + e[4:]
+        packed += 4 + len(name) + 1 + len(val)
+        need += bool(flags & 0x80)
+    lst = struct.pack("<III", 0, len(body), 12) + body
+    info = struct.pack("<III", 0, 8, 12) + struct.pack("<HHI", packed, need, len(body))
+    return bytes([len(info)]) + info + lst
+
+put("fuzz_ea", "wsl", ea_values([(b"$LXUID", 0, struct.pack("<I", 1000)),
+                                 (b"$LXGID", 0, struct.pack("<I", 1000)),
+                                 (b"$LXMOD", 0, struct.pack("<I", 0o100644)),
+                                 (b"$LXDEV", 0, struct.pack("<II", 8, 1))]))
+put("fuzz_ea", "need", ea_values([(b"USER.A", 0x80, b"x"), (b"USER.B", 0, b"")]))
+put("fuzz_ea", "big", ea_values([(b"USER.BIG", 0, bytes(range(256)) * 16)]))
+put("fuzz_ea", "longname", ea_values([(b"N" * 241, 0, b"v")]))
 
 # fuzz_dev: offset, length, bytes
 put("fuzz_dev", "small", struct.pack("<QQ", 4, 8) + bytes(range(32)))

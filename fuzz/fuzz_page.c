@@ -19,17 +19,25 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 	if (size < 2)
 		return 0;
 	refs_user_set_log_quiet(true);
-	fuzz_layout(data[0], &v);
+	/* selector bit 0x20: a 1.x page of 16 KiB (spec 016) */
+	if (data[0] & 0x20)
+		fuzz_v1x(&v, 2);
+	else
+		fuzz_layout(data[0], &v);
 	memset(buf, 0, v.page_size);
 	memcpy(buf, data + 1, size - 1 < v.page_size ? size - 1 : v.page_size);
 	for (i = 0; i < REFS_REF_LCNS; i++)
 		lcns[i] = refs_le64(buf + REFS_HDR_SELF_LCN_OFF + 8 * i);
+	if (v.v1x)
+		lcns[0] = refs_le64(buf + REFS_V1X_HDR_BLOCK_OFF);
 	pg.data = buf;
 	pg.size = v.page_size;
 	if (refs_page_parse(&pg, lcns, refs_le32(buf + REFS_HDR_VOLSIG_OFF),
-			    refs_le64(buf + REFS_HDR_TABLE_LO_OFF),
+			    refs_le64(buf + (v.v1x ? REFS_V1X_HDR_TABLE_OFF :
+					     REFS_HDR_TABLE_LO_OFF)),
 			    (data[0] & 0x80 ? REFS_PAGE_ROOT : 0) |
-			    (data[0] & 0x40 ? REFS_PAGE_COMPACT : 0)))
+			    (data[0] & 0x40 ? REFS_PAGE_COMPACT : 0) |
+			    (v.v1x ? REFS_PAGE_V1X : 0)))
 		return 0;
 	FUZZ_ASSERT(pg.kidx + 4ULL * pg.nrows <= pg.size);
 	for (i = 0; i < pg.nrows; i++) {

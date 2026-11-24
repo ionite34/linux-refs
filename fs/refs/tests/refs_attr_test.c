@@ -198,9 +198,9 @@ static void attr_key_shapes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_attr_key(k, n, true, &a), 0);
 	KUNIT_EXPECT_EQ(test, a.name_len, 3);
 	KUNIT_EXPECT_EQ(test, refs_le16(a.name), 'b');
-	n = key_unnamed(k, true, 0xD0);		/* not a shape we know */
+	n = key_unnamed(k, true, 0xF0);		/* not a shape we know */
 	KUNIT_EXPECT_EQ(test, refs_attr_key(k, n, true, &a), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, a.type, 0xD0);
+	KUNIT_EXPECT_EQ(test, a.type, 0xF0);
 	n = key_named(k, true, REFS_ATTR_DATA, "x");	/* named data */
 	KUNIT_EXPECT_EQ(test, refs_attr_key(k, n, true, &a), -EOPNOTSUPP);
 
@@ -287,7 +287,7 @@ static void attr_records(struct kunit *test)
 		n = key_unnamed(k, r->simple, 0xC0);
 		add_value(r, k, n, opaque, 24, 1);
 		/* an unknown attribute type with an unknown shape: skipped */
-		n = key_unnamed(k, r->simple, 0xD0);
+		n = key_unnamed(k, r->simple, 0xF0);
 		add_value(r, k, n, opaque, 16, 1);
 		if (bp->minor >= 14) {
 			u8 sid[4] = { 0x02, 0xF0, 0, 0 };
@@ -314,7 +314,7 @@ static void attr_records(struct kunit *test)
 			}
 			if (g->type[j] == REFS_ATTR_STREAMSET)
 				KUNIT_EXPECT_EQ(test, g->sid[j], 0xF002);
-			KUNIT_EXPECT_NE(test, g->type[j], 0xD0);
+			KUNIT_EXPECT_NE(test, g->type[j], 0xF0);
 		}
 
 		/* value rules on the joined stream and the 3.14 values */

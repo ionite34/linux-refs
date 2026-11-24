@@ -3,7 +3,8 @@
  * refs_sdir.c - the stream folder of the kernel driver (spec 009 T006):
  * the mirror of a directory (its subdirectories, its other entries with
  * named streams, its ":" folder when it has streams of its own) and the
- * folder of one entry's streams, whose files are the streams. Every core
+ * folder of one entry's streams, whose files are the streams, with a
+ * ":snapshots" folder holding one file per stream snapshot (spec 014). Every core
  * call holds the volume lock; a listing is read once at open, as for
  * real directories. A mirror's listing costs a stream check of every
  * entry, so it is built on the first open and kept on the inode for the
@@ -54,6 +55,42 @@ static int sfind_one(void *ctx, const struct refs_map_stream *ms)
 	return REFS_ITER_STOP;
 }
 
+static int find_named(struct refs_sb_info *sbi, const struct refs_entry *e,
+		      bool snap, const char *name, size_t len, u8 *name16,
+		      u16 *units, u64 *size)
+{
+	struct sfind f = { name, len, name16 };
+	int ret;
+
+	ret = snap ? refs_map_snapshots(sbi->ns, e, sfind_one, &f) :
+		     refs_map_streams(sbi->ns, e, sfind_one, &f);
+	if (ret == REFS_ITER_STOP)
+		ret = 0;
+	if (ret)
+		return ret;
+	if (!f.found)
+		return -ENOENT;
+	*units = f.units;
+	*size = f.size;
+	return 0;
+}
+
+static int found_snap(void *ctx, const struct refs_map_stream *ms)
+{
+	*(bool *)ctx = true;
+	return REFS_ITER_STOP;
+}
+
+/* Does a file have a snapshot Linux shows? An error counts as none */
+static bool has_snapshots(struct refs_sb_info *sbi, const struct refs_entry *e)
+{
+	bool has = false;
+
+	if (e->is_dir)
+		return false;
+	return !refs_map_snapshots(sbi->ns, e, found_snap, &has) && has;
+}
+
 /**
  * refs_find_stream() - the stream of an entry that Linux shows as a name
  * @sbi: the volume (lock held)
@@ -70,19 +107,7 @@ int refs_find_stream(struct refs_sb_info *sbi, const struct refs_entry *e,
 		     const char *name, size_t len, u8 *name16, u16 *units,
 		     u64 *size)
 {
-	struct sfind f = { name, len, name16 };
-	int ret;
-
-	ret = refs_map_streams(sbi->ns, e, sfind_one, &f);
-	if (ret == REFS_ITER_STOP)
-		ret = 0;
-	if (ret)
-		return ret;
-	if (!f.found)
-		return -ENOENT;
-	*units = f.units;
-	*size = f.size;
-	return 0;
+	return find_named(sbi, e, false, name, len, name16, units, size);
 }
 
 /* The inode @name names in folder @dir, or -ENOENT; volume lock held */
@@ -95,16 +120,26 @@ static struct inode *refs_sdir_find(struct inode *dir, const struct qstr *name,
 	size_t units;
 	int ret;
 
-	if (ri->kind == REFS_K_SLIST) {		/* a stream of the owner */
+	/* a stream of the owner, its ":snapshots" folder, a snapshot */
+	if (ri->kind == REFS_K_SLIST || ri->kind == REFS_K_SNAPLIST) {
+		bool snap = ri->kind == REFS_K_SNAPLIST;
 		u16 sunits;
 		u64 ssize;
 
-		ret = refs_find_stream(sbi, &ri->e, name->name, name->len,
-				       name16, &sunits, &ssize);
+		if (!snap && name->len == sizeof(REFS_MAP_SNAPDIR) - 1 &&
+		    !memcmp(name->name, REFS_MAP_SNAPDIR, name->len)) {
+			if (!has_snapshots(sbi, &ri->e))
+				return ERR_PTR(-ENOENT);
+			return refs_iget_virt(dir->i_sb, REFS_K_SNAPLIST, &ri->e,
+					      NULL, 0, 0);
+		}
+		ret = find_named(sbi, &ri->e, snap, name->name, name->len,
+				 name16, &sunits, &ssize);
 		if (ret)
 			return ERR_PTR(ret);
-		return refs_iget_virt(dir->i_sb, REFS_K_SFILE, &ri->e, name16,
-				      sunits, ssize);
+		return refs_iget_virt(dir->i_sb,
+				      snap ? REFS_K_SNAPFILE : REFS_K_SFILE,
+				      &ri->e, name16, sunits, ssize);
 	}
 	/* a mirror: its ":" folder, a subfolder, a file's folder */
 	if (name->len == 1 && name->name[0] == ':') {
@@ -236,9 +271,32 @@ static int slist_one(void *ctx, const struct refs_map_stream *ms)
 	struct slist_ctx *sc = ctx;
 
 	return refs_dirlist_add(sc->l, ms->name, ms->len,
-				refs_virt_ino(REFS_K_SFILE, sc->owner,
-					      ms->se->name, ms->se->name_len),
+				refs_virt_ino(ms->se->snapshot ?
+					      REFS_K_SNAPFILE : REFS_K_SFILE,
+					      sc->owner, ms->se->name,
+					      ms->se->name_len),
 				DT_REG);
+}
+
+/* A file's stream folder: its streams, then ":snapshots" if it has any */
+static int slist_list(struct refs_sb_info *sbi, struct refs_inode_info *ri,
+		      struct slist_ctx *sc)
+{
+	int ret;
+
+	if (ri->kind == REFS_K_SNAPLIST)
+		ret = refs_map_snapshots(sbi->ns, &ri->e, slist_one, sc);
+	else
+		ret = refs_map_streams(sbi->ns, &ri->e, slist_one, sc);
+	if (ret == REFS_ITER_STOP)
+		ret = 0;
+	if (!ret && ri->kind == REFS_K_SLIST && has_snapshots(sbi, &ri->e))
+		ret = refs_dirlist_add(sc->l, REFS_MAP_SNAPDIR,
+				       sizeof(REFS_MAP_SNAPDIR) - 1,
+				       refs_virt_ino(REFS_K_SNAPLIST, &ri->e,
+						     NULL, 0),
+				       DT_DIR);
+	return ret;
 }
 
 static int refs_sdir_open(struct inode *inode, struct file *file)
@@ -268,9 +326,7 @@ static int refs_sdir_open(struct inode *inode, struct file *file)
 		if (!ret)
 			ri->mirror = refs_dirlist_get(l);
 	} else {
-		ret = refs_map_streams(sbi->ns, &ri->e, slist_one, &sc);
-		if (ret == REFS_ITER_STOP)
-			ret = 0;
+		ret = slist_list(sbi, ri, &sc);
 	}
 	mutex_unlock(&sbi->lock);
 	if (ret) {

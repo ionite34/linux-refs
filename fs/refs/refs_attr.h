@@ -59,14 +59,16 @@ struct refs_attr {
  * struct refs_value - an attribute value that is not an embedded table
  *	(F-REC-043, F-REC-079): resident data or stream, a reference to a
  *	non-resident stream, or a snapshot
- * @flags: the u32 at +0x00 (F-FEAT-026)
+ * @flags: the u32 at +0x00 (F-FEAT-026); a snapshot of a sparse file
+ *	(0x9C000000) is given as REFS_VAL_SNAPSHOT with @snap_sparse set
  * @alloc: allocated size (+0x18)
  * @size: size (+0x20)
  * @vdl: valid data length (+0x28)
  * @data: resident data (flags 0), @size bytes
  * @stream_id: stream ID of a reference (flags 0x10000000, F-STRM-016)
  * @snap_elem: layer of a snapshot (flags 0x1C000000, F-FEAT-016)
- * @snap_time: its FILETIME
+ * @snap_time: the time it was taken (FILETIME, UTC; F-FEAT-062)
+ * @snap_sparse: the snapshot's value had the sparse bit (F-FEAT-062)
  */
 struct refs_value {
 	u32 flags;
@@ -77,11 +79,13 @@ struct refs_value {
 	u32 stream_id;
 	u64 snap_elem;
 	u64 snap_time;
+	bool snap_sparse;
 };
 
 #define REFS_VAL_RESIDENT	0x00000000	/* F-FEAT-026 */
 #define REFS_VAL_REFERENCE	0x10000000	/* F-STRM-011 */
 #define REFS_VAL_SNAPSHOT	0x1C000000	/* F-FEAT-016 */
+#define REFS_VAL_SNAP_SPARSE	0x9C000000	/* F-FEAT-062 */
 
 typedef int (*refs_attr_fn)(void *ctx, const struct refs_attr *a);
 

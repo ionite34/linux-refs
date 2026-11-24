@@ -62,6 +62,39 @@ static void older_backup(u8 *vol, bool pending)
 	b[REFS_VBR_CSUM_OFF + 1] = csum >> 8;
 }
 
+/* 1.x modes: v11, v12, v12-badsupb, -badckpt, -badobj, -badcsum, -baddir,
+ * v11-unclean (the layout argument is not used)
+ */
+static int write_v1x(const char *mode, const char *file, unsigned long prefix)
+{
+	static const char *const faults[RB_V1X_NFAULTS] = {
+		"", "-badsupb", "-badckpt", "-badobj", "-badcsum", "-baddir",
+		"-unclean" };
+	u8 minor = mode[2] == '1' ? 1 : mode[2] == '2' ? 2 : 0;
+	u64 bytes;
+	u8 *vol, *zeros;
+	int f, fd;
+
+	for (f = 0; f < RB_V1X_NFAULTS; f++)
+		if (!strcmp(mode + 3, faults[f]))
+			break;
+	if (!minor || f == RB_V1X_NFAULTS) {
+		fprintf(stderr, "rb-write: unknown mode %s\n", mode);
+		return 2;
+	}
+	vol = rb_v1x_volume(minor, f, &bytes);
+	zeros = calloc(1, prefix ? prefix : 1);
+	fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (!vol || !zeros || fd < 0 || write_all(fd, zeros, prefix) ||
+	    write_all(fd, vol, bytes) || close(fd)) {
+		perror(file);
+		return 1;
+	}
+	free(zeros);
+	refs_free(vol);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct rb_vol_opts o = { .nobj = 3, .per_leaf = 8 };
@@ -81,6 +114,9 @@ int main(int argc, char **argv)
 	mode = argv[2];
 	if (argc == 5)
 		prefix = strtoul(argv[4], NULL, 0);
+	/* v11, v12 and their fault modes: a 1.x volume (spec 016 T007) */
+	if (!strncmp(mode, "v1", 2))
+		return write_v1x(mode, argv[3], prefix);
 	if (layout >= RB_NLAYOUTS)
 		goto usage;
 	bp = &rb_layouts[layout];
@@ -123,6 +159,19 @@ int main(int argc, char **argv)
 		refs_free(rec);
 		return bad;
 	}
+	/* reaN: a seed record with EAs, list in N rows (spec 015 T006) */
+	if (!strncmp(mode, "rea", 3) && mode[3] >= '1' && mode[3] <= '8' &&
+	    !mode[4]) {
+		u8 *rec = refs_zalloc(65536);
+		u32 len = rec ? rb_seed_ea_record(rec, bp, mode[3] - '0') : 0;
+		FILE *f = len ? fopen(argv[3], "wb") : NULL;
+		int bad = !f || fwrite(rec, 1, len, f) != len;
+
+		if (f && fclose(f))
+			bad = 1;
+		refs_free(rec);
+		return bad;
+	}
 	vol = rb_volume_ex(bp, &o);
 	if (!vol)
 		return 1;
@@ -154,6 +203,9 @@ usage:
 		"      cz-lz4, cz-zstd (container 4 compressed into container 5),\n"
 		"      vbr-upgraded, vbr-older (backup VBR of an older version,\n"
 		"      with or without flag 0x80),\n"
-		"      rec0 to rec4 (a seed record value for fuzz_data)\n");
+		"      rec0 to rec4 (a seed record value for fuzz_data),\n"
+		"      rea1 to rea8 (a seed record with EAs, the list in 1 to 8 rows),\n"
+		"      v11, v12 (ReFS 1.x volumes; LAYOUT not used) and the 1.x faults\n"
+		"      v12-badsupb, -badckpt, -badobj, -badcsum, -baddir, v11-unclean\n");
 	return 2;
 }

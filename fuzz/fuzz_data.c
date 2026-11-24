@@ -9,9 +9,10 @@
  * sel % RB_NLAYOUTS, mode = sel / RB_NLAYOUTS % 4: 0 and 3 a record value,
  * 1 a logical attribute key, 2 an attribute value (and the same bytes as a
  * reparse buffer, spec 006 T013). Record values also have their reparse
- * point read.
+ * point and their extended attributes (spec 015 T006) read.
  */
 #include "fuzz_common.h"
+#include "refs_ea.h"
 #include "refs_reparse.h"
 #include "refs_stream.h"
 
@@ -81,6 +82,25 @@ static void read_stream(struct refs_volume *vol, const struct refs_recval *rv,
 	refs_stream_close(s);
 }
 
+/* The extended attributes of a record: entries inside their list */
+static void check_eas(struct refs_volume *vol, const struct refs_recval *rv)
+{
+	struct refs_ea_set s;
+	struct refs_ea_wsl w;
+	u32 i;
+
+	if (refs_ea_read_rec(vol, rv, &s)) {
+		FUZZ_ASSERT(!s.n && !s.list);
+		return;
+	}
+	for (i = 0; i < s.n; i++)
+		FUZZ_ASSERT(s.e[i].name >= s.list &&
+			    s.e[i].val + s.e[i].val_len <=
+			    s.list + s.list_len);
+	refs_ea_wsl(&s, &w);
+	refs_ea_free(&s);
+}
+
 /* A reparse buffer (F-REC-077, F-REC-087): names and data inside it */
 static void check_reparse(const u8 *buf, u32 len)
 {
@@ -145,6 +165,7 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 			read_stream(vol, &rv, REFS_S_NAMED, "s2");
 			read_stream(vol, &rv, REFS_S_SNAPSHOT, "snap1");
 			refs_stream_list_rec(vol, &rv, count_ent, &n);
+			check_eas(vol, &rv);
 			if (!refs_reparse_read_rec(vol, &rv, &rp)) {
 				check_reparse(rp.buf, rp.buf_len);
 				refs_reparse_free(&rp);

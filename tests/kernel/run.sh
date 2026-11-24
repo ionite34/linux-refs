@@ -51,6 +51,7 @@ for arg in "$@"; do
 	serial=img$i
 	[[ $arg == *::hostile* ]] && serial=hostile$i
 	[[ $arg == *::nocsum* ]] && serial=img${i}nocsum
+	[[ $arg == *::wsl* ]] && serial=img${i}wsl
 	[[ $arg == *::bench=refs* ]] && serial=bench-refs$i
 	[[ $arg == *::bench=ntfs3* ]] && serial=bench-ntfs3$i
 	serials[i]=$serial
@@ -171,6 +172,7 @@ for arg in "$@"; do
 		refused=* | damaged=*) extra+=("--${opt%%=*}" "${opt#*=}") ;;
 		extra_hashes=*) extra+=(--extra-hashes "${opt#*=}") ;;
 		nocsum) extra+=(--nocsum) ;;
+		wsl) extra+=(--wsl) ;;
 		*) echo "run: unknown option $opt"; exit 1 ;;
 		esac
 	done

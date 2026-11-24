@@ -22,7 +22,15 @@
  * @minor: current version, minor
  * @flags: checkpoint flags (F-CKPT-011)
  * @ref_size: size of the page references in this checkpoint (F-CKPT-007)
- * @roots: the 13 global table roots, by index (F-CKPT-029 to F-CKPT-041)
+ * @roots: the 13 global table roots, by index (F-CKPT-029 to F-CKPT-041);
+ *	on 1.x the first six, in the 1.x order (F-V1X-010)
+ * @nroots: the roots used: 13, or 6 on 1.x
+ * @groots: what each of them is: refs_global_roots, or
+ *	refs_global_roots_v1x on 1.x
+ * @unclean: 1.x: the volume was not shut down cleanly (no checkpoint
+ *	payload, F-V1X-028); reported only
+ *
+ * On ReFS 1.x @lcn is a block number.
  */
 struct refs_ckpt {
 	int copy;
@@ -37,6 +45,9 @@ struct refs_ckpt {
 	u32 flags;
 	u32 ref_size;
 	struct refs_pageref roots[REFS_CKPT_ROOT_COUNT];
+	u32 nroots;
+	const struct refs_global_root *groots;
+	bool unclean;
 };
 
 /**
@@ -53,6 +64,12 @@ struct refs_global_root {
 };
 
 extern const struct refs_global_root refs_global_roots[REFS_CKPT_ROOT_COUNT];
+extern const struct refs_global_root refs_global_roots_v1x[REFS_V1X_ROOT_COUNT];
+
+/* The 1.x global roots by position (F-V1X-010, F-V1X-033) */
+#define REFS_V1X_ROOT_OBJ	0
+#define REFS_V1X_ROOT_SCHEMA	4
+#define REFS_V1X_ROOT_PARENT	5
 
 int refs_ckpt_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
 		    struct refs_ckpt *ck);

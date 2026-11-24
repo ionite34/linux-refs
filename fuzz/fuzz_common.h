@@ -31,6 +31,25 @@ static inline const struct refs_bparams *fuzz_layout(u8 sel,
 }
 
 /*
+ * The geometry of a ReFS 1.x volume of RB_V1X_BLOCKS blocks (spec 016
+ * T009), as refs_vbr_parse() gives it for rb_v1x_volume()
+ */
+static inline void fuzz_v1x(struct refs_vbr *v, u8 minor)
+{
+	memset(v, 0, sizeof(*v));
+	v->v1x = true;
+	v->major = 1;
+	v->minor = minor;
+	v->sector_size = 512;
+	v->cluster_size = 65536;
+	v->sectors = (u64)RB_V1X_BLOCKS * REFS_V1X_BLOCK_SIZE / 512;
+	v->clusters = (u64)RB_V1X_BLOCKS * REFS_V1X_BLOCK_SIZE / 65536;
+	v->exact_clusters = true;
+	v->page_size = REFS_V1X_BLOCK_SIZE;
+	v->v1x_blocks = RB_V1X_BLOCKS;
+}
+
+/*
  * Reads every byte of a row (through the instrumented CRC code, which the
  * compiler cannot drop), so ASan sees any out-of-bounds pointer.
  */

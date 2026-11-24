@@ -3,9 +3,11 @@
 """mapping-check.py - the Linux mapping of a mounted lab image (spec 009)
 against its manifest: every named stream in the stream folder (a file's at
 FOLDER/<path>/<stream>, a directory's own at FOLDER/<path>/:/<stream>) with
-its size and SHA-256, nothing else in the folder (no snapshots before
-release 1.2); per entry the exact listxattr set (user.<stream> for streams
-up to 64 KiB, system.refs_reparse for reparse points other than links),
+its size and SHA-256, every stream snapshot of a file at
+FOLDER/<path>/:snapshots/<name> (spec 014), nothing else in the folder;
+per entry the exact listxattr set (user.<stream> for streams
+up to 64 KiB, system.refs_reparse for reparse points other than links,
+system.refs_ea.<NAME> for every extended attribute, spec 015),
 every user.* value, and system.dos_attrib, system.ntfs_attrib and
 system.ntfs_attrib_be against the attributes Windows reported.
 
@@ -56,7 +58,7 @@ def main():
     entries = normalize([e for e in man["entries"]
                          if e["path"].split("/")[0] not in excl])
     diffs = {}
-    nstreams = nxattrs = 0
+    nstreams = nxattrs = nsnaps = 0
 
     def diff(kind, path, msg):
         diffs.setdefault(kind, []).append(f"{path}: {msg}")
@@ -67,13 +69,19 @@ def main():
     for e in entries:
         streams = [s for s in e.get("streams") or []
                    if s.get("type") != "$SNAPSHOT"]
+        snaps = [s for s in e.get("streams") or []
+                 if s.get("type") == "$SNAPSHOT"] if e["type"] != "dir" else []
         if e["type"] == "dir":
             want_dirs.add(e["path"])
-        if streams:
+        if streams or snaps:
             base = e["path"] + ("/:" if e["type"] == "dir" else "")
             want_dirs.add(base)
-        for s in streams:
-            rel = f"{e['path']}/{':/' if e['type'] == 'dir' else ''}{s['name']}"
+        if snaps:
+            want_dirs.add(e["path"] + "/:snapshots")
+        files = [(f"{e['path']}/{':/' if e['type'] == 'dir' else ''}{s['name']}", s, False)
+                 for s in streams]
+        files += [(f"{e['path']}/:snapshots/{s['name']}", s, True) for s in snaps]
+        for rel, s, is_snap in files:
             want_files.add(rel)
             if a.mode != "folder":
                 continue
@@ -88,7 +96,10 @@ def main():
                 diff("stream size", rel, f"want {s['size']}, got {size}")
             elif h and h != s["sha256"]:
                 diff("stream content", rel, "SHA-256 differs")
-            nstreams += 1
+            if is_snap:
+                nsnaps += 1
+            else:
+                nstreams += 1
         # xattrs (not on links: they belong to the link itself)
         if e["type"] in LINKS:
             continue
@@ -111,6 +122,17 @@ def main():
                     diff("reparse data", e["path"], "raw buffer differs")
             except OSError as err:
                 diff("reparse data", e["path"], str(err))
+        # the extended attributes, byte for byte (spec 015)
+        for ea in e.get("eas") or []:
+            n = "system.refs_ea." + ea["name"].upper()
+            want_x.add(n)
+            try:
+                if os.getxattr(p, n, follow_symlinks=False).hex() != ea["value"].lower():
+                    diff("ea", f"{e['path']} {n}", "value differs")
+                else:
+                    nxattrs += 1
+            except OSError as err:
+                diff("ea", f"{e['path']} {n}", str(err))
         if got_x != want_x:
             diff("listxattr", e["path"],
                  f"missing {sorted(want_x - got_x)}, extra {sorted(got_x - want_x)}")
@@ -159,8 +181,9 @@ def main():
         diff("folder", a.folder, f"shown with mode {a.mode}")
 
     if not diffs:
-        print(f"{nstreams} streams in the folder, {nxattrs} stream xattrs, "
-              f"attributes of {len(entries)} entries equal")
+        print(f"{nstreams} streams and {nsnaps} snapshots in the folder, "
+              f"{nxattrs} stream xattrs, attributes of {len(entries)} "
+              f"entries equal")
         return 0
     for kind, lines in sorted(diffs.items()):
         print(f"{len(lines)} x {kind}")

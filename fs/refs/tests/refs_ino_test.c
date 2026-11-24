@@ -75,9 +75,36 @@ static void ino_mapped(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, RB_EMPTY_ROOT(&sbi->ino_map));
 }
 
+/*
+ * Virtual inode numbers (spec 009, spec 014 T003): the kinds of 1.0 keep
+ * their numbers (pinned; hash_64() on 64-bit), the snapshot kinds set
+ * bit 60 and never meet a stream folder number
+ */
+static void ino_virtual(struct kunit *test)
+{
+	static const u8 s1[4] = { 's', 0, '1', 0 };
+	struct refs_entry f = ent(false, 0x701, 5), d = ent(true, 0x600, 0);
+	u64 sfile = refs_virt_ino(REFS_K_SFILE, &f, s1, 2);
+	u64 snap = refs_virt_ino(REFS_K_SNAPFILE, &f, s1, 2);
+
+	KUNIT_EXPECT_EQ(test, refs_virt_ino(REFS_K_MIRROR, &f, NULL, 0),
+			0x240000000452da19ULL);
+	KUNIT_EXPECT_EQ(test, refs_virt_ino(REFS_K_MIRROR, &d, NULL, 0),
+			0x24000000a6c86958ULL);
+	KUNIT_EXPECT_EQ(test, refs_virt_ino(REFS_K_SLIST, &f, NULL, 0),
+			0x280000000452da19ULL);
+	KUNIT_EXPECT_EQ(test, sfile, 0x2c00000062595b86ULL);
+	KUNIT_EXPECT_EQ(test, snap, 0x3400000062595b86ULL);
+	KUNIT_EXPECT_EQ(test, refs_virt_ino(REFS_K_SNAPLIST, &f, NULL, 0),
+			0x300000000452da19ULL);
+	KUNIT_EXPECT_NE(test, snap, sfile);
+	KUNIT_EXPECT_EQ(test, snap >> 58, 0x8ULL | REFS_K_SNAPFILE);
+}
+
 static struct kunit_case refs_ino_cases[] = {
 	KUNIT_CASE(ino_computed),
 	KUNIT_CASE(ino_mapped),
+	KUNIT_CASE(ino_virtual),
 	{}
 };
 

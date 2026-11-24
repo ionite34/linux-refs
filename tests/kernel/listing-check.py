@@ -9,7 +9,8 @@ that read as zeros, and link targets on drive D (T008); nothing extra.
 The manifest's excluded top-level folders are skipped. Spec 009: every
 named stream in the stream folder (size and SHA-256; a directory's own
 under ":"), nothing else there, and per entry the listed xattrs
-(user.<stream> up to 64 KiB, with their SHA-256) and the three attribute
+(user.<stream> up to 64 KiB and system.refs_ea.<NAME> for the extended
+attributes, with their SHA-256) and the three attribute
 xattrs against the attributes Windows reported.
 
 --refused N|any: exactly N (or any number of) files may be refused as not
@@ -66,23 +67,35 @@ def normalize(entries):
 
 
 def mapping(want, got, sgot, excl, diff, skip=frozenset()):
-    """Spec 009: the stream folder and the xattrs; returns the stream count.
+    """Spec 009: the stream folder and the xattrs (spec 014: and the
+    snapshot files); returns the count of stream and snapshot files.
     Paths in @skip (files the manifest lacks, --extra-hashes) and below
     are not compared in the stream folder."""
     want_files, want_dirs, n = {}, {""}, 0
     for p, w in want.items():
         streams = [s for s in w.get("streams") or []
                    if s.get("type") != "$SNAPSHOT"]
+        # stream snapshots: <file>/:snapshots/<name> (spec 014)
+        snaps = [s for s in w.get("streams") or []
+                 if s.get("type") == "$SNAPSHOT"] if w["type"] != "dir" else []
         if w["type"] == "dir":
             want_dirs.add(p)
-        if streams:
+        if streams or snaps:
             want_dirs.add(p + ("/:" if w["type"] == "dir" else ""))
         for s in streams:
             want_files[f"{p}/{':/' if w['type'] == 'dir' else ''}{s['name']}"] = s
+        if snaps:
+            want_dirs.add(p + "/:snapshots")
+        for s in snaps:
+            want_files[f"{p}/:snapshots/{s['name']}"] = s
         g = got.get(p)
         if not g or "xattrs" not in g or w["type"] in ("symlink", "junction"):
             continue
         wx = {"user." + s["name"]: s for s in streams if s["size"] <= XATTR_MAX}
+        # the EAs as system.refs_ea.<NAME> (spec 015), names upper case
+        for ea in w.get("eas") or []:
+            wx["system.refs_ea." + ea["name"].upper()] = {
+                "sha256": hashlib.sha256(bytes.fromhex(ea["value"])).hexdigest()}
         gx = dict(g["xattrs"])
         if w.get("raw_reparse") is not None:
             raw = hashlib.sha256(bytes.fromhex(w["raw_reparse"])).hexdigest()
@@ -130,6 +143,7 @@ def main():
     ap.add_argument("--damaged")
     ap.add_argument("--extra-hashes")
     ap.add_argument("--nocsum", action="store_true")
+    ap.add_argument("--wsl", action="store_true")
     ap.add_argument("manifest")
     ap.add_argument("listing")
     a = ap.parse_args()
@@ -182,6 +196,24 @@ def main():
         if g["type"] != t:
             diff("type", p, f"want {t}, got {g['type']}")
             continue
+        # owner and permission bits (spec 015 T004): with wsl from WSL's
+        # EAs where present, otherwise the mount's (uid 0, gid 0, 0644
+        # for files and 0755 for directories by the default masks)
+        if t in "fd" and "uid" in g:
+            lx = {x["name"].upper(): bytes.fromhex(x["value"])
+                  for x in w.get("eas") or []}
+            wu, wg = 0, 0
+            wm = 0o755 if t == "d" else 0o644
+            if a.wsl:
+                if len(lx.get("$LXUID", b"")) == 4:
+                    wu = struct.unpack("<I", lx["$LXUID"])[0]
+                if len(lx.get("$LXGID", b"")) == 4:
+                    wg = struct.unpack("<I", lx["$LXGID"])[0]
+                if len(lx.get("$LXMOD", b"")) == 4:
+                    wm = struct.unpack("<I", lx["$LXMOD"])[0] & 0o777
+            if (g["uid"], g["gid"], g["mode"]) != (wu, wg, wm):
+                diff("owner", p, f"want {wu}:{wg} {wm:o}, "
+                     f"got {g['uid']}:{g['gid']} {g['mode']:o}")
         if t == "f":
             if g["size"] != w["size"]:
                 diff("size", p, f"want {w['size']}, got {g['size']}")

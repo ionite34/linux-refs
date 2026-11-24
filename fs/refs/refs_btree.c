@@ -78,6 +78,7 @@ static int inner_child(const struct refs_tree *t, const struct refs_page *pg,
 		       const struct refs_row *hi, struct refs_pageref *ref)
 {
 	bool last = i == pg->nrows - 1;
+	u32 ref_size;
 
 	if (last ? row->flags != REFS_ROW_FLAG_LAST : row->flags != 0)
 		return tree_bad(t, "inner row flags");
@@ -85,8 +86,10 @@ static int inner_child(const struct refs_tree *t, const struct refs_page *pg,
 	    (!hi || hi->key_len != row->key_len ||
 	     memcmp(hi->key, row->key, row->key_len)))
 		return tree_bad(t, "key of an inner node's last row");
-	if (row->val_len != REFS_REF_ROW_SIZE ||
-	    refs_pageref_parse(row->val, row->val_len, REFS_REF_ROW_SIZE,
+	/* 1.x: the 0x18-byte reference is the whole value (F-V1X-011) */
+	ref_size = t->pc->v->v1x ? REFS_V1X_REF_SIZE : REFS_REF_ROW_SIZE;
+	if (row->val_len != ref_size ||
+	    refs_pageref_parse(row->val, row->val_len, ref_size,
 			       t->pc->v->clusters_per_page, ref))
 		return tree_bad(t, "inner row reference");
 	return 0;
@@ -94,7 +97,8 @@ static int inner_child(const struct refs_tree *t, const struct refs_page *pg,
 
 static unsigned int page_flags(const struct refs_tree *t)
 {
-	return t->compact ? REFS_PAGE_COMPACT : 0;
+	return (t->compact ? REFS_PAGE_COMPACT : 0) |
+	       (t->pc->v->v1x ? REFS_PAGE_V1X : 0);
 }
 
 /*
@@ -104,6 +108,10 @@ static unsigned int page_flags(const struct refs_tree *t)
  */
 static int leaf_row_ok(const struct refs_tree *t, const struct refs_row *row)
 {
+	/* 1.x: 0 or 0x8, a hint that is never needed (F-V1X-012) */
+	if (t->pc->v->v1x)
+		return row->flags & ~REFS_V1X_ROW_FLAG_EMBEDDED ?
+		       tree_bad(t, "unknown leaf row flags") : 0;
 	if (t->compact && (row->flags & REFS_ROW_FLAG_COMPACT))
 		return 0;
 	if (row->flags & ~REFS_ROW_FLAG_EMBEDDED)
@@ -139,7 +147,8 @@ static int read_root(const struct refs_tree *t, struct refs_page **pg)
 	}
 	if ((*pg)->level >= REFS_MAX_DEPTH)
 		ret = tree_bad(t, "deeper than the limit");
-	else if ((*pg)->pages_below >= v->clusters / v->clusters_per_page)
+	else if ((*pg)->pages_below >= (v->v1x ? v->v1x_blocks :
+					 v->clusters / v->clusters_per_page))
 		ret = tree_bad(t, "more pages than the volume holds");
 	else if (!(*pg)->level && (*pg)->pages_below)
 		ret = tree_bad(t, "leaf root with pages below");
@@ -204,6 +213,12 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 	ti.root_level = root->level;
 	max_pages = root->pages_below + 1;
 	tree_rows = root->tree_rows;
+	/*
+	 * 1.x: the root's row count is not kept (0 in the upcase stream's
+	 * table, F-V1X-042) and never checked (F-V1X-034): no bound
+	 */
+	if (t->pc->v->v1x)
+		tree_rows = U64_MAX;
 	ret = vset_init(&vs, max_pages);
 	if (!ret && t->cmp) {
 		last_key = refs_zalloc(t->pc->v->page_size);

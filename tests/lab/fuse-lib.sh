@@ -62,7 +62,8 @@ fuse_check() {
 		fuse_umount "$m" "$log"
 		return 1
 	fi
-	python3 -I tests/lab/extract-check.py --driveletter D \
+	# the mount shows stream snapshots (spec 014): checked as such
+	python3 -I tests/lab/extract-check.py --driveletter D --snapshots \
 		"$man" "$m" >"$tmp/fc" 2>&1
 	local ok=$?
 	# spec 009: the stream folder and the xattrs

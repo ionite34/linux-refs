@@ -17,7 +17,7 @@ static int obj_bad(const char *what)
 /**
  * refs_obj_parse() - parse an object table row
  * @row: a leaf row of the object table
- * @nlcns: clusters per B+ tree page
+ * @nlcns: clusters per B+ tree page; 0 on ReFS 1.x
  * @o: result
  *
  * Key: high u64 zero, object ID (F-OBJ-002). Value: record format 2
@@ -37,6 +37,18 @@ int refs_obj_parse(const struct refs_row *row, unsigned int nlcns,
 	    refs_le64(row->key + REFS_OBJ_KEY_HI_OFF))
 		return obj_bad("row key");
 	o->id = refs_le64(row->key + REFS_OBJ_KEY_ID_OFF);
+	/*
+	 * 1.x (@nlcns 0, spec 016 T004): the 0x18-byte reference starts the
+	 * value, 24 bytes on 1.1 and 48 on 1.2; the rest (a payload only
+	 * self-healing uses) is ignored (F-V1X-013, F-V1X-025 (c), F-V1X-035)
+	 */
+	if (!nlcns) {
+		if (row->val_len < REFS_V1X_REF_SIZE ||
+		    refs_pageref_parse(v, row->val_len, REFS_V1X_REF_SIZE, 0,
+				       &o->root))
+			return obj_bad("root reference");
+		return 0;
+	}
 	if (row->val_len < REFS_OBJ_PAYLOAD_LEN + 4)
 		return obj_bad("value too short");
 	if (refs_le32(v + REFS_OBJ_FORMAT_OFF) != REFS_OBJ_FORMAT ||

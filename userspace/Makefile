@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 1.1.0
+VERSION ?= 1.2.0
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -29,11 +29,11 @@ CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
 	    $(CORE)/refs_obj.c $(CORE)/refs_volume.c $(CORE)/refs_record.c \
 	    $(CORE)/refs_upcase.c $(CORE)/refs_ns.c $(CORE)/refs_attr.c \
 	    $(CORE)/refs_stream.c $(CORE)/refs_reparse.c $(CORE)/refs_name.c \
-	    $(CORE)/refs_map.c $(CORE)/refs_compress.c
+	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_ea.c
 LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c
 TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_util_test.c $(CORE)/tests/refs_crc_test.c \
-	    $(CORE)/tests/refs_build.c $(CORE)/tests/refs_ref_test.c \
+	    $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_ref_test.c \
 	    $(CORE)/tests/refs_vbr_test.c $(CORE)/tests/refs_supb_test.c \
 	    $(CORE)/tests/refs_ckpt_test.c $(CORE)/tests/refs_overlay.c \
 	    $(CORE)/tests/refs_fixture_test.c $(CORE)/tests/refs_page_test.c \
@@ -43,6 +43,8 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_ns_test.c $(CORE)/tests/refs_attr_test.c \
 	    $(CORE)/tests/refs_stream_test.c $(CORE)/tests/refs_reparse_test.c \
 	    $(CORE)/tests/refs_name_test.c $(CORE)/tests/refs_map_test.c \
+	    $(CORE)/tests/refs_ea_test.c \
+	    $(CORE)/tests/refs_v1x_test.c \
 	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_lab_test.c
 
 LIB_OBJ  := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(LIB_SRC)))
@@ -102,14 +104,14 @@ $(B)/refs-fuse-asan: fuse/refs-fuse.c $(LIB_SRC) $(wildcard $(CORE)/*.h) \
 		$(LIB_SRC) $(FUSE_LIBS) -lpthread $(CODEC_LIBS)
 
 # kernel campaign helper (spec 010 T002): a fuzz_open input as a disk image
-$(B)/fuzz-image: tests/fuzz-image.c $(CORE)/tests/refs_build.c $(B)/librefs.a \
+$(B)/fuzz-image: tests/fuzz-image.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(B)/librefs.a \
 		$(wildcard $(CORE)/tests/*.h)
-	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tests/fuzz-image.c $(CORE)/tests/refs_build.c \
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tests/fuzz-image.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c \
 		$(B)/librefs.a $(CODEC_LIBS)
 # test helper: writes builder volumes to files for the tool tests
-$(B)/rb-write: tests/rb-write.c $(CORE)/tests/refs_build.c $(B)/librefs.a \
+$(B)/rb-write: tests/rb-write.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(B)/librefs.a \
 		$(wildcard $(CORE)/tests/*.h)
-	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tests/rb-write.c $(CORE)/tests/refs_build.c \
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tests/rb-write.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c \
 		$(B)/librefs.a $(CODEC_LIBS)
 
 $(B)/obj/%.o: %.c $(wildcard $(CORE)/*.h $(CORE)/tests/*.h) $(wildcard *.h) \
@@ -132,8 +134,8 @@ FUZZFLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_FUZZING -g -O1 -I$(CORE) -I. $(CODE
 	     -I../fuzz -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_TIME ?= 10
 FUZZERS := fuzz_dev fuzz_vbr fuzz_supb fuzz_ckpt fuzz_page fuzz_btree fuzz_open fuzz_ns fuzz_data \
-	   fuzz_part fuzz_compress
-FUZZ_EXTRA := $(CORE)/tests/refs_build.c $(CORE)/tests/refs_overlay.c
+	   fuzz_part fuzz_compress fuzz_ea
+FUZZ_EXTRA := $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_overlay.c
 
 $(B)/fuzz_%: ../fuzz/fuzz_%.c $(LIB_SRC) $(FUZZ_EXTRA) $(wildcard $(CORE)/*.h) \
 		$(wildcard $(CORE)/tests/*.h) ../fuzz/fuzz_common.h

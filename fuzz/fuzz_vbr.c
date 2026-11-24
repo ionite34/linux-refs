@@ -23,6 +23,26 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 			   size > sizeof(sec) && (data[sizeof(sec)] & 1), &v))
 		return 0;
 	/*
+	 * ReFS 1.x (spec 016 T001): 512-byte sectors, 64 KiB clusters, 16 KiB
+	 * metadata blocks counted in whole 4,096s inside the volume, no
+	 * containers, the volume inside the device rounded down to 64 MiB
+	 */
+	if (v.v1x) {
+		FUZZ_ASSERT(v.major == REFS_MAJOR_V1X &&
+			    (v.minor == REFS_MINOR_V11 ||
+			     v.minor == REFS_MINOR_V12));
+		FUZZ_ASSERT(v.sector_size == 512 && v.cluster_size == 65536);
+		FUZZ_ASSERT(v.page_size == REFS_V1X_BLOCK_SIZE &&
+			    !v.clusters_per_page && !v.clusters_per_container);
+		FUZZ_ASSERT(v.v1x_blocks &&
+			    v.v1x_blocks % REFS_V1X_BLOCKS_ROUND == 0 &&
+			    v.v1x_blocks * REFS_V1X_BLOCK_SIZE <=
+			    v.sectors * v.sector_size);
+		FUZZ_ASSERT(v.sectors * v.sector_size <=
+			    (dev & ~(REFS_V1X_LEN_ROUND - 1)));
+		return 0;
+	}
+	/*
 	 * what an accepted VBR guarantees: 512-byte sectors, or 4096-byte
 	 * sectors with one sector per cluster from 3.14 on (EXP-022; also an
 	 * unknown later minor accepted with force_version), or with 1 or 16

@@ -66,6 +66,8 @@ int refs_stream_open(struct refs_ns *ns, const struct refs_entry *e,
 		     enum refs_stream_kind kind, const u8 *name, u16 name_len,
 		     struct refs_stream **out);
 void refs_stream_close(struct refs_stream *s);
+int refs_stream_read_v1x_table(struct refs_volume *vol, u64 holder,
+			       const u8 *val, u32 vlen, void *buf, u32 len);
 void refs_stream_stat(const struct refs_stream *s,
 		      struct refs_stream_info *info);
 int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,

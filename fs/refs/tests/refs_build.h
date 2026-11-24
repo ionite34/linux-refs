@@ -135,6 +135,18 @@ u8 *rb_data_volume(const struct refs_bparams *bp);
 u32 rb_seed_record(u8 *out, const struct refs_bparams *bp, int kind,
 		   const u8 *vol);
 #define RB_SEED_KINDS	5
+
+/* An extended attribute for rb_ea_list() (spec 015) */
+struct rb_ea {
+	const char *name;
+	u8 flags;
+	const u8 *val;
+	u16 vlen;
+};
+
+#define RB_EA_INFO_LEN	20	/* 0xD0 value: header + 8 bytes */
+u32 rb_ea_list(const struct rb_ea *in, u32 n, u8 *list, u8 *info);
+u32 rb_seed_ea_record(u8 *out, const struct refs_bparams *bp, u32 parts);
 int rb_stream_table_ml(u8 *vol, const struct refs_bparams *bp, bool form34,
 		       const struct rb_ext *e, u32 n, const struct rb_sum *sum,
 		       u64 table_id, u64 first_lcn, u64 limit_lcn, u64 vdelta,
@@ -446,5 +458,21 @@ bool rb_ns_is_dir(u64 id);
 u32 rb_ns_entries(struct rb_nsent *out, const struct refs_bparams *bp,
 		  int fault);
 void rb_ns_record_info(const struct rb_nsent *e, struct refs_record *r);
+
+/* ReFS 1.x volumes (spec 016 T007, refs_build_v1x.c) */
+#define RB_V1X_BLOCKS	4096	/* 64 MiB: the smallest rounded count */
+enum rb_v1x_fault {
+	RB_V1X_OK,
+	RB_V1X_BAD_SUPB0,	/* primary superblock damaged: a backup */
+	RB_V1X_BAD_CKPT_NEW,	/* the newer checkpoint damaged: the older */
+	RB_V1X_BAD_OBJTAB,	/* object table page damaged: refused */
+	RB_V1X_BAD_DATA_CSUM,	/* a block of integrity.bin damaged: EIO */
+	RB_V1X_BAD_DIRPAGE,	/* the page of Docs damaged: Docs refused */
+	RB_V1X_UNCLEAN,		/* no checkpoint payload: reported */
+	RB_V1X_NFAULTS
+};
+
+u8 rb_v1x_data_byte(u64 block, u32 off);
+u8 *rb_v1x_volume(u8 minor, int fault, u64 *bytes);
 
 #endif /* REFS_TEST_BUILD_H */

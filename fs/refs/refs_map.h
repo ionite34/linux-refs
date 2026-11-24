@@ -12,6 +12,7 @@
 
 #define REFS_MAP_STREAM_DIR	".refs-streams"	/* clarification 1 */
 #define REFS_MAP_OWN		":"		/* clarification 2 */
+#define REFS_MAP_SNAPDIR	":snapshots"	/* spec 014 clar. 1 */
 #define REFS_MAP_NAME_MAX	255		/* a Linux name, in bytes */
 #define REFS_MAP_XATTR_MAX	65536		/* largest xattr value */
 #define REFS_MAP_XATTR_PREFIX	"user."		/* design goals clar. 2 */
@@ -50,6 +51,11 @@ int refs_map_streams_rec(struct refs_volume *vol, const struct refs_recval *rv,
 			 refs_map_fn fn, void *ctx);
 int refs_map_streams(struct refs_ns *ns, const struct refs_entry *e,
 		     refs_map_fn fn, void *ctx);
+int refs_map_snapshots_rec(struct refs_volume *vol,
+			   const struct refs_recval *rv, refs_map_fn fn,
+			   void *ctx);
+int refs_map_snapshots(struct refs_ns *ns, const struct refs_entry *e,
+		       refs_map_fn fn, void *ctx);
 int refs_map_has_streams(struct refs_ns *ns, const struct refs_entry *e,
 			 bool *has);
 int refs_map_xattr_name(const char *name, size_t len, char *out, size_t size);

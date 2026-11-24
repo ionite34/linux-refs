@@ -93,7 +93,58 @@ directory with its raw data in `system.refs_reparse`. Options:
 volume has a real top-level entry of that name), and `nocsum` (recovery:
 data checksums are not verified, damaged units read as stored; metadata
 is always checked; logged). `refs-extract --streams` writes the same
-layout. Stream snapshots are not shown.
+layout.
+
+A file with stream snapshots (ReFS 3.7 and later; Windows takes them with
+FSCTL_STREAMS_SNAPSHOT) has a folder `:snapshots` in its stream folder,
+`.refs-streams/<path>/:snapshots/<name>`, with one read-only file per
+snapshot: the file's data as it was when the snapshot was taken, with the
+file's times. Names are compared exactly (`Snap` and `snap` can be two
+snapshots of one file). `refs-extract --snapshots` writes the same layout;
+`refs-cat --snapshot NAME` reads one snapshot. With `streams=xattr` or
+`streams=none` there is no stream folder, so no snapshots either.
+
+## Extended attributes
+
+Extended attributes (EAs, on ReFS 3.8 and later: Windows Server 2025,
+Windows 11, volumes upgraded from older versions) show in both drivers as
+read-only xattrs `system.refs_ea.<NAME>`, with the name as Windows stores
+it (upper case; looking one up ignores case), for files and directories:
+
+```
+$ getfattr -d -m - /mnt/refs/notes.txt
+system.refs_ea.USER.TAG=0x...
+```
+
+Being `system.*` xattrs, `cp -a`, `rsync -X` and `tar --xattrs` do not copy
+them. `refs-extract --xattrs` writes them as `user.refs_ea.<NAME>` (a
+normal user can write `user.*` xattrs on the target; values above about
+4 KB need a target file system that takes them, such as XFS, btrfs up to
+about 16 KB, or tmpfs: ext4 and f2fs refuse them, and refs-extract
+reports each one it could not write), and `refs-ls -l`
+marks entries with EAs (`eas=N`; `--json` lists them, values in base64).
+
+WSL keeps the Linux owner, group and mode of files in EAs (`$LXUID`,
+`$LXGID`, `$LXMOD`). With the mount option `wsl` (both drivers) those
+take the place of `uid=`, `gid=` and the masks for the entries that have
+them; set-ID and sticky bits are not taken over, and the file type stays
+what ReFS stores. `refs-extract --wsl` does the same for the extracted
+copy (setting another owner needs root). Without `wsl` the EAs are only
+shown, never applied.
+
+A damaged set of EAs is refused for that entry's EAs only (logged); its
+data and the rest of the volume read as before.
+
+## ReFS 1.x volumes (Windows Server 2012 and 2012 R2)
+
+ReFS 1.1 and 1.2 volumes open, mount and copy like the others; nothing
+needs to be set. Windows only formats them with 64 KiB clusters. Server
+2016 and later keep a 1.2 volume at 1.2; a 1.1 volume they write to keeps
+version 1.1 and can then hold named streams. `refs-info` shows 16 KiB
+metadata blocks instead of containers. A 1.x volume that was not shut
+down cleanly (the machine lost power or the disk was pulled) is read as
+of its newest checkpoint with a warning: data that was flushed is there,
+but renames of its last few seconds can be missing.
 
 ## Images and partitions
 

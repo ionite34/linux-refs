@@ -3,14 +3,16 @@
  * refs_xattr.c - extended attributes of the kernel driver (spec 009 T007):
  * user.<stream> for named streams up to 64 KiB (FR-002), the Windows
  * attributes as ntfs3 offers them (FR-010, clarification 6: not listed)
- * and system.refs_reparse for reparse points other than links (FR-011).
- * Only the volume's own entries have them; all are read-only.
+ * and system.refs_reparse for reparse points other than links (FR-011);
+ * the extended attributes as system.refs_ea.<NAME> (spec 015 T003). Only
+ * the volume's own entries have them; all are read-only.
  */
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/xattr.h>
 
 #include "refs_fs.h"
+#include "refs_ea.h"
 #include "refs_reparse.h"
 
 /* Reparse data other than a link: shown raw */
@@ -64,6 +66,33 @@ static int refs_xattr_user_get(const struct xattr_handler *handler,
 	return len;
 }
 
+/* The value of the EA @ea_name (case-insensitive, F-FEAT-056) */
+static int refs_xattr_ea_get(struct refs_sb_info *sbi,
+			     struct refs_inode_info *ri, const char *ea_name,
+			     void *buffer, size_t size)
+{
+	const struct refs_ea *ea;
+	struct refs_ea_set set;
+	int ret;
+
+	mutex_lock(&sbi->lock);
+	ret = refs_ea_read(sbi->ns, &ri->e, &set);
+	if (!ret) {
+		ea = refs_ea_get(&set, (const u8 *)ea_name, strlen(ea_name));
+		if (!ea)
+			ret = -ENODATA;
+		else if (buffer && size < ea->val_len)
+			ret = -ERANGE;
+		else if (buffer)
+			memcpy(buffer, ea->val, ea->val_len);
+		if (!ret)
+			ret = ea->val_len;
+		refs_ea_free(&set);
+	}
+	mutex_unlock(&sbi->lock);
+	return ret == -EUCLEAN ? -EIO : ret;
+}
+
 static int refs_xattr_system_get(const struct xattr_handler *handler,
 				 struct dentry *unused, struct inode *inode,
 				 const char *name, void *buffer, size_t size)
@@ -78,6 +107,11 @@ static int refs_xattr_system_get(const struct xattr_handler *handler,
 
 	if (ri->kind != REFS_K_REAL)
 		return -ENODATA;
+	/* "refs_ea.<NAME>" (the handler took "system."), spec 015 T003 */
+	if (!strncmp(name, REFS_EA_XATTR_SYSTEM + XATTR_SYSTEM_PREFIX_LEN,
+		     sizeof(REFS_EA_XATTR_SYSTEM) - 1 - XATTR_SYSTEM_PREFIX_LEN))
+		return refs_xattr_ea_get(sbi, ri, name + sizeof(REFS_EA_XATTR_SYSTEM) -
+					 1 - XATTR_SYSTEM_PREFIX_LEN, buffer, size);
 	if (!strcmp(name, "refs_reparse")) {
 		if (!refs_has_raw_reparse(ri))
 			return -ENODATA;
@@ -159,10 +193,29 @@ static int refs_xlist_stream(void *ctx, const struct refs_map_stream *ms)
 	return refs_xlist_add(ctx, xn);
 }
 
+/* system.refs_ea.<NAME> for every EA; damaged EAs leave the others listed */
+static int refs_xlist_eas(struct refs_sb_info *sbi, struct refs_inode_info *ri,
+			  struct refs_xlist *x)
+{
+	char xn[REFS_EA_XATTR_NAME_MAX + 1];
+	struct refs_ea_set set;
+	int ret = 0;
+	u32 i;
+
+	if (refs_ea_read(sbi->ns, &ri->e, &set))
+		return 0;	/* logged; the EAs alone are refused */
+	for (i = 0; !ret && i < set.n; i++)
+		if (refs_ea_xattr_name(&set.e[i], REFS_EA_XATTR_SYSTEM, xn,
+				       sizeof(xn)) > 0)
+			ret = refs_xlist_add(x, xn);
+	refs_ea_free(&set);
+	return ret;
+}
+
 /**
- * refs_listxattr() - user.<stream> for streams up to 64 KiB, and
- *	system.refs_reparse where present; the attribute xattrs are not
- *	listed (as ntfs3)
+ * refs_listxattr() - user.<stream> for streams up to 64 KiB,
+ *	system.refs_reparse where present and system.refs_ea.<NAME> for the
+ *	EAs; the attribute xattrs are not listed (as ntfs3)
  * @dentry: the entry
  * @buf: the names, or NULL for the size
  * @size: room in @buf
@@ -185,6 +238,8 @@ ssize_t refs_listxattr(struct dentry *dentry, char *buf, size_t size)
 		if (ret == REFS_ITER_STOP)
 			ret = 0;
 	}
+	if (!ret)
+		ret = refs_xlist_eas(sbi, ri, &x);
 	mutex_unlock(&sbi->lock);
 	if (!ret && refs_has_raw_reparse(ri))
 		ret = refs_xlist_add(&x, XATTR_SYSTEM_PREFIX "refs_reparse");

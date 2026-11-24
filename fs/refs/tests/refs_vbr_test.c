@@ -301,6 +301,87 @@ static void vbr_cont_size_31(struct kunit *test)
 	}
 }
 
+#define V1X_MIB		1048576ULL
+#define V1X_PART	(2016 * V1X_MIB)	/* as the lab partitions */
+
+/* A 1.x VBR as Server 2012 R2 writes it (F-V1X-002): 1,984 MiB, 64 KiB */
+static void v1x_vbr(u8 *s, u8 minor, u32 spc, u64 bytes, u32 flags)
+{
+	memset(s, 0, REFS_VBR_SECTOR_SIZE);
+	memcpy(s + REFS_VBR_FSNAME_OFF, REFS_VBR_FSNAME, REFS_VBR_FSNAME_LEN);
+	memcpy(s + REFS_VBR_SIG_OFF, REFS_VBR_SIG, REFS_SIG_LEN);
+	rb_put16(s + REFS_VBR_LEN_OFF, REFS_VBR_SECTOR_SIZE);
+	rb_put64(s + REFS_VBR_SECTORS_OFF, bytes / 512);
+	rb_put32(s + REFS_VBR_SECTOR_SIZE_OFF, 512);
+	rb_put32(s + REFS_VBR_SECT_PER_CLUS_OFF, spc);
+	s[REFS_VBR_MAJOR_OFF] = 1;
+	s[REFS_VBR_MINOR_OFF] = minor;
+	rb_put32(s + REFS_VBR_FLAGS_OFF, flags);
+	rb_put64(s + REFS_VBR_SERIAL_OFF, 0x1122334455667788ULL);
+	rb_vbr_fix_csum(s);
+}
+
+/* ReFS 1.1 and 1.2 (spec 016 T001; F-V1X-002, F-V1X-003, F-V1X-025,
+ * F-V1X-029, F-V1X-030, F-V1X-040)
+ */
+static void vbr_v1x(struct kunit *test)
+{
+	const u64 vol = 1984 * V1X_MIB;
+	u8 s[REFS_VBR_SECTOR_SIZE];
+	struct refs_vbr v;
+	int f;
+
+	/* 1.2: flags 0x0A, container size 0, 16 KiB blocks */
+	v1x_vbr(s, 2, 128, vol, 0x0A);
+	KUNIT_ASSERT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, false, &v),
+			0);
+	KUNIT_EXPECT_TRUE(test, v.v1x);
+	KUNIT_EXPECT_EQ(test, v.major, 1);
+	KUNIT_EXPECT_EQ(test, v.minor, 2);
+	KUNIT_EXPECT_EQ(test, v.cluster_size, 65536);
+	KUNIT_EXPECT_EQ(test, v.page_size, 16384);
+	KUNIT_EXPECT_EQ(test, v.clusters_per_page, 0);
+	KUNIT_EXPECT_EQ(test, v.clusters_per_container, 0);
+	KUNIT_EXPECT_EQ(test, v.clusters, vol / 65536);
+	KUNIT_EXPECT_EQ(test, v.v1x_blocks, vol / 16384);
+	/* the flags of 1.1 and of 1.1 written by newer Windows (F-V1X-040) */
+	for (f = 0; f < 2; f++) {
+		v1x_vbr(s, 2, 128, vol, f ? 0x06 : 0x00);
+		KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART,
+						     false, &v), 0);
+	}
+	/* 1.1: read as 1.2 (Q-017 answered, F-V1X-027; T014 lifted the hold) */
+	v1x_vbr(s, 1, 128, vol, 0x00);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, false, &v),
+			0);
+	KUNIT_EXPECT_TRUE(test, v.v1x);
+	KUNIT_EXPECT_EQ(test, v.minor, 1);
+	/* 1.0 and 1.3 refused, also forced */
+	v1x_vbr(s, 0, 128, vol, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, true, &v),
+			-EOPNOTSUPP);
+	v1x_vbr(s, 3, 128, vol, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, true, &v),
+			-EOPNOTSUPP);
+	/* 4 KiB clusters: never formatted (F-V1X-003), refused */
+	v1x_vbr(s, 2, 8, vol, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, false, &v),
+			-EOPNOTSUPP);
+	/* longer than the partition rounded down to 64 MiB (F-V1X-029) */
+	v1x_vbr(s, 2, 128, vol, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), vol + 63 * V1X_MIB,
+					     false, &v), 0);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), vol - 1, false, &v),
+			-REFS_EFSCORRUPTED);
+	/* fewer than 4,096 blocks: no block count (F-V1X-030) */
+	v1x_vbr(s, 2, 128, 32 * V1X_MIB, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, false, &v),
+			-REFS_EFSCORRUPTED);
+	v1x_vbr(s, 2, 128, 0, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, false, &v),
+			-REFS_EFSCORRUPTED);
+}
+
 static struct kunit_case refs_vbr_test_cases[] = {
 	KUNIT_CASE(vbr_valid_layouts),
 	KUNIT_CASE(vbr_not_refs),
@@ -309,6 +390,7 @@ static struct kunit_case refs_vbr_test_cases[] = {
 	KUNIT_CASE(vbr_sizes),
 	KUNIT_CASE(vbr_cont_size_31),
 	KUNIT_CASE(vbr_read_cluster_bounds),
+	KUNIT_CASE(vbr_v1x),
 	{}
 };
 

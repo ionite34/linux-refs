@@ -29,6 +29,7 @@
 #include "refs_le.h"
 #include "refs_map.h"
 #include "refs_ns.h"
+#include "refs_ea.h"
 #include "refs_reparse.h"
 #include "refs_stream.h"
 #include "refs_tool.h"
@@ -45,9 +46,11 @@
  * Node kinds: the volume's own entries, and the stream folder of spec 009
  * (clarifications 1, 2, 5): the mirror of a directory, the folder of one
  * entry's streams (a file's folder, or a directory's ":" folder), and a
- * stream file
+ * stream file; for files with stream snapshots (spec 014) the ":snapshots"
+ * folder in the stream folder and one file per snapshot
  */
-enum node_kind { NK_REAL, NK_MIRROR, NK_SLIST, NK_SFILE };
+enum node_kind { NK_REAL, NK_MIRROR, NK_SLIST, NK_SFILE, NK_SNAPLIST,
+		 NK_SNAPFILE };
 
 /* One inode: a file or directory of the volume, or of the stream folder */
 struct node {
@@ -55,15 +58,17 @@ struct node {
 	u8 kind;		/* enum node_kind */
 	u64 dir_id;		/* the file ID (F-NS-019); of the owner when */
 	u64 file_number;	/* the node is virtual */
-	u8 *sname;		/* NK_SFILE: the stream name as stored */
+	u8 *sname;		/* NK_SFILE, NK_SNAPFILE: the name as stored */
 	u16 slen;		/* its length in code units */
-	u64 ssize;		/* NK_SFILE: the stream's size */
+	u64 ssize;		/* NK_SFILE, NK_SNAPFILE: the size */
 	u32 h;			/* its by_id chain */
 	u32 level;		/* path components below the root */
 	fuse_ino_t parent;	/* the first parent it was found in */
 	u64 nlookup;		/* the kernel's lookup count */
 	u32 open;		/* open directory and file handles */
 	u32 link_len;		/* symlinks: the target's length in bytes */
+	int wsl_read;		/* -o wsl: @wsl filled (spec 015 T004) */
+	struct refs_ea_wsl wsl;	/* WSL's owner, group and mode */
 	struct refs_entry e;	/* the entry, name copied */
 	u8 name16[2 * REFS_NS_NAME_MAX];
 	struct node *next_id;	/* hash chains */
@@ -76,6 +81,7 @@ struct options {
 	int have_fmask, have_dmask;
 	int force_version;
 	int nocsum;
+	int wsl;
 	unsigned int cache_mb;
 	int have_cache_mb;
 	char *streams;
@@ -246,6 +252,7 @@ static bool is_link(const struct node *n)
 static bool is_dir(const struct node *n)
 {
 	return n->kind == NK_MIRROR || n->kind == NK_SLIST ||
+	       n->kind == NK_SNAPLIST ||
 	       (n->kind == NK_REAL && n->e.is_dir && !is_link(n));
 }
 
@@ -258,8 +265,33 @@ static void ft_ts(u64 ft, struct timespec *ts)
 	ts->tv_nsec = (t - s * 10000000) * 100;
 }
 
+/*
+ * -o wsl (spec 015 T004, decision 2): the owner, group and permission bits
+ * WSL keeps in $LXUID, $LXGID and $LXMOD, read once per node; the file
+ * type stays ReFS's, set-ID and sticky bits are not taken over, damaged
+ * EAs (logged) leave the options' values
+ */
+static void node_wsl(struct node *n, struct stat *st)
+{
+	struct refs_ea_set set;
+
+	if (!n->wsl_read) {
+		n->wsl_read = 1;
+		if (!refs_ea_read(fs.ns, &n->e, &set)) {
+			refs_ea_wsl(&set, &n->wsl);
+			refs_ea_free(&set);
+		}
+	}
+	if (n->wsl.have & REFS_WSL_UID)
+		st->st_uid = n->wsl.uid;
+	if (n->wsl.have & REFS_WSL_GID)
+		st->st_gid = n->wsl.gid;
+	if (n->wsl.have & REFS_WSL_MODE)
+		st->st_mode = (st->st_mode & S_IFMT) | (n->wsl.mode & 0777);
+}
+
 /* stat of a node (FR-012); owner and modes from the options (FR-002) */
-static void node_stat(const struct node *n, struct stat *st)
+static void node_stat(struct node *n, struct stat *st)
 {
 	const struct refs_record *r = &n->e.rec;
 
@@ -268,7 +300,8 @@ static void node_stat(const struct node *n, struct stat *st)
 	st->st_uid = fs.o.uid;
 	st->st_gid = fs.o.gid;
 	st->st_blksize = fs.cluster_size;
-	if (n->kind == NK_SFILE) {	/* times of the owner (spec 009) */
+	/* stream and snapshot files: times of the owner (spec 009, 014) */
+	if (n->kind == NK_SFILE || n->kind == NK_SNAPFILE) {
 		st->st_mode = S_IFREG | (0666 & ~fs.o.fmask);
 		st->st_nlink = 1;
 		st->st_size = n->ssize;
@@ -289,6 +322,8 @@ static void node_stat(const struct node *n, struct stat *st)
 		st->st_size = r->size;
 		st->st_blocks = r->alloc_size / 512;
 	}
+	if (fs.o.wsl && n->kind == NK_REAL && !is_link(n))
+		node_wsl(n, st);
 	ft_ts(r->t.access, &st->st_atim);
 	ft_ts(r->t.write, &st->st_mtim);
 	ft_ts(r->t.change, &st->st_ctim);
@@ -327,6 +362,23 @@ static bool has_streams(const struct refs_entry *e)
 	return !refs_map_has_streams(fs.ns, e, &has) && has;
 }
 
+static int found_snap(void *ctx, const struct refs_map_stream *ms)
+{
+	(void)ms;
+	*(bool *)ctx = true;
+	return REFS_ITER_STOP;
+}
+
+/* Does a file have a snapshot Linux shows (spec 014)? An error: none */
+static bool has_snapshots(const struct refs_entry *e)
+{
+	bool has = false;
+
+	if (e->is_dir)
+		return false;
+	return !refs_map_snapshots(fs.ns, e, found_snap, &has) && has;
+}
+
 struct sfind {
 	const char *name;
 	size_t len;
@@ -350,16 +402,20 @@ static int sfind_one(void *ctx, const struct refs_map_stream *ms)
 	return REFS_ITER_STOP;
 }
 
-/* The stream of @e that Linux shows as @name: 0, -ENOENT or an error */
+/*
+ * The stream (or with @snap the snapshot) of @e that Linux shows as @name:
+ * 0, -ENOENT or an error
+ */
 static int find_stream(const struct refs_entry *e, const char *name,
-		       struct sfind *f)
+		       bool snap, struct sfind *f)
 {
 	int ret;
 
 	f->name = name;
 	f->len = strlen(name);
 	f->found = false;
-	ret = refs_map_streams(fs.ns, e, sfind_one, f);
+	ret = snap ? refs_map_snapshots(fs.ns, e, sfind_one, f) :
+		     refs_map_streams(fs.ns, e, sfind_one, f);
 	if (ret == REFS_ITER_STOP)
 		ret = 0;
 	return ret ? ret : f->found ? 0 : -ENOENT;
@@ -400,15 +456,26 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 		ret = p ? ENOTDIR : ENOENT;
 		goto err;
 	}
-	if (p->kind == NK_SLIST) {		/* a stream of the owner */
+	/* a stream of the owner, its ":snapshots" folder, a snapshot */
+	if (p->kind == NK_SLIST || p->kind == NK_SNAPLIST) {
 		static struct sfind f;
+		bool snap = p->kind == NK_SNAPLIST;
 
-		ret = find_stream(&p->e, name, &f);
+		if (!snap && !strcmp(name, REFS_MAP_SNAPDIR)) {
+			if (!has_snapshots(&p->e)) {
+				ret = ENOENT;
+				goto err;
+			}
+			n = node_get_kind(NK_SNAPLIST, &p->e, p, NULL, 0, 0);
+			goto found;
+		}
+		ret = find_stream(&p->e, name, snap, &f);
 		if (ret) {
 			ret = fuse_err(ret);
 			goto err;
 		}
-		n = node_get_kind(NK_SFILE, &p->e, p, f.name16, f.units, f.size);
+		n = node_get_kind(snap ? NK_SNAPFILE : NK_SFILE, &p->e, p,
+				  f.name16, f.units, f.size);
 		goto found;
 	}
 	if (p->kind == NK_MIRROR && !strcmp(name, REFS_MAP_OWN)) {
@@ -562,7 +629,7 @@ struct dent {
 	struct refs_entry e;		/* the entry, or the owner (virtual) */
 	u8 name16[2 * REFS_NS_NAME_MAX];
 	char name[NAME_BYTES];
-	u8 sname16[2 * REFS_NS_NAME_MAX];	/* NK_SFILE: stream name */
+	u8 sname16[2 * REFS_NS_NAME_MAX];	/* NK_SFILE, NK_SNAPFILE */
 	u16 slen;
 	u64 ssize;
 };
@@ -650,7 +717,7 @@ struct scoll {
 	const struct refs_entry *owner;
 };
 
-/* One stream of the owner as a file of its folder */
+/* One stream or snapshot of the owner as a file of its folder */
 static int collect_stream(void *ctx, const struct refs_map_stream *ms)
 {
 	struct scoll *sc = ctx;
@@ -658,7 +725,8 @@ static int collect_stream(void *ctx, const struct refs_map_stream *ms)
 
 	if (ms->se->name_len > REFS_NS_NAME_MAX || ms->len >= NAME_BYTES)
 		return 0;
-	d = dent_virtual(sc->l, NK_SFILE, sc->owner, ms->name, ms->len);
+	d = dent_virtual(sc->l, ms->se->snapshot ? NK_SNAPFILE : NK_SFILE,
+			 sc->owner, ms->name, ms->len);
 	if (!d)
 		return -ENOMEM;
 	memcpy(d->sname16, ms->se->name, 2U * ms->se->name_len);
@@ -717,8 +785,17 @@ static int list_node(struct node *n, struct dirlist *l)
 	switch (n->kind) {
 	case NK_MIRROR:
 		return mirror_list(n, l);
-	case NK_SLIST:
+	case NK_SLIST:		/* the streams, then ":snapshots" (spec 014) */
 		ret = refs_map_streams(fs.ns, &n->e, collect_stream, &sc);
+		if (ret == REFS_ITER_STOP)
+			ret = 0;
+		if (!ret && has_snapshots(&n->e) &&
+		    !dent_virtual(l, NK_SNAPLIST, &n->e, REFS_MAP_SNAPDIR,
+				  strlen(REFS_MAP_SNAPDIR)))
+			ret = -ENOMEM;
+		return ret;
+	case NK_SNAPLIST:
+		ret = refs_map_snapshots(fs.ns, &n->e, collect_stream, &sc);
 		return ret == REFS_ITER_STOP ? 0 : ret;
 	default:
 		ret = refs_ns_list(fs.ns, n->dir_id, REFS_NS_INFO, collect, l);
@@ -963,6 +1040,9 @@ static void op_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 		ret = -ENOENT;
 	else if (n->kind == NK_SFILE)	/* a named stream (spec 009) */
 		ret = refs_stream_open(fs.ns, &n->e, REFS_S_NAMED, n->sname,
+				       n->slen, &h->s);
+	else if (n->kind == NK_SNAPFILE)	/* a snapshot (spec 014) */
+		ret = refs_stream_open(fs.ns, &n->e, REFS_S_SNAPSHOT, n->sname,
 				       n->slen, &h->s);
 	else if (n->kind != NK_REAL || n->e.is_dir)
 		ret = -EISDIR;
@@ -1225,6 +1305,28 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 		ret = -ENODATA;
 	} else if (a >= 0) {
 		len = refs_map_attrib(n->e.rec.attributes, a, small);
+	} else if (!strncmp(name, REFS_EA_XATTR_SYSTEM,
+			    sizeof(REFS_EA_XATTR_SYSTEM) - 1)) {
+		/* an EA (spec 015 T003), case-insensitive (F-FEAT-056) */
+		const char *ean = name + sizeof(REFS_EA_XATTR_SYSTEM) - 1;
+		const struct refs_ea *ea;
+		struct refs_ea_set set;
+
+		ret = refs_ea_read(fs.ns, &n->e, &set);
+		if (!ret) {
+			ea = refs_ea_get(&set, (const u8 *)ean, strlen(ean));
+			ret = ea ? 0 : -ENODATA;
+			if (ea) {
+				val = malloc(ea->val_len ? ea->val_len : 1);
+				ret = val ? 0 : -ENOMEM;
+				if (val) {
+					memcpy(val, ea->val, ea->val_len);
+					len = ea->val_len;
+				}
+			}
+			refs_ea_free(&set);
+		}
+		v = val;
 	} else if (!strcmp(name, REFS_MAP_REPARSE_XATTR)) {
 		struct refs_reparse rp;
 
@@ -1244,7 +1346,7 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 			    sizeof(REFS_MAP_XATTR_PREFIX) - 1) &&
 		   fs.mode != REFS_MAP_NONE) {
 		ret = find_stream(&n->e, name + sizeof(REFS_MAP_XATTR_PREFIX) - 1,
-				  &f);
+				  false, &f);
 		if (ret == -ENOENT || (!ret && f.size > REFS_MAP_XATTR_MAX))
 			ret = -ENODATA;	/* larger streams: only in the folder */
 		if (!ret)
@@ -1299,8 +1401,27 @@ static int xlist_stream(void *ctx, const struct refs_map_stream *ms)
 	return xlist_add(ctx, xn);
 }
 
-/* user.<stream> for streams up to 64 KiB, system.refs_reparse; like
- * ntfs3, the attribute xattrs are not listed (clarification 6)
+/* system.refs_ea.<NAME> for every EA; damaged EAs leave the others listed */
+static int xlist_eas(const struct node *n, struct xlist *x)
+{
+	char xn[REFS_EA_XATTR_NAME_MAX + 1];
+	struct refs_ea_set set;
+	int ret = 0;
+	u32 i;
+
+	if (refs_ea_read(fs.ns, &n->e, &set))
+		return 0;	/* logged; the EAs alone are refused */
+	for (i = 0; !ret && i < set.n; i++)
+		if (refs_ea_xattr_name(&set.e[i], REFS_EA_XATTR_SYSTEM, xn,
+				       sizeof(xn)) > 0)
+			ret = xlist_add(x, xn);
+	refs_ea_free(&set);
+	return ret;
+}
+
+/* user.<stream> for streams up to 64 KiB, system.refs_reparse, the EAs as
+ * system.refs_ea.<NAME>; like ntfs3, the attribute xattrs are not listed
+ * (clarification 6)
  */
 static void op_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size)
 {
@@ -1316,6 +1437,8 @@ static void op_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size)
 		ret = refs_map_streams(fs.ns, &n->e, xlist_stream, &x);
 	if (!ret && n && has_raw_reparse(n))
 		ret = xlist_add(&x, REFS_MAP_REPARSE_XATTR);
+	if (!ret && n && n->kind == NK_REAL)
+		ret = xlist_eas(n, &x);
 	pthread_mutex_unlock(&fs.lock);
 	if (ret)
 		fuse_reply_err(req, fuse_err(ret));
@@ -1380,6 +1503,7 @@ static const struct fuse_opt opt_spec[] = {
 	OPT("dmask=", have_dmask),
 	OPT("force_version", force_version),
 	OPT("nocsum", nocsum),
+	OPT("wsl", wsl),
 	OPT("cache_mb=%u", cache_mb),
 	OPT("cache_mb=", have_cache_mb),
 	OPT("streams=%s", streams),
@@ -1414,6 +1538,7 @@ static const char help[] =
 	"                       .refs-streams and user.* xattrs), xattr, none\n"
 	"  -o streamdir=NAME    the stream folder's name\n"
 	"  -o nocsum            do not verify data checksums (recovery; logged)\n"
+	"  -o wsl               owner, group and permissions from WSL's metadata\n"
 	"  -o cache_mb=N        cache of verified metadata pages, in MiB\n"
 	"                       (default 64; 0 turns it off)\n"
 

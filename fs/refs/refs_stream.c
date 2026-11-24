@@ -51,6 +51,8 @@
 #define EXT_SIZE		0x18
 #define EXT_F_WRITTEN		0x10	/* F-REC-064, F-REC-085 */
 #define EXT_F_HOLE		0x20	/* F-REC-070 */
+#define EXT_F_TOMB		0x08	/* tombstone, F-FEAT-061 */
+#define EXT_F_NODATA		(EXT_F_HOLE | EXT_F_TOMB)
 #define EXT_F_CSUM		0x180	/* F-FEAT-003 */
 #define UNIT_4K			4096	/* F-FEAT-006 */
 #define UNIT_64K		16384	/* F-FEAT-007 */
@@ -100,6 +102,7 @@ struct refs_stream {
 	u32 dsize;		/* digest size */
 	u8 *dbuf;		/* digests of the extent being read */
 	u8 *ubuf;		/* one checksum unit */
+	bool v1x;		/* ReFS 1.x: @cs is the 16 KiB block (spec 016) */
 };
 
 static int st_bad(const struct refs_stream *s, const char *what)
@@ -270,6 +273,11 @@ static void layer_tree(const struct refs_stream *s, const struct refs_layer *l,
 	t->table_id = s->holder;
 	t->cmp = refs_cmp_extent_key;
 	t->compact = true;
+	/* 1.x: plain rows, real block numbers (F-V1X-004, F-V1X-016) */
+	if (s->v1x) {
+		t->cmap = NULL;
+		t->compact = false;
+	}
 }
 
 /* Summary of a stream table in the form the record schema gives */
@@ -279,9 +287,20 @@ static int read_summary(struct refs_stream *s, const struct refs_layer *l,
 	struct refs_iroot ir;
 	const u8 *a = l->val + SUM_AREA;
 
-	if (refs_iroot_parse(l->val, l->len, &ir))
+	if (refs_iroot_parse_ex(l->val, l->len, s->v1x, &ir))
 		return st_bad(s, "stream table index root");
-	if (ir.schema != REFS_SCHEMA_STREAM_1A0 &&
+	if (s->v1x) {
+		u16 integ = refs_le16(l->val + REFS_V1X_IROOT_INTEGRITY_OFF);
+
+		/* schema 0x120, 3.4 summary (F-V1X-014, F-V1X-016) */
+		if (ir.schema != REFS_SCHEMA_STREAM_120)
+			return st_unsup(s, "stream table schema");
+		/* checksums from the index root, not the rows (F-V1X-020) */
+		if (integ != 0 && integ != REFS_V1X_INTEGRITY_CRC64)
+			return st_unsup(s, "integrity type");
+		if (integ)
+			s->checksummed = true;
+	} else if (ir.schema != REFS_SCHEMA_STREAM_1A0 &&
 	    ir.schema != REFS_SCHEMA_STREAM_200 &&
 	    ir.schema != REFS_SCHEMA_STREAM_120)	/* F-REC-007 */
 		return st_unsup(s, "stream table schema");
@@ -310,6 +329,46 @@ static int read_summary(struct refs_stream *s, const struct refs_layer *l,
 		return st_bad(s, "summary flags without bit 0x1");
 	if (*flags & ~(SUM_FLAG_ONE | SUM_FLAG_SPARSE))
 		return st_unsup(s, "summary flags");
+	return 0;
+}
+
+/*
+ * A 1.x extent row (F-V1X-016, F-V1X-020, F-V1X-038): a plain row whose
+ * 16-byte key is the value's VCN and count; first VCN, count and first
+ * block in 16 KiB blocks, real; row flags are never used, every row maps
+ * data; when the stream checksums, one CRC-64 per block follows at +0x20.
+ * Given in the 3.x form: flags 0x50 (0x1D0 with checksums), @len 0x18
+ * plus the checksums' length.
+ */
+static int get_ext_v1x(const struct refs_stream *s,
+		       const struct refs_row *row, struct refs_ext *e)
+{
+	const u8 *v = row->val;
+	u64 count;
+	u32 dlen;
+
+	if (row->val_len < REFS_V1X_EXT_SIZE ||
+	    row->key_len != REFS_V1X_EXT_KEY_LEN ||
+	    memcmp(row->key, v, REFS_V1X_EXT_KEY_LEN))
+		return -REFS_EFSCORRUPTED;
+	e->vcn = refs_le64(v + REFS_V1X_EXT_VCN);
+	count = refs_le64(v + REFS_V1X_EXT_COUNT);
+	e->lcn = refs_le64(v + REFS_V1X_EXT_BLOCK);
+	dlen = refs_le32(v + REFS_V1X_EXT_CSUM_LEN);
+	if (count > U32_MAX)
+		return -REFS_EFSCORRUPTED;
+	e->count = count;
+	e->flags = 0x50;
+	e->len = EXT_SIZE;
+	if (s->checksummed) {
+		if (v[REFS_V1X_EXT_CSUM_TYPE] != REFS_CSUM_CRC64 ||
+		    dlen != 8ULL * count ||
+		    row->val_len != REFS_V1X_EXT_SIZE + (u64)dlen ||
+		    EXT_SIZE + (u64)dlen > U16_MAX)
+			return -REFS_EFSCORRUPTED;
+		e->flags |= EXT_F_CSUM;
+		e->len = EXT_SIZE + dlen;
+	}
 	return 0;
 }
 
@@ -343,6 +402,11 @@ static int check_ext(void *ctx, const struct refs_row *row)
 	u32 ci;
 	int ret;
 
+	if (s->v1x) {
+		if (get_ext_v1x(s, row, &e))
+			return st_bad(s, "1.x extent row");
+		goto range;
+	}
 	if (!(row->flags & REFS_ROW_FLAG_COMPACT))
 		return st_bad(s, "extent row not in the compact form");
 	get_ext(row, &e);
@@ -350,6 +414,9 @@ static int check_ext(void *ctx, const struct refs_row *row)
 	case 0x40:		/* unwritten (F-REC-085) */
 	case 0x50:		/* data */
 	case 0x60:		/* 3.14 hole marker (F-REC-070) */
+	case 0x48:		/* tombstones: 3.14, 3.7 (F-FEAT-061) */
+	case 0x58:
+	case 0x450:		/* weak copy, read as 0x50 (F-FEAT-061) */
 		if (e.len != EXT_SIZE)
 			return st_bad(s, "extent row length");
 		break;
@@ -369,6 +436,7 @@ static int check_ext(void *ctx, const struct refs_row *row)
 				     (unsigned long long)s->holder, e.flags);
 		return -EOPNOTSUPP;
 	}
+range:
 	if (!e.count || e.vcn > U64_MAX - e.count ||
 	    e.vcn + e.count > U64_MAX / s->cs)
 		return st_bad(s, "extent range");
@@ -376,8 +444,17 @@ static int check_ext(void *ctx, const struct refs_row *row)
 		return st_bad(s, "extents overlap or out of order");
 	c->any = true;
 	c->next_vcn = e.vcn + e.count;
-	if (!(e.flags & EXT_F_WRITTEN))
-		return 0;	/* never read: no translation (F-REC-085) */
+	/* never read: no translation (F-REC-085; a tombstone's LCN field
+	 * holds a VCN on 3.14 and another layer's clusters on 3.7)
+	 */
+	if (!(e.flags & EXT_F_WRITTEN) || (e.flags & EXT_F_NODATA))
+		return 0;
+	/* 1.x: real blocks inside the volume, no translation (F-V1X-004) */
+	if (s->v1x)
+		return e.lcn > U64_MAX - e.count ||
+		       e.lcn + e.count > s->vol->vbr.sectors *
+					 s->vol->vbr.sector_size / s->cs ?
+		       st_bad(s, "extent outside the volume") : 0;
 	if (e.lcn > U64_MAX - e.count)
 		return st_bad(s, "extent LCN range");
 	ret = refs_vlcn_map(&s->vol->cmap, e.lcn, e.count, &first, &got, &ci);
@@ -389,13 +466,29 @@ static int check_ext(void *ctx, const struct refs_row *row)
 	return ret == REFS_XLAT_COMPRESSED ? refs_cz_check(s->vol, ci) : 0;
 }
 
-/* Sizes against the standard information (FR-024, F-REC-084, F-REC-086) */
+/*
+ * Sizes against the standard information (FR-024, F-REC-084, F-REC-086,
+ * F-FEAT-064)
+ */
 static int check_sizes(struct refs_stream *s, const struct refs_record *r)
 {
 	if (s->size != r->size)
 		return st_bad(s, "size differs from the standard information");
-	if (r->alloc_size != (s->sparse ? s->bytes : s->alloc))
+	/*
+	 * A snapshot leaves the standard information's allocated size as it
+	 * was before the latest snapshot (F-FEAT-064): with more than one
+	 * layer it matches no summary and is not checked
+	 */
+	/* 1.x: the standard information's value serves listings only (F-V1X-037) */
+	if (s->nlay <= 1 && !s->v1x &&
+	    r->alloc_size != (s->sparse ? s->bytes : s->alloc))
 		return st_bad(s, "allocated size differs from the standard information");
+	/*
+	 * 1.x: a valid data length below the size occurs, and the bytes
+	 * after it read as zeros (F-V1X-037; refs_stream_read())
+	 */
+	if (s->v1x && s->vdl <= s->size)
+		return 0;
 	if (s->vdl != s->size)
 		return st_unsup(s, "valid data length below the size");
 	return 0;
@@ -628,12 +721,21 @@ int refs_stream_open_rec(struct refs_volume *vol,
 	s->holder = rv->holder;
 	s->cs = vol->vbr.cluster_size;
 	/*
+	 * 1.x: extents in 16 KiB blocks, one CRC-64 per block whatever the
+	 * cluster size (F-V1X-016, F-V1X-020, F-V1X-038)
+	 */
+	s->v1x = vol->vbr.v1x;
+	if (s->v1x) {
+		s->cs = REFS_V1X_BLOCK_SIZE;
+		s->unit = REFS_V1X_BLOCK_SIZE;
+		s->dsize = 8;
+	/*
 	 * Data checksums are verified for type 2 only: CRC-32C per 4 KiB on
 	 * 4 KiB clusters, CRC-64 per 16 KiB on 64 KiB clusters (F-FEAT-005
 	 * to F-FEAT-007, F-FEAT-031); other types refuse checksummed files
 	 */
-	if (vol->vbr.csum_type == REFS_CSUM_TYPE_DEFAULT &&
-	    (s->cs == 4096 || s->cs == 65536)) {
+	} else if (vol->vbr.csum_type == REFS_CSUM_TYPE_DEFAULT &&
+		   (s->cs == 4096 || s->cs == 65536)) {
 		s->unit = s->cs == 4096 ? UNIT_4K : UNIT_64K;
 		s->dsize = s->cs == 4096 ? 4 : 8;
 	}
@@ -721,12 +823,22 @@ struct ext_ctx {
 	struct refs_ext e;
 	bool found;
 	u8 *dig;	/* when set, the row's digests are copied here */
+	const struct refs_stream *s;
 };
 
 static int take_ext(void *ctx, const struct refs_row *row)
 {
 	struct ext_ctx *x = ctx;
 
+	if (x->s && x->s->v1x) {		/* checked at open */
+		if (get_ext_v1x(x->s, row, &x->e))
+			return -REFS_EFSCORRUPTED;
+		if (x->dig && (x->e.flags & EXT_F_CSUM))
+			memcpy(x->dig, row->val + REFS_V1X_EXT_SIZE,
+			       x->e.len - EXT_SIZE);
+		x->found = true;
+		return REFS_ITER_STOP;
+	}
 	if (!(row->flags & REFS_ROW_FLAG_COMPACT))
 		return -REFS_EFSCORRUPTED;
 	get_ext(row, &x->e);
@@ -751,10 +863,12 @@ struct run {
 };
 
 /*
- * Each layer of the chain in turn (F-FEAT-014): the first layer whose
- * extent covers @vcn supplies it; a layer that does not cover it limits
- * the run to where that layer maps next. Hole markers map nothing
- * (F-REC-070); unwritten extents give zeros (F-REC-085).
+ * Each layer of the chain in turn (F-FEAT-014): the first layer with an
+ * extent row covering @vcn decides, whatever the row's flags, and the
+ * parents never show through (F-FEAT-060); a layer that does not cover it
+ * limits the run to where that layer maps next. A row gives data only
+ * with 0x10 and without 0x20 or 0x08: hole markers (F-REC-070), unwritten
+ * extents (F-REC-085) and tombstones (F-FEAT-061) give zeros.
  */
 static int find_run(struct refs_stream *s, u64 vcn, struct run *r)
 {
@@ -766,16 +880,16 @@ static int find_run(struct refs_stream *s, u64 vcn, struct run *r)
 	for (i = 0; i < sizeof(key); i++)
 		key[i] = vcn >> (8 * i);
 	for (i = 0; i < s->nchain; i++) {
-		struct ext_ctx x = { .dig = s->dbuf };
+		struct ext_ctx x = { .dig = s->dbuf, .s = s };
 		struct refs_tree t;
 
 		layer_tree(s, &s->lay[s->chain[i]], &t);
 		ret = refs_tree_floor(&t, key, sizeof(key), take_ext, &x, NULL);
 		if (ret && ret != -ENOENT)
 			return ret;
-		if (x.found && vcn - x.e.vcn < x.e.count &&
-		    !(x.e.flags & EXT_F_HOLE)) {
-			r->data = x.e.flags & EXT_F_WRITTEN;
+		if (x.found && vcn - x.e.vcn < x.e.count) {
+			r->data = (x.e.flags & EXT_F_WRITTEN) &&
+				  !(x.e.flags & EXT_F_NODATA);
 			r->csum = x.e.flags & EXT_F_CSUM;
 			r->lcn = x.e.lcn + (vcn - x.e.vcn);
 			r->end = min_u64(x.e.vcn + x.e.count, limit);
@@ -819,6 +933,9 @@ static int read_virt(struct refs_stream *s, u64 vlcn, u32 skip, u8 *out,
 	u64 clusters = (skip + n + s->cs - 1) / s->cs, lcn, got;
 	u32 ci;
 	int ret;
+
+	if (s->v1x)	/* a real block, inside the volume (checked at open) */
+		return refs_dev_read(s->vol->dev, vlcn * s->cs + skip, out, n);
 
 	ret = refs_vlcn_map(&s->vol->cmap, vlcn, clusters, &lcn, &got, &ci);
 	if (ret == REFS_XLAT_COMPRESSED)
@@ -913,6 +1030,13 @@ int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
 		if (ret)
 			return ret;
 		n = run_bytes(s, &r, pos, end);
+		/* 1.x: zeros from the valid data length on (check_sizes()) */
+		if (s->v1x && pos + n > s->vdl) {
+			if (pos >= s->vdl)
+				r.data = false;
+			else
+				n = s->vdl - pos;
+		}
 		/* nocsum: read as a plain run, structure still checked */
 		if (r.data && r.csum && !s->vol->nocsum) {
 			ret = read_verified(s, &r, pos, n, out);
@@ -1038,5 +1162,97 @@ int refs_stream_list(struct refs_ns *ns, const struct refs_entry *e,
 		return ret;
 	ret = refs_stream_list_rec(ns->vol, &rv, fn, ctx);
 	refs_recval_free(&rv);
+	return ret;
+}
+
+/**
+ * refs_stream_read_v1x_table() - read a bare 1.x stream table from 0
+ * @vol: a 1.x volume
+ * @holder: the table the value belongs to (for messages)
+ * @val: the value: an embedded stream table (schema 0x120)
+ * @vlen: its length
+ * @buf: destination
+ * @len: bytes wanted; the extents must map all of them
+ *
+ * For streams whose summary is not kept, such as the 1.x upcase table
+ * (spec 016; F-V1X-042: summary all zero, length from the extents): the
+ * index root, every extent row and every checksum are checked as for a
+ * file's data (F-V1X-016, F-V1X-020, F-V1X-038); a range no extent maps
+ * is refused, not read as zeros.
+ *
+ * Return: 0, -EINVAL on a 3.x volume, or a negative errno.
+ */
+int refs_stream_read_v1x_table(struct refs_volume *vol, u64 holder,
+			       const u8 *val, u32 vlen, void *buf, u32 len)
+{
+	struct check_ctx c = {};
+	struct refs_stream *s;
+	struct refs_iroot ir;
+	struct refs_tree t;
+	u32 done;
+	u64 vcn;
+	u16 integ;
+	int ret;
+
+	if (!vol->vbr.v1x)
+		return -EINVAL;
+	s = refs_zalloc(sizeof(*s));
+	if (!s)
+		return -ENOMEM;
+	s->vol = vol;
+	s->holder = holder;
+	s->v1x = true;
+	s->simple = true;
+	s->cs = REFS_V1X_BLOCK_SIZE;
+	s->unit = REFS_V1X_BLOCK_SIZE;
+	s->dsize = 8;
+	c.s = s;
+	ret = refs_iroot_parse_ex(val, vlen, true, &ir);
+	if (ret || ir.schema != REFS_SCHEMA_STREAM_120) {
+		ret = st_bad(s, "table stream index root");
+		goto out;
+	}
+	integ = refs_le16(val + REFS_V1X_IROOT_INTEGRITY_OFF);
+	if (integ != 0 && integ != REFS_V1X_INTEGRITY_CRC64) {
+		ret = st_unsup(s, "integrity type");
+		goto out;
+	}
+	s->checksummed = integ;
+	ret = add_layer(s, ELEM_LIVE, ELEM_NONE, val, vlen);
+	if (!ret)
+		ret = build_chain(s, ELEM_LIVE);
+	if (ret)
+		goto out;
+	layer_tree(s, &s->lay[s->chain[0]], &t);
+	ret = refs_tree_iter(&t, check_ext, &c, NULL);
+	if (ret)
+		goto out;
+	s->size = len;
+	s->vdl = len;
+	for (vcn = 0; vcn * s->cs < len;) {
+		struct run r;
+
+		ret = find_run(s, vcn, &r);
+		if (ret)
+			goto out;
+		if (!r.data) {
+			ret = st_bad(s, "table stream shorter than wanted");
+			goto out;
+		}
+		vcn = r.end;
+	}
+	if (s->checksummed) {
+		s->dbuf = refs_zalloc(U16_MAX);
+		s->ubuf = refs_zalloc(s->unit);
+		if (!s->dbuf || !s->ubuf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	ret = refs_stream_read(s, 0, buf, len, &done);
+	if (!ret && done != len)
+		ret = st_bad(s, "table stream read short");
+out:
+	refs_stream_close(s);
 	return ret;
 }

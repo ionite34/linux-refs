@@ -13,6 +13,7 @@
 #include <linux/stringhash.h>
 
 #include "refs_compat.h"
+#include "refs_ea.h"
 #include "refs_fs.h"
 #include "refs_name.h"
 #include "refs_reparse.h"
@@ -236,16 +237,20 @@ static int refs_iget_set(struct inode *inode, void *data)
 }
 
 /**
- * refs_virt_ino() - the inode number of a virtual inode (spec 009)
- * @kind: REFS_K_MIRROR, REFS_K_SLIST or REFS_K_SFILE
+ * refs_virt_ino() - the inode number of a virtual inode (spec 009, spec
+ *	014 T003)
+ * @kind: REFS_K_MIRROR, REFS_K_SLIST, REFS_K_SFILE, REFS_K_SNAPLIST or
+ *	REFS_K_SNAPFILE
  * @owner: the entry it belongs to
- * @sname: a stream file's name as stored, or NULL
+ * @sname: a stream or snapshot file's name as stored, or NULL
  * @slen: its length in code units
  *
- * Bit 61, the kind in bits 58 and 59, and a 58-bit hash of the rest: apart
- * from the directories' IDs and the files' bit 63 or 62 (refs_ino_of());
- * the inode cache keys on the full key, so a collision can only make two
- * inode numbers equal.
+ * Bit 61, the kind in bits 58 to 60, and a hash of the rest (hash_64()
+ * gives 32 bits): apart from the directories' IDs and the files' bit 63 or
+ * 62 (refs_ino_of()). The kinds of 1.0 have bit 60 clear, so their numbers
+ * are those of 1.0; a snapshot and a stream of one name differ in the
+ * kind. The inode cache keys on the full key, so a collision can only
+ * make two inode numbers equal.
  *
  * Return: the inode number.
  */
@@ -297,6 +302,35 @@ int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
 		stat->result_mask |= STATX_BTIME;
 	}
 	return 0;
+}
+
+/*
+ * Mount option wsl (spec 015 T004, decision 2): the owner, group and
+ * permission bits WSL keeps in $LXUID, $LXGID and $LXMOD (F-FEAT-058),
+ * each where present with its length; the file type stays ReFS's, and the
+ * set-ID and sticky bits of a foreign disk are not taken over. Damaged EAs
+ * (logged) leave the mount's values.
+ */
+static void refs_apply_wsl(struct refs_sb_info *sbi, struct inode *inode,
+			   const struct refs_entry *e)
+{
+	struct refs_ea_set set;
+	struct refs_ea_wsl w;
+	kuid_t uid;
+	kgid_t gid;
+
+	if (refs_ea_read(sbi->ns, e, &set))
+		return;
+	refs_ea_wsl(&set, &w);
+	refs_ea_free(&set);
+	uid = make_kuid(&init_user_ns, w.uid);
+	gid = make_kgid(&init_user_ns, w.gid);
+	if ((w.have & REFS_WSL_UID) && uid_valid(uid))
+		inode->i_uid = uid;
+	if ((w.have & REFS_WSL_GID) && gid_valid(gid))
+		inode->i_gid = gid;
+	if (w.have & REFS_WSL_MODE)
+		inode->i_mode = (inode->i_mode & S_IFMT) | (w.mode & 0777);
 }
 
 /**
@@ -359,19 +393,21 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 		inode->i_size = r->size;
 		inode->i_blocks = r->alloc_size >> 9;
 	}
+	if (sbi->opts.wsl && !refs_entry_is_link(e))
+		refs_apply_wsl(sbi, inode, e);
 	refs_set_times(inode, r);
 	unlock_new_inode(inode);
 	return inode;
 }
 
 /**
- * refs_iget_virt() - an inode of the stream folder (spec 009)
+ * refs_iget_virt() - an inode of the stream folder (spec 009, spec 014)
  * @sb: the superblock
- * @kind: REFS_K_MIRROR, REFS_K_SLIST or REFS_K_SFILE
+ * @kind: one of the virtual kinds (enum refs_kind)
  * @owner: the entry it belongs to (its record resolved)
- * @sname: a stream file's name as stored, or NULL
+ * @sname: a stream or snapshot file's name as stored, or NULL
  * @slen: its length in code units
- * @ssize: a stream file's size
+ * @ssize: a stream or snapshot file's size
  *
  * Folders follow the owner's case rules (a mirror) or exact names (a
  * stream folder); times are the owner's. The caller holds the volume lock.
@@ -401,7 +437,7 @@ struct inode *refs_iget_virt(struct super_block *sb, u8 kind,
 	inode->i_uid = sbi->opts.uid;
 	inode->i_gid = sbi->opts.gid;
 	set_nlink(inode, 1);
-	if (kind == REFS_K_SFILE) {
+	if (kind == REFS_K_SFILE || kind == REFS_K_SNAPFILE) {
 		inode->i_mode = S_IFREG | (0666 & ~sbi->opts.fmask);
 		inode->i_op = &refs_file_iops;
 		inode->i_fop = &refs_file_fops;
@@ -413,6 +449,7 @@ struct inode *refs_iget_virt(struct super_block *sb, u8 kind,
 		inode->i_op = &refs_sdir_iops;
 		inode->i_fop = &refs_sdir_fops;
 		ri->case_sensitive = kind == REFS_K_SLIST ||
+				     kind == REFS_K_SNAPLIST ||
 				     owner->rec.flags_raw & REFS_NS_CASE_SENSITIVE;
 	}
 	refs_set_times(inode, &owner->rec);

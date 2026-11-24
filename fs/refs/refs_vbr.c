@@ -32,6 +32,56 @@ u16 refs_vbr_checksum(const u8 *vbr, size_t len)
 	return sum;
 }
 
+/*
+ * ReFS 1.1 and 1.2 (spec 016 T001; 1.1 like 1.2, T014: Q-017, F-V1X-024,
+ * F-V1X-027): the version from +0x28/+0x29
+ * (F-V1X-029, F-V1X-040: the flags, FSRS, +0x2A and +0x40 change nothing);
+ * 512-byte sectors and 64 KiB clusters, the only size Windows formats
+ * (F-V1X-003; the driver would take others, F-V1X-029, but nothing about
+ * them is verified, so they are refused); the volume no longer than the
+ * partition rounded down to 64 MiB (F-V1X-029); metadata in 16 KiB
+ * blocks, the block count rounded down to 4,096 (F-V1X-004, F-V1X-030); no
+ * containers. 1.x has no verified 4096-byte-sector form.
+ */
+static int parse_v1x(struct refs_vbr *v, u32 spc, u64 dev_size)
+{
+	u64 bytes;
+
+	if (v->minor != REFS_MINOR_V11 && v->minor != REFS_MINOR_V12) {
+		refs_err("ReFS version %u.%u not supported", v->major, v->minor);
+		return -EOPNOTSUPP;
+	}
+	if (v->sector_size != REFS_VBR_SECTOR_SIZE || spc != REFS_VBR_SPC_64K) {
+		refs_err("ReFS 1.x with %u-byte sectors and %u sectors per cluster not supported",
+			 v->sector_size, spc);
+		return -EOPNOTSUPP;
+	}
+	v->cluster_size = spc * v->sector_size;
+	if (!v->sectors || v->sectors > U64_MAX / v->sector_size) {
+		refs_err("volume length of %llu sectors is invalid",
+			 (unsigned long long)v->sectors);
+		return -REFS_EFSCORRUPTED;
+	}
+	bytes = v->sectors * v->sector_size;
+	if (bytes > (dev_size & ~(REFS_V1X_LEN_ROUND - 1))) {
+		refs_err("volume (%llu bytes) is larger than the device (%llu) rounded down to 64 MiB",
+			 (unsigned long long)bytes,
+			 (unsigned long long)dev_size);
+		return -REFS_EFSCORRUPTED;
+	}
+	v->v1x = true;
+	v->clusters = bytes / v->cluster_size;
+	v->exact_clusters = !(bytes % v->cluster_size);
+	v->page_size = REFS_V1X_BLOCK_SIZE;
+	v->v1x_blocks = bytes / REFS_V1X_BLOCK_SIZE /
+			REFS_V1X_BLOCKS_ROUND * REFS_V1X_BLOCKS_ROUND;
+	if (!v->v1x_blocks) {
+		refs_err("volume of %llu bytes is too small", (unsigned long long)bytes);
+		return -REFS_EFSCORRUPTED;
+	}
+	return 0;
+}
+
 /* 3.1 (Server 2016, spec 011, F-V31-011) and 3.4 to 3.14; not 3.2, 3.3 */
 static bool version_supported(u8 major, u8 minor)
 {
@@ -120,6 +170,8 @@ int refs_vbr_parse(const u8 *sector, size_t len, u64 dev_size,
 		refs_err("%u sectors per cluster not supported", spc);
 		return -EOPNOTSUPP;
 	}
+	if (v->major == REFS_MAJOR_V1X)		/* spec 016 */
+		return parse_v1x(v, spc, dev_size);
 	v->cluster_size = spc * v->sector_size;
 
 	/* FR-012: version (F-VBR-010, F-VBR-011) */
@@ -202,4 +254,25 @@ int refs_read_cluster(struct refs_dev *dev, const struct refs_vbr *v,
 	if (lcn >= v->clusters)
 		return -REFS_EFSCORRUPTED;
 	return refs_dev_read(dev, lcn * v->cluster_size, buf, v->cluster_size);
+}
+
+/**
+ * refs_read_v1x_block() - read one 16 KiB metadata block of a 1.x volume
+ * @dev: the volume device
+ * @v: geometry of a 1.x volume
+ * @block: block number (byte offset = block x 16 KiB, F-V1X-004)
+ * @buf: buffer of v->page_size bytes
+ *
+ * Return: 0, -REFS_EFSCORRUPTED for a block outside the volume or a
+ * volume that is not 1.x, or the device's error.
+ */
+int refs_read_v1x_block(struct refs_dev *dev, const struct refs_vbr *v,
+			u64 block, void *buf)
+{
+	u64 bytes = v->sectors * v->sector_size;
+
+	if (!v->v1x || block >= bytes / REFS_V1X_BLOCK_SIZE)
+		return -REFS_EFSCORRUPTED;
+	return refs_dev_read(dev, block * REFS_V1X_BLOCK_SIZE, buf,
+			     REFS_V1X_BLOCK_SIZE);
 }

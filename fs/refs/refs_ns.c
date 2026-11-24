@@ -22,7 +22,8 @@
 #define REF_LEN_314	84	/* F-NS-017: 3.10 and 3.14, 12 bytes more */
 #define REF_FILENO	0x00	/* F-NS-010 */
 #define REF_DIR		0x08	/* F-NS-011 */
-#define REF_TAG		0x44	/* F-NS-016 */
+#define REF_TAG		0x44	/* F-NS-016, F-V1X-036 */
+#define REF_V1X_DIR	0x00	/* F-V1X-015: the object ID on 1.x */
 #define LINK_KEY_LEN	24	/* F-NS-005 */
 #define NAME_KEY_MAX	(4 + 2 * REFS_NS_NAME_MAX)
 #define CASE_SENSITIVE	0x2	/* F-NS-024: standard information +0x24 */
@@ -167,6 +168,92 @@ static int dirkey_cmp(const u16 *map, const u8 *a, u16 alen, const u8 *b,
 	return 0;
 }
 
+/*
+ * ReFS 1.x (spec 016 T005, F-V1X-035): every key is the 16-bit row type,
+ * then the rest from +0x04 compared as a name: upcased 16-bit units, the
+ * first difference decides, a prefix sorts first, then (@raw_ties) the
+ * raw units. Keys whose u16 at +0x02 has bit 15 set (the 0x20 file-ID
+ * rows, 0x8000) are compared from +0x04 as a binary blob instead:
+ * consecutive little-endian u32 words, unsigned, then the remaining bytes
+ * one by one, then the shorter key first (F-V1X-043).
+ */
+static int dirkey_cmp_v1x(const u16 *map, const u8 *a, u16 alen, const u8 *b,
+			  u16 blen, bool raw_ties, int *res)
+{
+	u16 ta, tb, na, nb, n, i;
+
+	if (alen < 4 || alen % 2 || blen < 4 || blen % 2)
+		return -REFS_EFSCORRUPTED;
+	ta = refs_le16(a);
+	tb = refs_le16(b);
+	if (ta != tb) {
+		*res = ta < tb ? -1 : 1;
+		return 0;
+	}
+	if ((refs_le16(a + 2) | refs_le16(b + 2)) & 0x8000) {
+		u16 la = alen - 4, lb = blen - 4, m = la < lb ? la : lb;
+
+		a += 4;
+		b += 4;
+		for (i = 0; i + 4 <= m; i += 4) {
+			u32 wa = refs_le32(a + i), wb = refs_le32(b + i);
+
+			if (wa != wb) {
+				*res = wa < wb ? -1 : 1;
+				return 0;
+			}
+		}
+		for (; i < m; i++) {
+			if (a[i] != b[i]) {
+				*res = a[i] < b[i] ? -1 : 1;
+				return 0;
+			}
+		}
+		*res = la < lb ? -1 : la > lb;
+		return 0;
+	}
+	na = (alen - 4) / 2;
+	nb = (blen - 4) / 2;
+	n = na < nb ? na : nb;
+	a += 4;
+	b += 4;
+	for (i = 0; i < n; i++) {
+		u16 ua = map[refs_le16(a + 2 * i)], ub = map[refs_le16(b + 2 * i)];
+
+		if (ua != ub) {
+			*res = ua < ub ? -1 : 1;
+			return 0;
+		}
+	}
+	if (na != nb) {
+		*res = na < nb ? -1 : 1;
+		return 0;
+	}
+	*res = 0;
+	for (i = 0; raw_ties && i < n; i++) {
+		u16 ra = refs_le16(a + 2 * i), rb = refs_le16(b + 2 * i);
+
+		if (ra != rb) {
+			*res = ra < rb ? -1 : 1;
+			break;
+		}
+	}
+	return 0;
+}
+
+/* refs_ns_key_cmp() and refs_ns_key_cmp_nocase() for 1.x directories */
+static int key_cmp_v1x(const void *ctx, const u8 *a, u16 alen, const u8 *b,
+		       u16 blen, int *res)
+{
+	return dirkey_cmp_v1x(ctx, a, alen, b, blen, true, res);
+}
+
+static int key_cmp_v1x_nocase(const void *ctx, const u8 *a, u16 alen,
+			      const u8 *b, u16 blen, int *res)
+{
+	return dirkey_cmp_v1x(ctx, a, alen, b, blen, false, res);
+}
+
 /**
  * refs_ns_key_cmp() - the key order of directory tables (F-NS-025 to
  *	F-NS-028)
@@ -227,8 +314,12 @@ static int dir_tree(struct refs_ns *ns, u64 dir_id, struct refs_object *o,
 	t->cmap = &ns->vol->cmap;
 	t->root = &o->root;
 	t->table_id = dir_id;
-	t->cmp = refs_ns_key_cmp;	/* order checks in every walk */
+	t->cmp = ns->vol->vbr.v1x ? key_cmp_v1x :
+				    refs_ns_key_cmp;	/* order checks always */
 	t->cmp_ctx = ns->upcase;
+	/* 1.x: real block numbers, no containers (F-V1X-004) */
+	if (ns->vol->vbr.v1x)
+		t->cmap = NULL;
 	return 0;
 }
 
@@ -251,6 +342,24 @@ static int dir_tree(struct refs_ns *ns, u64 dir_id, struct refs_object *o,
 int refs_ns_row_entry(const struct refs_row *row, u64 dir_id,
 		      struct refs_entry *e)
 {
+	return refs_ns_row_entry_ex(row, dir_id, false, e);
+}
+
+/**
+ * refs_ns_row_entry_ex() - refs_ns_row_entry() for 3.x or ReFS 1.x
+ * @row: the row
+ * @dir_id: the directory it belongs to
+ * @v1x: a 1.x directory (spec 016 T005): file records are 1.x records,
+ *	and a reference (72 bytes) holds the subdirectory's object ID at
+ *	+0x00 with +0x08 zero; there are no hard links on 1.x (F-V1X-015,
+ *	F-V1X-022, F-V1X-036)
+ * @e: result
+ *
+ * Return: as refs_ns_row_entry().
+ */
+int refs_ns_row_entry_ex(const struct refs_row *row, u64 dir_id, bool v1x,
+			 struct refs_entry *e)
+{
 	u16 sub;
 
 	memset(e, 0, sizeof(*e));
@@ -267,14 +376,27 @@ int refs_ns_row_entry(const struct refs_row *row, u64 dir_id,
 
 	if (sub == NAME_FILE) {
 		e->dir_id = dir_id;
-		e->rec_err = refs_record_parse(row->val, row->val_len,
-					       REFS_REC_FILE, &e->rec);
+		e->rec_err = refs_record_parse_ex(row->val, row->val_len,
+						  REFS_REC_FILE, v1x, &e->rec);
 		if (!e->rec_err)
 			e->file_number = e->rec.file_number;
 		return 0;
 	}
 	if (sub != NAME_REF)
 		return -EOPNOTSUPP;
+	if (v1x) {
+		if (row->val_len != REF_LEN)
+			return ns_bad(dir_id, "reference size");
+		if (refs_le64(row->val + REF_DIR))
+			return ns_bad(dir_id, "1.x reference with a file number");
+		e->dir_id = refs_le64(row->val + REF_V1X_DIR);
+		e->ref_reparse_tag = refs_le32(row->val + REF_TAG);
+		e->is_dir = true;
+		if (!e->dir_id)
+			return ns_bad(dir_id, "reference without directory");
+		e->rec_err = -ENODATA;	/* resolved by the caller (FR-050) */
+		return 0;
+	}
 	if (row->val_len != REF_LEN && row->val_len != REF_LEN_314)
 		return ns_bad(dir_id, "reference size");
 	/*
@@ -298,6 +420,7 @@ struct own_ctx {
 	u64 dir;
 	int ret;
 	bool found;
+	bool v1x;
 };
 
 /* Keep a copy of a parsed record's value (spec 005 T005) */
@@ -323,8 +446,8 @@ static int own_row(void *ctx, const struct refs_row *row)
 	if (row->key_len != 4)
 		oc->ret = ns_bad(oc->dir, "own record key");
 	else
-		oc->ret = refs_record_parse(row->val, row->val_len, REFS_REC_DIR,
-					    oc->r);
+		oc->ret = refs_record_parse_ex(row->val, row->val_len,
+					       REFS_REC_DIR, oc->v1x, oc->r);
 	if (!oc->ret && oc->rv)
 		oc->ret = keep_recval(oc->rv, row, oc->dir);
 	oc->found = true;
@@ -338,7 +461,8 @@ static int link_lookup(struct refs_ns *ns, u64 file_number, u64 dir_id,
 static int own_record_rv(const struct refs_tree *t, u64 dir_id,
 			 struct refs_record *r, struct refs_recval *rv)
 {
-	struct own_ctx oc = { .r = r, .rv = rv, .dir = dir_id };
+	struct own_ctx oc = { .r = r, .rv = rv, .dir = dir_id,
+			      .v1x = t->pc->v->v1x };
 	int ret;
 
 	ret = refs_tree_iter(t, own_row, &oc, NULL);
@@ -416,7 +540,7 @@ static int list_row(void *ctx, const struct refs_row *row)
 		return -EOPNOTSUPP;
 	}
 
-	ret = refs_ns_row_entry(row, lc->dir, &e);
+	ret = refs_ns_row_entry_ex(row, lc->dir, lc->ns->vol->vbr.v1x, &e);
 	if (ret)
 		return ret;
 	if (e.subtype == NAME_REF && (lc->flags & REFS_NS_INFO))
@@ -639,6 +763,7 @@ int refs_ns_lookup_scan(struct refs_ns *ns, u64 dir_id, const u8 *name,
 struct search_ctx {
 	struct find_ctx *f;
 	u64 dir;
+	bool v1x;
 };
 
 static int search_row(void *ctx, const struct refs_row *row)
@@ -647,7 +772,7 @@ static int search_row(void *ctx, const struct refs_row *row)
 	struct refs_entry e;
 	int ret;
 
-	ret = refs_ns_row_entry(row, sc->dir, &e);
+	ret = refs_ns_row_entry_ex(row, sc->dir, sc->v1x, &e);
 	if (ret)
 		return ret;
 	keep(sc->f, &e);
@@ -677,7 +802,7 @@ int refs_ns_lookup(struct refs_ns *ns, u64 dir_id, const u8 *name,
 		   u16 name_len, struct refs_entry *out, u8 *namebuf)
 {
 	struct find_ctx f = { ns, name, name_len, out, namebuf, 0, false };
-	struct search_ctx sc = { &f, dir_id };
+	struct search_ctx sc = { &f, dir_id, ns->vol->vbr.v1x };
 	u8 key[NAME_KEY_MAX] = { KEY_NAME, 0, NAME_FILE, 0 };
 	struct refs_record dr;
 	struct refs_object o;
@@ -699,7 +824,8 @@ int refs_ns_lookup(struct refs_ns *ns, u64 dir_id, const u8 *name,
 			return ret;
 		if (dr.flags_raw & CASE_SENSITIVE)
 			return -ENOENT;
-		t.cmp = refs_ns_key_cmp_nocase;
+		t.cmp = ns->vol->vbr.v1x ? key_cmp_v1x_nocase :
+					   refs_ns_key_cmp_nocase;
 		ret = refs_tree_lookup(&t, key, 4 + 2 * name_len, search_row,
 				       &sc, NULL);
 	}
@@ -802,6 +928,7 @@ struct name_rec_ctx {
 	u64 dir;
 	int ret;
 	bool found;
+	bool v1x;
 };
 
 /* The sub-type 1 row with exactly the name searched: its file record */
@@ -814,8 +941,8 @@ static int name_rec_row(void *ctx, const struct refs_row *row)
 		nc->ret = ns_bad(nc->dir, "entry is not a file record");
 		return REFS_ITER_STOP;
 	}
-	nc->ret = refs_record_parse(row->val, row->val_len, REFS_REC_FILE,
-				    &nc->rv->rec);
+	nc->ret = refs_record_parse_ex(row->val, row->val_len, REFS_REC_FILE,
+				       nc->v1x, &nc->rv->rec);
 	if (!nc->ret)
 		nc->ret = keep_recval(nc->rv, row, nc->dir);
 	return REFS_ITER_STOP;
@@ -843,7 +970,8 @@ int refs_ns_record(struct refs_ns *ns, const struct refs_entry *e,
 		   struct refs_recval *rv)
 {
 	u8 key[NAME_KEY_MAX] = { KEY_NAME, 0, NAME_FILE, 0 };
-	struct name_rec_ctx nc = { .rv = rv, .dir = e->dir_id };
+	struct name_rec_ctx nc = { .rv = rv, .dir = e->dir_id,
+				   .v1x = ns->vol->vbr.v1x };
 	struct refs_object o;
 	struct refs_tree t = {};
 	int ret;

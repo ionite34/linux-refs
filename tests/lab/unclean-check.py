@@ -33,7 +33,10 @@ def main():
     # every path refs-cat did not hash must have been reported not found
     err = r.stderr.decode("utf-8", "replace").splitlines()
     missing = {ln.split(": ")[1] for ln in err if ln.endswith("not found (-2)")}
-    other = [ln for ln in err if not ln.endswith("not found (-2)")]
+    # the reader's own report of an unclean 1.x volume (F-V1X-028) is
+    # expected on these images; any other message counts
+    other = [ln for ln in err if not ln.endswith("not found (-2)") and
+             "was not shut down cleanly" not in ln]
     bad = 0
     for line in other:
         print("refs-cat: " + line)

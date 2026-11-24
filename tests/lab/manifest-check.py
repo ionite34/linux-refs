@@ -38,6 +38,7 @@ def main():
         return path.split("/")[0] not in excl
 
     want = {e["path"]: e for e in man["entries"] if kept(e["path"])}
+    v1x = str((man.get("volume") or {}).get("refs_version", "")).startswith("1.")
     have = {e["path"]: e for e in got if kept(e["path"])}
     diffs = {}
 
@@ -53,6 +54,8 @@ def main():
         fid = bytes.fromhex(w["file_id"])
         fno = int.from_bytes(fid[8:16], "little")
         did = int.from_bytes(fid[16:24], "little")
+        if v1x:      # ReFS 1.x: the directory first (F-V1X-019)
+            fno, did = did, fno
         # junctions and directory symlinks are directories (F-NS-009)
         is_dir = w["type"] in ("dir", "junction") or \
             (w["type"] == "symlink" and fno == 0)

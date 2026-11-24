@@ -173,8 +173,10 @@ static int hash_row(void *ctx, const struct refs_row *row)
 	return 0;
 }
 
-static refs_key_cmp root_cmp(int i)
+static refs_key_cmp root_cmp(const struct refs_volume *vol, int i)
 {
+	if (vol->vbr.v1x)	/* spec 016: only the object table is searched */
+		return i == REFS_V1X_ROOT_OBJ ? refs_cmp_obj_key : NULL;
 	if (i == REFS_ROOT_OBJECT || i == REFS_ROOT_OBJECT2)
 		return refs_cmp_obj_key;
 	if (i == REFS_ROOT_CONTAINER || i == REFS_ROOT_CONTAINER2)
@@ -186,7 +188,8 @@ static void walk_tree(struct refs_volume *vol, const struct refs_pageref *root,
 		      u64 table_id, bool real, refs_key_cmp cmp,
 		      struct walk *w)
 {
-	struct refs_tree t = { .pc = &vol->pc, .cmap = real ? NULL : &vol->cmap,
+	struct refs_tree t = { .pc = &vol->pc,
+			       .cmap = real || vol->vbr.v1x ? NULL : &vol->cmap,
 			       .root = root, .table_id = table_id, .cmp = cmp };
 	struct refs_tree_info info = {};
 
@@ -210,7 +213,7 @@ static int walk_object(void *ctx, const struct refs_object *o)
 	struct walk w = {};
 
 	ow->c->objects++;
-	walk_tree(ow->vol, &o->root, o->id, false, NULL, &w);
+	walk_tree(ow->vol, &o->root, o->id, false, NULL, &w);	/* 1.x: real */
 	ow->c->obj_pages += w.pages;
 	ow->c->obj_rows += w.rows;
 	if (w.err) {
@@ -228,18 +231,25 @@ static void run_check(struct refs_volume *vol, struct check *c)
 	u8 a[REFS_VBR_SECTOR_SIZE], b[REFS_VBR_SECTOR_SIZE];
 	int i, ret;
 
-	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
-		const struct refs_global_root *g = &refs_global_roots[i];
+	for (i = 0; i < (int)vol->ck.nroots; i++) {
+		const struct refs_global_root *g = &vol->ck.groots[i];
 		struct walk *w = &c->root[i];
 
+		/* 1.x: root 5 is not opened with VBR flag 0x10 (F-V1X-033) */
+		if (vol->vbr.v1x && i == REFS_V1X_ROOT_PARENT &&
+		    (vol->vbr.flags & REFS_V1X_VBR_FLAG_PC_DOOMED))
+			continue;
 		walk_tree(vol, &vol->ck.roots[i], g->table_id, g->real,
-			  root_cmp(i), w);
+			  root_cmp(vol, i), w);
 		if (!w->err && w->schema != g->schema)
 			w->err = -REFS_EFSCORRUPTED;
-		if (w->err)
+		/* 1.x: root 5 is optional, the driver mounts without it */
+		if (w->err && vol->vbr.v1x && i == REFS_V1X_ROOT_PARENT)
+			c->warnings++;
+		else if (w->err)
 			c->failures++;
 	}
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 3 && !vol->vbr.v1x; i++) {
 		const struct walk *x = &c->root[pairs[i][0]];
 		const struct walk *y = &c->root[pairs[i][1]];
 
@@ -261,6 +271,14 @@ static void run_check(struct refs_volume *vol, struct check *c)
 						  (vol->vbr.sectors - 1) *
 						  vol->vbr.sector_size, b, sizeof(b));
 	c->backup_vbr_same = !c->backup_vbr_err && !memcmp(a, b, sizeof(a));
+	/*
+	 * 1.x: Server 2012 put the backup in the partition's last sector
+	 * instead (F-V1X-025 (b)); look there too (F-V1X-029, F-V1X-040)
+	 */
+	if (vol->vbr.v1x && !c->backup_vbr_err && !c->backup_vbr_same &&
+	    vol->dev->size >= sizeof(b) &&
+	    !refs_dev_read(vol->dev, vol->dev->size - sizeof(b), b, sizeof(b)))
+		c->backup_vbr_same = !memcmp(a, b, sizeof(a));
 	c->backup_vbr_upgraded = !c->backup_vbr_same && !c->backup_vbr_err &&
 				 backup_of_upgrade(a, b, vol->vbr.vbr_len);
 	if (!c->backup_vbr_same && !c->backup_vbr_upgraded)
@@ -330,31 +348,42 @@ static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 	       " bytes, %" PRIu64 " clusters\n", v->sectors,
 	       v->sectors * v->sector_size, v->clusters);
 	printf("  Serial number:      0x%016" PRIx64 "\n", v->serial);
-	printf("  Container size:     %" PRIu64 " bytes, %" PRIu64
-	       " clusters%s\n", v->container_size, v->clusters_per_container,
-	       v->cont_size_default ? " (field 0: the ReFS 3.1 default)" : "");
+	if (v->v1x)		/* spec 016 T013 */
+		printf("  Metadata blocks:    %u bytes, %" PRIu64
+		       " (no containers)\n", v->page_size, v->v1x_blocks);
+	else
+		printf("  Container size:     %" PRIu64 " bytes, %" PRIu64
+		       " clusters%s\n", v->container_size,
+		       v->clusters_per_container,
+		       v->cont_size_default ?
+		       " (field 0: the ReFS 3.1 default)" : "");
 	printf("  VBR flags:          0x%08x\n", v->flags);
 	printf("Superblock\n");
-	printf("  Copy:               %s, LCN %" PRIu64 "\n",
-	       copy_name(vol->sb.copy), vol->sb.lcn);
+	printf("  Copy:               %s, %s %" PRIu64 "\n",
+	       copy_name(vol->sb.copy), v->v1x ? "block" : "LCN", vol->sb.lcn);
 	printf("  Volume GUID:        %s\n", guid);
-	printf("  Volume signature:   0x%08x\n", vol->sb.volsig);
+	if (!v->v1x)
+		printf("  Volume signature:   0x%08x\n", vol->sb.volsig);
 	printf("Checkpoint\n");
-	printf("  Copy:               %d, LCN %" PRIu64 ", clock %" PRIu64 "\n",
-	       ck->copy, ck->lcn, ck->clock);
+	printf("  Copy:               %d, %s %" PRIu64 ", clock %" PRIu64 "\n",
+	       ck->copy, v->v1x ? "block" : "LCN", ck->lcn, ck->clock);
 	if (ck->other_valid)
 		printf("  Other copy:         clock %" PRIu64 "\n", ck->other_clock);
 	else
 		printf("  Other copy:         invalid\n");
 	printf("  Version:            %u.%u (format %u.%u)\n", ck->major,
 	       ck->minor, ck->fmt_major, ck->fmt_minor);
-	printf("  Flags:              0x%08x\n", ck->flags);
+	if (v->v1x)
+		printf("  Shut down cleanly:  %s\n", ck->unclean ? "no" : "yes");
+	else
+		printf("  Flags:              0x%08x\n", ck->flags);
 	printf("  Reference size:     0x%x\n", ck->ref_size);
 	printf("Global tables\n");
-	printf("  Root  Table  Address  LCN%s\n",
-	       c ? "            Pages      Rows  Result" : "");
-	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
-		const struct refs_global_root *g = &refs_global_roots[i];
+	printf("  Root  Table  Address  %s%s\n", v->v1x ? "Block" : "LCN",
+	       !c ? "" : v->v1x ? "          Pages      Rows  Result" :
+	       "            Pages      Rows  Result");
+	for (i = 0; i < (int)ck->nroots; i++) {
+		const struct refs_global_root *g = &ck->groots[i];
 
 		printf("  %4d  0x%02" PRIx64 "   %-7s  0x%" PRIx64, i,
 		       g->table_id, g->real ? "real" : "virtual",
@@ -367,8 +396,11 @@ static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 		putchar('\n');
 	}
 	printf("Tables\n");
-	printf("  Containers:         %u (root %d)\n", vol->cmap.count,
-	       vol->cont_copy ? 8 : 7);
+	if (v->v1x)
+		printf("  Containers:         none (ReFS 1.x)\n");
+	else
+		printf("  Containers:         %u (root %d)\n", vol->cmap.count,
+		       vol->cont_copy ? 8 : 7);
 	if (obj_err)
 		printf("  Objects:            unreadable (%d)\n", obj_err);
 	else
@@ -383,7 +415,7 @@ static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 	if (c->obj_failures)
 		printf("  First failure:      object 0x%" PRIx64 " (%d)\n",
 		       c->first_bad_obj, c->first_bad_err);
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < 3 && !vol->vbr.v1x; i++)
 		printf("  Roots %d and %d:      %s\n", pairs[i][0], pairs[i][1],
 		       c->pair_same[i] ? "same rows" : "DIFFER or unreadable");
 	printf("  Backup VBR:         %s\n",
@@ -415,6 +447,10 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 	jnum("container_size", v->container_size);
 	if (v->cont_size_default)	/* spec 011 FR-004 */
 		jbool("container_size_default", true);
+	if (v->v1x) {			/* spec 016 */
+		jnum("metadata_block_size", v->page_size);
+		jnum("metadata_blocks", v->v1x_blocks);
+	}
 	jnum("vbr_flags", v->flags);
 	jopen("superblock", '{');
 	jint("copy", vol->sb.copy);
@@ -432,10 +468,12 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 	jstr("format_version", "%u.%u", ck->fmt_major, ck->fmt_minor);
 	jnum("flags", ck->flags);
 	jnum("ref_size", ck->ref_size);
+	if (v->v1x)
+		jbool("clean_shutdown", !ck->unclean);
 	jclose('}');
 	jopen("roots", '[');
-	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
-		const struct refs_global_root *g = &refs_global_roots[i];
+	for (i = 0; i < (int)ck->nroots; i++) {
+		const struct refs_global_root *g = &ck->groots[i];
 
 		jopen(NULL, '{');
 		jint("index", i);

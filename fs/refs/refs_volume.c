@@ -43,6 +43,12 @@ static void init_objtab(struct refs_volume *vol)
 		t->root = &vol->ck.roots[root[i]];
 		t->table_id = tid[i];
 		t->cmp = refs_cmp_obj_key;
+		/* 1.x: one object table, root 0, by block number (F-V1X-010) */
+		if (vol->vbr.v1x) {
+			t->cmap = NULL;
+			t->root = &vol->ck.roots[REFS_V1X_ROOT_OBJ];
+			t->table_id = REFS_TID_OBJECT;
+		}
 	}
 	vol->objtab.first_bad = false;
 }
@@ -155,7 +161,6 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 	refs_free(sector);
 	if (ret)
 		goto fail;
-
 	/* 2. superblock (FR-020, FR-021), 3. checkpoint (FR-030 to FR-032) */
 	ret = refs_supb_read(dev, &vol->vbr, &vol->sb);
 	if (!ret)
@@ -167,17 +172,21 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 	vol->pc.volsig = vol->sb.volsig;
 	open_pcache(vol, opts);
 
-	/* 4. container table (FR-060, FR-061) */
-	ret = refs_cmap_init(&vol->cmap, &vol->vbr);
-	if (!ret)
+	/* 4. container table (FR-060, FR-061); none on 1.x (F-V1X-004) */
+	ret = vol->vbr.v1x ? 0 : refs_cmap_init(&vol->cmap, &vol->vbr);
+	if (!ret && !vol->vbr.v1x)
 		ret = refs_cmap_load_pair(&vol->cmap, &vol->pc, &vol->ck,
 					  &vol->cont_copy);
 	if (ret)
 		goto fail;
 
-	/* 5. object table root (FR-070), second copy on failure */
+	/* 5. object table root (FR-070), second copy on failure (not 1.x) */
 	init_objtab(vol);
 	ret = check_objtab_root(vol, 0);
+	if (ret && vol->vbr.v1x) {
+		refs_err("the object table is unreadable");
+		goto fail;
+	}
 	if (ret) {
 		refs_warn("object table (root 0) unreadable (%d), using root 5",
 			  ret);
@@ -189,8 +198,13 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 		}
 	}
 
-	/* 6. signs of compression (F-FEAT-029, spec 005 FR-061) */
-	compression_signs(vol);
+	/* 6. signs of compression (F-FEAT-029, spec 005 FR-061); 3.x only */
+	if (!vol->vbr.v1x)
+		compression_signs(vol);
+	/* 1.x: no payload in the checkpoint (F-V1X-028, F-V1X-026, F-V1X-027) */
+	if (vol->ck.unclean)
+		refs_warn("ReFS %u.%u volume was not shut down cleanly: changes of its last seconds (renames above all) may be missing",
+			  vol->vbr.major, vol->vbr.minor);
 
 	refs_dbg("ReFS %u.%u, %u-byte clusters, %llu clusters, checkpoint clock %llu",
 		 vol->vbr.major, vol->vbr.minor, vol->vbr.cluster_size,

@@ -188,6 +188,40 @@ sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
 		fails=$((fails + 1))
 done
 
+# ReFS 1.1 and 1.2 (spec 016 T011): the Server 2012 and 2012 R2 lab VHDs
+# (cache/refs-1.1, cache/refs-1.2) and the 1.x volumes moved to newer
+# Windows (cache/move1x, EXP-061 to EXP-065, EXP-111: VBR 1.1 with 1.2
+# checkpoints among them): refs-info --check clean, the whole tree, every
+# file and stream, extraction and refs-fuse equal to the manifest
+for img in "$cache"/refs-1.1/*.vhd "$cache"/refs-1.2/*.vhd "$cache"/move1x/*.raw; do
+	[[ -f "$img" ]] || continue
+	base=${img%.*}
+	name=$(basename "$base")
+	if ! "$B/refs-info" --check --json "$img" >"$tmp/j" 2>"$tmp/err" ||
+		! python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1]))["check"]
+sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
+		echo "itest: FAIL refs-info --check on 1.x image $name"
+		fails=$((fails + 1))
+	fi
+	if ! "$B/refs-ls" -R --json "$img" >"$tmp/ls.json" 2>"$tmp/err" ||
+		! python3 -I tests/lab/manifest-check.py "$base.manifest.json" \
+			"$tmp/ls.json" >"$tmp/mc"; then
+		echo "itest: FAIL refs-ls tree of 1.x image $name:"
+		sed 's/^/    /' "$tmp/mc" "$tmp/err" | head -12
+		fails=$((fails + 1))
+	fi
+	if ! python3 -I tests/lab/refs-cat-check.py "$B/refs-cat" \
+		"$base.manifest.json" "$img" auto --all >"$tmp/rc"; then
+		echo "itest: FAIL data of 1.x image $name:"
+		sed 's/^/    /' "$tmp/rc" | head -6
+		fails=$((fails + 1))
+	fi
+	extract_ok "$img" "$base.manifest.json" "$name"
+	fuse_check "$img" "$base.manifest.json" "$name" itest ||
+		fails=$((fails + 1))
+done
+
 # Windows 11 (cache/win11, Dev Drive, F-VBR-034): the VHDs through the
 # tools only (the lab suite's values are those of the server images; the
 # object 0xE140 is absent there, F-OBJ-017): check, partition, tree, every
@@ -270,13 +304,46 @@ done
 
 # extended attributes (cache/ea, EXP-087, EXP-088, EXP-096, EXP-103): every
 # file and folder reads equal to the manifest, including a subdirectory
-# with EAs, whose reference carries its EA size (F-NS-017, Q-038)
+# with EAs, whose reference carries its EA size (F-NS-017, Q-038); the EAs
+# themselves through refs-fuse (mapping-check) and refs-extract --xattrs
+# (spec 015 T005: user.refs_ea.<NAME>, into $tmp, which must take values
+# of up to 65,000 bytes: tmpfs or XFS, not ext4 or f2fs)
 for raw in "$cache"/ea/*.raw; do
 	[[ -f "$raw" ]] || continue
 	name=$(basename "$raw" .raw)
 	extract_ok "$raw" "${raw%.raw}.manifest.json" "$name"
 	fuse_check "$raw" "${raw%.raw}.manifest.json" "$name" itest ||
 		fails=$((fails + 1))
+	x="$tmp/xa-$name"
+	if ! "$B/refs-extract" --xattrs "$raw" / "$x" >"$tmp/xo" 2>"$tmp/err" ||
+		! python3 -I tests/lab/extract-check.py --eas user.refs_ea. \
+			"${raw%.raw}.manifest.json" "$x" >"$tmp/xc"; then
+		echo "itest: FAIL refs-extract --xattrs of $name:"
+		sed 's/^/    /' "$tmp/xc" "$tmp/err" | head -12
+		fails=$((fails + 1))
+	fi
+	rm -rf "$x"
+done
+
+# stream snapshots (cache/snapshots, EXP-112 to EXP-114, spec 014): every
+# live file equal (F-FEAT-060, F-FEAT-064), every snapshot through
+# refs-fuse (mapping-check: FOLDER/<path>/:snapshots/<name>) and through
+# refs-extract --snapshots
+for raw in "$cache"/snapshots/*.raw; do
+	[[ -f "$raw" ]] || continue
+	name=$(basename "$raw" .raw)
+	extract_ok "$raw" "${raw%.raw}.manifest.json" "$name"
+	fuse_check "$raw" "${raw%.raw}.manifest.json" "$name" itest ||
+		fails=$((fails + 1))
+	x="$tmp/sn-$name"
+	if ! "$B/refs-extract" --streams --snapshots "$raw" / "$x" >"$tmp/xo" 2>"$tmp/err" ||
+		! python3 -I tests/lab/extract-check.py --streams --snapshots \
+			"${raw%.raw}.manifest.json" "$x" >"$tmp/xc"; then
+		echo "itest: FAIL refs-extract --snapshots of $name:"
+		sed 's/^/    /' "$tmp/xc" "$tmp/err" | head -12
+		fails=$((fails + 1))
+	fi
+	rm -rf "$x"
 done
 
 # the versions between 3.4 and 3.14 (cache/capped, F-V3X-011, F-V3X-013):
@@ -309,9 +376,9 @@ done
 for raw in "$cache"/unclean/*.raw; do
 	[[ -f "$raw" ]] || continue
 	name=$(basename "$raw" .raw)
-	# ReFS 1.x captures (EXP-066) are release 1.2, refused by 1.0
-	[[ $(jq -r '.refs_version // .volume.refs_version // ""' \
-		"${raw%.raw}.meta.json") == 1.* ]] && continue
+	# ReFS 1.x captures (EXP-066, EXP-110) since 1.2 (spec 016); the
+	# note in exp066_*.expected.json predates F-V1X-026 (the last renames
+	# are missing), its per-path states are right
 	if ! "$B/refs-info" --check --json "$raw" >"$tmp/j" 2>"$tmp/err" ||
 		! python3 -I -c 'import json, sys
 c = json.load(open(sys.argv[1]))["check"]

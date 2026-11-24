@@ -35,10 +35,14 @@ bool refs_map_name_ok(const char *name, size_t len)
 	return true;
 }
 
+/* What a listing passes on: named streams, snapshots or both */
+enum map_what { MAP_STREAMS, MAP_SNAPSHOTS, MAP_BOTH };
+
 struct map_ctx {
 	refs_map_fn fn;
 	void *ctx;
 	char *disp;
+	enum map_what what;
 };
 
 static int map_one(void *ctx, const struct refs_stream_ent *se)
@@ -47,16 +51,44 @@ static int map_one(void *ctx, const struct refs_stream_ent *se)
 	struct refs_map_stream ms = { .name = mc->disp, .se = se };
 	size_t len;
 
-	if (se->snapshot)	/* shown from release 1.2 (clarification 5) */
+	if ((se->snapshot && mc->what == MAP_STREAMS) ||
+	    (!se->snapshot && mc->what == MAP_SNAPSHOTS))
 		return 0;
 	len = refs_utf16_to_display(se->name, se->name_len, mc->disp,
 				    DISP_MAX);
 	if (len >= DISP_MAX || !refs_map_name_ok(mc->disp, len)) {
-		refs_err_ratelimited("a stream name that cannot be a Linux name is not shown");
+		refs_err_ratelimited("a %s name that cannot be a Linux name is not shown",
+				     se->snapshot ? "snapshot" : "stream");
 		return 0;
 	}
 	ms.len = len;
 	return mc->fn(mc->ctx, &ms);
+}
+
+static int map_rec(struct refs_volume *vol, const struct refs_recval *rv,
+		   enum map_what what, refs_map_fn fn, void *ctx)
+{
+	struct map_ctx mc = { fn, ctx, refs_zalloc(DISP_MAX), what };
+	int ret;
+
+	if (!mc.disp)
+		return -ENOMEM;
+	ret = refs_stream_list_rec(vol, rv, map_one, &mc);
+	refs_free(mc.disp);
+	return ret;
+}
+
+static int map_ent(struct refs_ns *ns, const struct refs_entry *e,
+		   enum map_what what, refs_map_fn fn, void *ctx)
+{
+	struct map_ctx mc = { fn, ctx, refs_zalloc(DISP_MAX), what };
+	int ret;
+
+	if (!mc.disp)
+		return -ENOMEM;
+	ret = refs_stream_list(ns, e, map_one, &mc);
+	refs_free(mc.disp);
+	return ret;
 }
 
 /**
@@ -75,14 +107,7 @@ static int map_one(void *ctx, const struct refs_stream_ent *se)
 int refs_map_streams_rec(struct refs_volume *vol, const struct refs_recval *rv,
 			 refs_map_fn fn, void *ctx)
 {
-	struct map_ctx mc = { fn, ctx, refs_zalloc(DISP_MAX) };
-	int ret;
-
-	if (!mc.disp)
-		return -ENOMEM;
-	ret = refs_stream_list_rec(vol, rv, map_one, &mc);
-	refs_free(mc.disp);
-	return ret;
+	return map_rec(vol, rv, MAP_STREAMS, fn, ctx);
 }
 
 /**
@@ -97,14 +122,42 @@ int refs_map_streams_rec(struct refs_volume *vol, const struct refs_recval *rv,
 int refs_map_streams(struct refs_ns *ns, const struct refs_entry *e,
 		     refs_map_fn fn, void *ctx)
 {
-	struct map_ctx mc = { fn, ctx, refs_zalloc(DISP_MAX) };
-	int ret;
+	return map_ent(ns, e, MAP_STREAMS, fn, ctx);
+}
 
-	if (!mc.disp)
-		return -ENOMEM;
-	ret = refs_stream_list(ns, e, map_one, &mc);
-	refs_free(mc.disp);
-	return ret;
+/**
+ * refs_map_snapshots_rec() - the stream snapshots Linux shows, of a record
+ *	(spec 014 T001): the files of the stream folder's ":snapshots"
+ * @vol: the volume
+ * @rv: the record
+ * @fn: as for refs_map_streams_rec(); @ms->se->snapshot is set
+ * @ctx: passed to @fn
+ *
+ * Names that cannot be Linux names are skipped with a log line, as for
+ * streams. Whether a snapshot reads is decided when it is opened.
+ *
+ * Return: as refs_map_streams_rec().
+ */
+int refs_map_snapshots_rec(struct refs_volume *vol,
+			   const struct refs_recval *rv, refs_map_fn fn,
+			   void *ctx)
+{
+	return map_rec(vol, rv, MAP_SNAPSHOTS, fn, ctx);
+}
+
+/**
+ * refs_map_snapshots() - the stream snapshots Linux shows, of an entry
+ * @ns: the namespace
+ * @e: the entry
+ * @fn: as for refs_map_snapshots_rec()
+ * @ctx: passed to @fn
+ *
+ * Return: as refs_map_streams_rec().
+ */
+int refs_map_snapshots(struct refs_ns *ns, const struct refs_entry *e,
+		       refs_map_fn fn, void *ctx)
+{
+	return map_ent(ns, e, MAP_SNAPSHOTS, fn, ctx);
 }
 
 static int found_one(void *ctx, const struct refs_map_stream *ms)
@@ -114,7 +167,8 @@ static int found_one(void *ctx, const struct refs_map_stream *ms)
 }
 
 /**
- * refs_map_has_streams() - does an entry have a stream Linux shows
+ * refs_map_has_streams() - does an entry have a stream or a snapshot
+ *	Linux shows (it then has a stream list, spec 014)
  * @ns: the namespace
  * @e: the entry
  * @has: the answer
@@ -127,7 +181,7 @@ int refs_map_has_streams(struct refs_ns *ns, const struct refs_entry *e,
 	int ret;
 
 	*has = false;
-	ret = refs_map_streams(ns, e, found_one, has);
+	ret = map_ent(ns, e, MAP_BOTH, found_one, has);
 	return ret == REFS_ITER_STOP ? 0 : ret;
 }
 

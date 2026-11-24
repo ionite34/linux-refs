@@ -50,6 +50,66 @@
 #define REFS_MINOR_MIN			4	/* F-VBR-011, spec 003 FR-012 */
 #define REFS_MINOR_MAX			14	/* F-VBR-011, spec 003 FR-012 */
 
+/* ReFS 1.x (Server 2012, 2012 R2; spec 016, docs/format/v1x-differences.md) */
+#define REFS_MAJOR_V1X			1	/* F-V1X-002, F-V1X-029 */
+#define REFS_MINOR_V11			1	/* F-V1X-025 (a) */
+#define REFS_MINOR_V12			2	/* F-V1X-002 */
+#define REFS_V1X_BLOCK_SIZE		16384	/* F-V1X-004, F-V1X-030 */
+#define REFS_V1X_BLOCKS_ROUND		4096	/* F-V1X-030: block count rounding */
+#define REFS_V1X_LEN_ROUND		(64ULL << 20)	/* F-V1X-029 */
+#define REFS_V1X_HDR_SIZE		0x30	/* F-V1X-005 */
+#define REFS_V1X_HDR_BLOCK_OFF		0x00	/* F-V1X-005, u64 */
+#define REFS_V1X_HDR_TABLE_HI_OFF	0x10	/* F-V1X-005, u64, zero */
+#define REFS_V1X_HDR_TABLE_OFF		0x18	/* F-V1X-005, u64 */
+#define REFS_V1X_REF_SIZE		0x18	/* F-V1X-006 */
+#define REFS_V1X_REF_BLOCK_OFF		0x00	/* F-V1X-006, u64 */
+#define REFS_V1X_REF_CSUM_TYPE_OFF	0x0A	/* F-V1X-006, F-V1X-030, u8 */
+#define REFS_V1X_REF_DIGEST_POS_OFF	0x0B	/* F-V1X-006, u8: from +0x08 */
+#define REFS_V1X_REF_DIGEST_LEN_OFF	0x0C	/* F-V1X-006, F-V1X-030, u32 */
+#define REFS_V1X_REF_DIGEST_OFF		0x10	/* F-V1X-006 */
+#define REFS_V1X_IHDR_SIZE		0x20	/* F-V1X-011 */
+#define REFS_V1X_IHDR_KIDX_END_OFF	0x18	/* F-V1X-011, u32 */
+#define REFS_V1X_IROOT_SEL_OFF		0x06	/* F-V1X-034, u16: root selector */
+#define REFS_V1X_IROOT_SCHEMA2_OFF	0x10	/* F-V1X-035, u32: schema again */
+#define REFS_V1X_ROW_FLAG_EMBEDDED	0x0008	/* F-V1X-012 */
+#define REFS_V1X_SUPB_BLOCK		0x1E	/* F-V1X-007, F-V1X-031 */
+#define REFS_V1X_SUPB_GUID_OFF		0x30	/* F-V1X-007, 16 bytes */
+#define REFS_V1X_SUPB_KEY_OFF		0x48	/* F-V1X-031, u64: copy key */
+#define REFS_V1X_SUPB_CKPT_LIST_OFF	0x50	/* F-V1X-007, u32 */
+#define REFS_V1X_SUPB_CKPT_COUNT_OFF	0x54	/* F-V1X-007, u32 */
+#define REFS_V1X_SUPB_SELF_REF_OFF	0x58	/* F-V1X-007, u32 */
+#define REFS_V1X_SUPB_SELF_REF_LEN	0x5C	/* F-V1X-007, u32 */
+#define REFS_V1X_SUPB_LIST_MIN		0xA0	/* F-V1X-031 */
+#define REFS_V1X_HDR_BYTE20_OFF		0x20	/* F-V1X-005, F-V1X-031 */
+#define REFS_V1X_CKPT_FMT_OFF		0x30	/* F-V1X-009, F-V1X-032, u16 */
+#define REFS_V1X_CKPT_MAJOR_OFF		0x34	/* F-V1X-009, u16 */
+#define REFS_V1X_CKPT_MINOR_OFF		0x36	/* F-V1X-009, u16 */
+#define REFS_V1X_CKPT_SELF_REF_OFF	0x38	/* F-V1X-009, u32 */
+#define REFS_V1X_CKPT_REF_SIZE_OFF	0x3C	/* F-V1X-009, u32 */
+#define REFS_V1X_CKPT_CLOCK_OFF		0x40	/* F-V1X-008, u64 */
+#define REFS_V1X_CKPT_PAYLOAD_OFF	0x48	/* F-V1X-009, F-V1X-028, u32 */
+#define REFS_V1X_CKPT_PAYLOAD_LEN	0x4C	/* F-V1X-009, F-V1X-028, u32 */
+#define REFS_V1X_CKPT_ROOT_COUNT_OFF	0x58	/* F-V1X-009, u32 */
+#define REFS_V1X_CKPT_ROOT_LIST_OFF	0x5C	/* F-V1X-009, u32 each */
+#define REFS_V1X_CKPT_ROOT_BASE		0x60	/* F-V1X-032: + 4 x count */
+#define REFS_V1X_ROOT_COUNT		6	/* F-V1X-010, F-V1X-032 */
+#define REFS_V1X_VBR_FLAG_PC_DOOMED	0x10	/* F-V1X-029, F-V1X-033 */
+#define REFS_V1X_SI_FILENO_OFF		0x30	/* F-V1X-018, u64 */
+#define REFS_V1X_SI_SIZE_OFF		0x40	/* F-V1X-018, u64 */
+#define REFS_V1X_SI_ALLOC_OFF		0x48	/* F-V1X-018, u64 */
+#define REFS_V1X_SI_REPARSE_OFF		0x64	/* F-V1X-036, u32 */
+#define REFS_V1X_SI_LINKS_OFF		0x70	/* F-V1X-018, F-V1X-037, u16 */
+#define REFS_SCHEMA_REC_V1X		0x110	/* F-V1X-017: files, directories */
+#define REFS_V1X_EXT_VCN		0x00	/* F-V1X-016, u64, blocks */
+#define REFS_V1X_EXT_COUNT		0x08	/* F-V1X-016, u64 */
+#define REFS_V1X_EXT_BLOCK		0x10	/* F-V1X-016, u64 */
+#define REFS_V1X_EXT_CSUM_TYPE		0x1A	/* F-V1X-016, F-V1X-038, u8 */
+#define REFS_V1X_EXT_CSUM_LEN		0x1C	/* F-V1X-016, u32 */
+#define REFS_V1X_EXT_SIZE		0x20	/* F-V1X-016: checksums follow */
+#define REFS_V1X_EXT_KEY_LEN		16	/* F-V1X-016: VCN, count */
+#define REFS_V1X_IROOT_INTEGRITY_OFF	0x16	/* F-V1X-020, F-V1X-038, u16 */
+#define REFS_V1X_INTEGRITY_CRC64	2	/* F-V1X-020 */
+
 /* Common page header (docs/format/btree.md) */
 #define REFS_HDR_SIG_OFF		0x00	/* F-BTREE-001 */
 #define REFS_HDR_VERSION_OFF		0x04	/* F-BTREE-002, u32 */

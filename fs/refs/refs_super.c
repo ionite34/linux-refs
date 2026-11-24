@@ -27,7 +27,7 @@
 enum {
 	OPT_UID, OPT_GID, OPT_UMASK, OPT_FMASK, OPT_DMASK, OPT_FORCE_VERSION,
 	OPT_DRIVELETTER, OPT_NOCSUM, OPT_STREAMS, OPT_STREAMDIR,
-	OPT_CACHE_MB,
+	OPT_CACHE_MB, OPT_WSL,
 };
 
 /* streams= (spec 009 clarification 4) */
@@ -50,6 +50,7 @@ static const struct fs_parameter_spec refs_param_spec[] = {
 	fsparam_enum("streams", OPT_STREAMS, refs_streams_modes),
 	fsparam_string("streamdir", OPT_STREAMDIR),
 	fsparam_u32("cache_mb", OPT_CACHE_MB),
+	fsparam_flag("wsl", OPT_WSL),
 	{}
 };
 
@@ -91,6 +92,9 @@ static int refs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 	case OPT_NOCSUM:
 		o->nocsum = true;
+		break;
+	case OPT_WSL:		/* spec 015 T004 */
+		o->wsl = true;
 		break;
 	case OPT_STREAMS:
 		o->mode = result.uint_32;
@@ -143,6 +147,8 @@ static int refs_show_options(struct seq_file *m, struct dentry *root)
 		seq_printf(m, ",driveletter=%c", o->drive);
 	if (o->nocsum)
 		seq_puts(m, ",nocsum");
+	if (o->wsl)
+		seq_puts(m, ",wsl");
 	if (o->mode != REFS_MAP_FOLDER)
 		seq_printf(m, ",streams=%s",
 			   o->mode == REFS_MAP_XATTR ? "xattr" : "none");

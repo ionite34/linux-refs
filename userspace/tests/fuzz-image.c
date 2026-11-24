@@ -2,8 +2,9 @@
 /*
  * fuzz-image - one input of the fuzz_open harness as a disk image (spec
  * 010 T002), for the kernel campaign: the builder volume the input's
- * first byte selects (as fuzz_open builds it: selector % 12, the first six
- * plain layouts, the second six namespace volumes with directories), with
+ * first byte selects (as fuzz_open builds it: selector % 18, the first
+ * eight plain layouts, the next eight namespace volumes with directories,
+ * then the ReFS 1.1 and 1.2 builder volumes of spec 016), with
  * the input's patches applied by the harness's rules (4-byte offset taken
  * modulo the volume size, 1-byte length cut at the input's end, a patch
  * past the end ignored). Checksums of patched pages are left as patched.
@@ -62,10 +63,19 @@ int main(int argc, char **argv)
 	}
 	close(fd);
 	size = n;
-	sel = in[0] % (2 * RB_NLAYOUTS);
+	/* as fuzz_open: the layouts, the namespace volumes, ReFS 1.1, 1.2 */
+	sel = in[0] % (2 * RB_NLAYOUTS + 2);
 	bp = rb_layouts[sel % RB_NLAYOUTS];
 	refs_user_set_log_quiet(true);
-	if (sel < RB_NLAYOUTS) {
+	if (sel >= 2 * RB_NLAYOUTS) {		/* spec 016 T010 */
+		u64 bytes;
+		u8 *img = rb_v1x_volume(sel - 2 * RB_NLAYOUTS + 1, RB_V1X_OK,
+					&bytes);
+
+		if (!img || refs_memdev_create(img, bytes, &dev))
+			return 1;
+		refs_free(img);
+	} else if (sel < RB_NLAYOUTS) {
 		if (rb_volume_dev(&bp, &dev))
 			return 1;
 	} else {

@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-EXTRACT 1 2026-11-23 "linux-refs 1.1.0" "User Commands"
+.TH REFS-EXTRACT 1 2026-11-24 "linux-refs 1.2.0" "User Commands"
 .nh
 .SH NAME
 refs-extract \- copy files and directory trees out of a ReFS volume
@@ -8,6 +8,7 @@ refs-extract \- copy files and directory trees out of a ReFS volume
 .RB [ \-\-offset
 .IR BYTES " | " \fB\-\-partition\fP " " N ]
 .RB [ \-\-streams ]
+.RB [ \-\-snapshots ]
 .RB [ \-\-driveletter
 .IR X ]
 .RB [ \-\-force ]
@@ -65,7 +66,13 @@ named streams as files
 those of a directory as
 .IR DEST/.refs-streams/<path>/:/<stream> ,
 the layout a mounted volume shows.
-Stream snapshots are not copied.
+.IP \(bu 2
+with
+.BR \-\-snapshots ,
+the stream snapshots of a file as files
+.IR DEST/.refs-streams/<path>/:snapshots/<name> ,
+with the file's times; independent of
+.BR \-\-streams .
 .PP
 Owners, permissions and Windows attributes are not copied: files get mode
 0644 and directories 0755, less the umask.
@@ -95,6 +102,27 @@ also not one that was there before.
 .B \-\-streams
 Copy named streams too (see above).
 .TP
+.B \-\-snapshots
+Also copy the stream snapshots of every file, to
+.IR DEST/.refs-streams/<path>/:snapshots/<name> ;
+counted as snapshots in the summary.
+.TP
+.B \-\-xattrs
+Write the extended attributes of files and directories as the xattrs
+.BI user.refs_ea. NAME
+(the target file system must support user xattrs; values above about
+4 KB need one that takes large values, such as XFS or tmpfs, and an EA that
+cannot be written is reported).
+.TP
+.B \-\-wsl
+Set the owner, group and permission bits of the copies from the metadata
+WSL keeps in extended attributes
+.RB ( $LXUID ,
+.BR $LXGID ,
+.BR $LXMOD );
+setting another owner needs root, a failure is reported and the copy
+stays.
+.TP
 .BI \-\-driveletter " X"
 The drive letter the volume had in Windows (as
 .B X
@@ -116,7 +144,10 @@ Keep the data read before a failure as
 .TP
 .B \-\-json
 Print the summary as one JSON object (files, directories, links,
-hard_links, streams, bytes, failed, names_escaped).
+hard_links, streams, bytes, failed, names_escaped; eas with
+.BR \-\-xattrs ,
+snapshots with
+.BR \-\-snapshots ).
 .TP
 .BI \-\-offset " BYTES" "\fR, \fP" \-\-partition " N" "\fR, \fP" \-\-partitions "\fR, \fP" \-\-cache\-mb " N"
 As in

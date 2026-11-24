@@ -13,8 +13,8 @@ files off them, without Windows. It comes as:
 
 All three share the same core code, so they see a volume the same way.
 
-**Status:** release 1.1.0. Release gate: passed
-([docs/TESTING.md](docs/TESTING.md), section 11).
+**Status:** release 1.2.0. Release gate: passed
+([docs/TESTING.md](docs/TESTING.md), section 12).
 
 ## Safe by design
 
@@ -47,6 +47,8 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it reads
 
+- ReFS 1.1 and 1.2: Windows Server 2012 and 2012 R2, also volumes those
+  versions left on newer Windows (new in 1.2).
 - ReFS 3.1 and 3.4 to 3.14: Windows Server 2016, 2019, 2022 and 2025, and
   Windows 11 (Dev Drives). Volumes upgraded from older versions, and volumes that were
   not shut down cleanly, read too.
@@ -63,10 +65,10 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it does not do (yet)
 
-It cannot read EFS-encrypted files (planned for 1.3), ReFS 1.x (Windows
-Server 2012, planned for 1.2) or ReFS 3.2 and 3.3 (early Windows 10)
-volumes, Storage Spaces (planned for 1.4) or BitLocker volumes (unlock
-those first, for example with dislocker), and it never writes. Exactly what is and is not supported, per version and per
+It cannot read EFS-encrypted files (planned for 1.3), ReFS 3.2 and 3.3
+(early Windows 10) volumes, Storage Spaces (planned for 1.4) or BitLocker
+volumes (unlock those first, for example with dislocker), and it never
+writes. Exactly what is and is not supported, per version and per
 feature: [docs/SUPPORT.md](docs/SUPPORT.md).
 
 ## How it was made and tested
@@ -99,11 +101,10 @@ linux-refs was written with the assistance of Claude AI (Anthropic).
 
 ## Roadmap
 
-Released: 1.0 (ReFS 3.4 to 3.14) and 1.1 (ReFS 3.1, compressed files,
-faster metadata reads).
+Released: 1.0 (ReFS 3.4 to 3.14), 1.1 (ReFS 3.1, compressed files,
+faster metadata reads) and 1.2 (ReFS 1.x, stream snapshots as files,
+extended attributes).
 
-- **1.2:** ReFS 1.x (Windows Server 2012 and 2012 R2), stream snapshots
-  as files, extended attributes.
 - **1.3:** EFS decryption with your own key (tools and FUSE only), more
   kinds of reparse points (WSL file types, sockets, cloud placeholders).
   The first release with security fixes for its series; planned as the

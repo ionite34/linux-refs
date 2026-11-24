@@ -10,10 +10,16 @@ for \\, absolute targets on DRIVE rewritten relative to the link, others
 as stored), the last-write time of every entry (FILETIME to ns), hard
 link groups as one inode, and with --streams every named stream at
 DEST/.refs-streams/<path>/<name> (a directory's own at
-DEST/.refs-streams/<path>/:/<name>, spec 009). Nothing else may be in DEST. Test
-tooling only.
+DEST/.refs-streams/<path>/:/<name>, spec 009), and with --eas PREFIX every
+extended attribute as the xattr PREFIX<NAME> (spec 015: system.refs_ea.
+through the mounts, user.refs_ea. from refs-extract --xattrs), byte for
+byte, and no other xattr with that prefix; with --snapshots every stream
+snapshot of a file at DEST/.refs-streams/<path>/:snapshots/<name> (spec
+014), without it no ":snapshots" folder. Nothing else may be in DEST.
+Test tooling only.
 
-usage: extract-check.py [--driveletter X] [--streams] MANIFEST DEST
+usage: extract-check.py [--driveletter X] [--streams] [--snapshots]
+                        [--eas PREFIX] MANIFEST DEST
 Exit status: 0 equal, 1 differences (printed), 2 usage.
 """
 import argparse
@@ -62,6 +68,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--driveletter")
     ap.add_argument("--streams", action="store_true")
+    ap.add_argument("--snapshots", action="store_true")
+    ap.add_argument("--eas")
     ap.add_argument("manifest")
     ap.add_argument("dest")
     a = ap.parse_args()
@@ -112,6 +120,20 @@ def main():
         if lw is not None and st.st_mtime_ns != (lw - FILETIME_UNIX) * 100:
             diff("last_write", e["path"],
                  f"want {(lw - FILETIME_UNIX) * 100}, got {st.st_mtime_ns}")
+        if a.eas:
+            want = {x["name"].upper(): bytes.fromhex(x["value"])
+                    for x in e.get("eas") or []}
+            try:
+                names = [n for n in os.listxattr(p, follow_symlinks=False)
+                         if n.startswith(a.eas)]
+                got = {n[len(a.eas):]: os.getxattr(p, n, follow_symlinks=False)
+                       for n in names}
+            except OSError as err:
+                got = {"(error)": err.strerror.encode()}
+            if got != want:
+                diff("ea", e["path"],
+                     f"want {sorted(want)}, got {sorted(got)}"
+                     if set(got) != set(want) else "a value differs")
         if a.streams:
             for s in e.get("streams") or []:
                 if s.get("type") == "$SNAPSHOT":
@@ -125,6 +147,24 @@ def main():
                     ok = False
                 if not ok:
                     diff("stream", e["path"], s["name"])
+        if a.snapshots and e["type"] != "dir":
+            for s in e.get("streams") or []:
+                if s.get("type") != "$SNAPSHOT":
+                    continue
+                sp = os.path.join(a.dest, STREAM_DIR, e["path"], ":snapshots",
+                                  s["name"])
+                try:
+                    ok = os.path.getsize(sp) == s["size"] and \
+                        (not s.get("sha256") or sha256(sp) == s["sha256"])
+                except OSError:
+                    ok = False
+                if not ok:
+                    diff("snapshot", e["path"], s["name"])
+    if not a.snapshots:
+        for root, dirs, _ in os.walk(os.path.join(a.dest, STREAM_DIR)):
+            if ":snapshots" in dirs:
+                diff("snapshots without --snapshots",
+                     os.path.relpath(root, a.dest), ":snapshots")
     for g, inodes in sorted(groups.items()):
         if len(inodes) != 1:
             diff("hard link", g, f"{len(inodes)} inodes")

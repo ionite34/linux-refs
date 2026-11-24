@@ -28,6 +28,11 @@
  * @page_size: B+ tree page size (F-BTREE-010, F-BTREE-011)
  * @clusters_per_page: clusters per B+ tree page
  * @clusters_per_container: n of F-CONT-011
+ * @v1x: a ReFS 1.1 or 1.2 volume (spec 016): metadata in 16 KiB blocks
+ *	named by block number, no containers (F-V1X-004); @page_size is the
+ *	block size, @clusters_per_page and @clusters_per_container are 0
+ * @v1x_blocks: 1.x: the volume's metadata blocks, rounded down to a
+ *	multiple of 4,096 (F-V1X-030)
  */
 struct refs_vbr {
 	u64 sectors;
@@ -46,6 +51,8 @@ struct refs_vbr {
 	u32 page_size;
 	u32 clusters_per_page;
 	u64 clusters_per_container;
+	bool v1x;
+	u64 v1x_blocks;
 };
 
 u16 refs_vbr_checksum(const u8 *vbr, size_t len);
@@ -53,5 +60,7 @@ int refs_vbr_parse(const u8 *sector, size_t len, u64 dev_size,
 		   bool force_version, struct refs_vbr *v);
 int refs_read_cluster(struct refs_dev *dev, const struct refs_vbr *v,
 		      u64 lcn, void *buf);
+int refs_read_v1x_block(struct refs_dev *dev, const struct refs_vbr *v,
+			u64 block, void *buf);
 
 #endif /* REFS_VBR_H */
