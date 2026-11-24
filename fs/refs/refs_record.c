@@ -77,15 +77,15 @@ int refs_record_parse(const u8 *val, u32 len, enum refs_rec_kind kind,
 	if (!r->is_dir)
 		r->file_number = refs_le64(si + REFS_SI_FILENO_OFF);
 
-	r->attributes = r->attributes_raw;
 	/*
-	 * Directories: 0x10 is not stored; a 3.4 directory record can hold
-	 * the internal directory bit 0x10000000 instead, never shown
-	 * (F-NS-022)
+	 * Only the bits Windows reports (F-NS-039): internal ones such as
+	 * 0x40000 (has EAs) and the directory form 0x10000000 (a 3.4
+	 * directory record can hold it, F-NS-022) are never shown.
+	 * Directories: 0x10 is not stored but always reported.
 	 */
+	r->attributes = r->attributes_raw & REFS_ATTR_SHOWN_MASK;
 	if (r->is_dir)
-		r->attributes = (r->attributes & ~REFS_ATTR_REF_DIRECTORY) |
-				REFS_ATTR_DIRECTORY;
+		r->attributes |= REFS_ATTR_DIRECTORY;
 	else if (!r->attributes)
 		r->attributes = REFS_ATTR_NORMAL;
 	return 0;

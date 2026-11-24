@@ -16,14 +16,15 @@ fail() {
 	fails=$((fails + 1))
 }
 
-for l in 0 1 2 3 4 5; do
+for l in 0 1 2 3 4 5 6 7; do	# 6, 7: 3.1 (spec 011)
 	"$B/rb-write" "$l" ns "$tmp/v.img" || { fail "rb-write $l"; continue; }
 	ls=$("$B/refs-ls" "$tmp/v.img") || fail "layout $l: root listing"
 	for n in Readme.txt 'café.txt' Docs Many Case; do
 		grep -qxF "$n" <<<"$ls" || fail "layout $l: root lacks $n"
 	done
 	# the hard-linked file exists from 3.7 on (layouts 1, 2, 4, 5)
-	links=$( [[ $l == 0 || $l == 3 ]] && echo 0 || echo 1 )
+	# no hard links on 3.4 (layouts 0, 3) and 3.1 (6, 7; F-V31-010)
+	links=$( [[ $l == 0 || $l == 3 || $l == 6 || $l == 7 ]] && echo 0 || echo 1 )
 	[[ $(grep -cxF hl-c.bin <<<"$ls") == "$links" ]] ||
 		fail "layout $l: hl-c.bin"
 	# -R: every entry once (root 6 + 1 link, Docs 3 + 2 links, Many 100,

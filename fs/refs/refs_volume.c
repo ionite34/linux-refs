@@ -57,7 +57,8 @@ static int any_row(void *ctx, const struct refs_row *row)
  * Signs that the volume holds compressed containers (F-FEAT-029, D): rows
  * in global root 10, or a nonzero count of compressed containers in the
  * container table root's table-specific area (index root +0x28). Only
- * logged: the per-file refusal is in the address translation (F-FEAT-027).
+ * logged, as information: compressed containers are read through
+ * refs_compress.c (spec 013).
  * A table that cannot be read here is left to the code that needs it.
  */
 static void compression_signs(struct refs_volume *vol)
@@ -87,8 +88,32 @@ static void compression_signs(struct refs_volume *vol)
 		refs_page_put(pg);
 	}
 	if (vol->compress_signs)
-		refs_warn("volume shows signs of compression (0x%x); files in compressed containers will be refused",
+		refs_info("volume holds compressed containers (signs 0x%x)",
 			  vol->compress_signs);
+}
+
+/*
+ * The verified-page cache (spec 012): the caller's (the kernel driver's,
+ * with its size), else the environment's; none when it is off or cannot
+ * be made (the volume works without)
+ */
+static void open_pcache(struct refs_volume *vol,
+			const struct refs_open_opts *opts)
+{
+	u64 bytes;
+	const struct refs_pcache_ops *ops;
+
+	if (opts && opts->pcache) {
+		ops = opts->pcache;
+		bytes = opts->pcache_bytes;
+	} else {
+		ops = refs_pcache_default(&bytes);
+	}
+
+	if (ops && bytes)
+		vol->pc.cache = ops->create(bytes);
+	if (vol->pc.cache)
+		vol->pc.cops = ops;
 }
 
 /**
@@ -119,6 +144,8 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 	}
 	vol->dev = dev;
 	vol->nocsum = opts && opts->nocsum;
+	vol->cz_allow = REFS_CZ_ALLOW_DEFAULT |
+			(opts ? opts->unverified & REFS_CZ_ALLOW_OPTIN : 0);
 
 	/* 1. VBR (FR-010 to FR-013) */
 	ret = refs_dev_read(dev, 0, sector, REFS_VBR_SECTOR_SIZE);
@@ -138,6 +165,7 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 	vol->pc.dev = dev;
 	vol->pc.v = &vol->vbr;
 	vol->pc.volsig = vol->sb.volsig;
+	open_pcache(vol, opts);
 
 	/* 4. container table (FR-060, FR-061) */
 	ret = refs_cmap_init(&vol->cmap, &vol->vbr);
@@ -168,9 +196,15 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 		 vol->vbr.major, vol->vbr.minor, vol->vbr.cluster_size,
 		 (unsigned long long)vol->vbr.clusters,
 		 (unsigned long long)vol->ck.clock);
+	/* forms turned on by an option, on driver facts only: once per open */
+	if (vol->cz_allow & ~REFS_CZ_ALLOW_DEFAULT)
+		refs_warn("compressed forms read on driver facts only (0x%x; not tested on real volumes)",
+			  vol->cz_allow & ~REFS_CZ_ALLOW_DEFAULT);
 	*out = vol;
 	return 0;
 fail:
+	if (vol->pc.cache)
+		vol->pc.cops->destroy(vol->pc.cache);
 	refs_cmap_free(&vol->cmap);
 	refs_free(vol);
 	return ret;
@@ -184,6 +218,9 @@ void refs_volume_close(struct refs_volume *vol)
 {
 	if (!vol)
 		return;
+	refs_cz_free(vol);
+	if (vol->pc.cache)
+		vol->pc.cops->destroy(vol->pc.cache);
 	refs_cmap_free(&vol->cmap);
 	refs_free(vol);
 }

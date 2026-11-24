@@ -9,10 +9,10 @@
 # modules for the module variant) from tinyconfig plus the fragments in
 # tests/kernel/config/. Low priority. Everything on /mnt/vm.
 #
-# Usage: tests/kernel/build-kernel.sh VERSION [builtin|module|kasan|fuzz]
+# Usage: tests/kernel/build-kernel.sh VERSION [builtin|module|kasan|fuzz|perf]
 # Prints the path of the bzImage on success.
 set -euo pipefail
-ver=${1:?usage: build-kernel.sh VERSION [builtin|module|kasan|fuzz]}
+ver=${1:?usage: build-kernel.sh VERSION [builtin|module|kasan|fuzz|perf]}
 variant=${2:-builtin}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 K=${REFS_KERNEL_DIR:-/mnt/vm/linux-refs-kernels}
@@ -27,7 +27,7 @@ log() { echo "build-kernel: $*" >&2; }
 
 case $variant in
 builtin) frags=() ;;
-module | kasan) frags=("$repo/tests/kernel/config/$variant.config") ;;
+module | kasan | perf) frags=("$repo/tests/kernel/config/$variant.config") ;;
 # the KASAN kernel with checksum mismatches accepted (spec 010 T001)
 fuzz) frags=("$repo/tests/kernel/config/kasan.config"
 	     "$repo/tests/kernel/config/fuzz.config") ;;

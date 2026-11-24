@@ -21,10 +21,15 @@
 #   --chunks A-B        only chunks A to B (segments; default all)
 #   --vms N             VMs side by side (default 1; the VM lock is shared)
 #   --append ARGS       more kernel arguments (default panic_on_warn=1)
+#   --bases compression the bases are the compressed lab volumes instead
+#                       (cache/compression, spec 013 T008: a trial; at
+#                       about 550 MB of data per mutated copy they are not
+#                       in the default list)
 # Exit status: 0 no finding, 1 findings (listed in DIR/results.log), 2 usage.
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 corpus=0 cdirs=() count=1000 seed=1 range="" vms=1 append="panic_on_warn=1"
+basesel=default
 while [[ ${1:-} == --* ]]; do
 	case $1 in
 	--corpus) corpus=1 ;;
@@ -34,6 +39,7 @@ while [[ ${1:-} == --* ]]; do
 	--chunks) range=$2; shift ;;
 	--vms) vms=$2; shift ;;
 	--append) append=$2; shift ;;
+	--bases) basesel=$2; shift ;;
 	*) echo "campaign: unknown option $1"; exit 2 ;;
 	esac
 	shift
@@ -70,7 +76,16 @@ if ((corpus)); then
 fi
 # the bases: builder volumes once, then lab images
 bases=()
-for l in 0 1 2 3 4 5; do
+if [[ $basesel == compression ]]; then
+	for b in "$C"/compression/*_after.raw; do
+		[[ -f $b ]] && bases+=("$b")
+	done
+elif [[ $basesel != default ]]; then
+	echo "campaign: unknown bases $basesel"
+	exit 2
+fi
+for l in 0 1 2 3 4 5 6 7; do	# 6, 7: 3.1 (spec 011)
+	[[ $basesel == default ]] || break
 	for m in ok ns; do
 		b=$dir/bases/l$l-$m.img
 		[[ -f $b ]] || "$B/rb-write" "$l" "$m" "$b" ||
@@ -80,6 +95,7 @@ for l in 0 1 2 3 4 5; do
 done
 for b in "$C"/refs-3.4/features_c4k_*.vhd "$C"/refs-3.7/features_c64k_*.vhd \
 	"$C"/refs-3.14/features_c4k_*.vhd "$C"/4kn/*.raw; do
+	[[ $basesel == default ]] || break
 	[[ -f $b ]] && bases+=("$b")
 done
 total=$((${#inputs[@]} + count))

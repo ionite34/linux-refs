@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The benchmark's volumes (spec 012 T004, T009), relative to the image
+# cache, one per line: a ReFS lab volume, optionally followed by
+# :NTFS_IMAGE (its NTFS twin, for a diagnostic comparison with ntfs3;
+# owner 2026-11-23: releases are compared with the previous release, not
+# with NTFS). The six base volumes cover 3.4, 3.7 and 3.14 with 4 KiB and
+# 64 KiB clusters; the large volume measures large-file throughput.
+refs-3.4/base_c4k_17763.737.vhd
+refs-3.4/base_c64k_17763.737.vhd
+refs-3.7/base_c4k_20348.5622.vhd
+refs-3.7/base_c64k_20348.5622.vhd
+refs-3.14/base_c4k_26100.33650.vhd
+refs-3.14/base_c64k_26100.33650.vhd
+large/exp039_large.raw

@@ -8,17 +8,34 @@ linux-refs has three parts. Install only what you need:
 | The FUSE driver | `refs-fuse`: mount a volume as a normal user | the above, plus libfuse 3.10 or later |
 | The kernel driver | `mount -t refs` | Linux 6.18 or later and the headers of your kernel |
 
-Distribution packages will follow after the 1.0.0 release. Until then,
-install from source as below. Commands starting with `$` run as your normal
-user, commands starting with `#` as root.
+**Packages:**
+
+- **Arch Linux:** each release on the releases page carries three
+  packages: `linux-refs-tools` (the four tools), `linux-refs-fuse`
+  (`refs-fuse`) and `linux-refs-dkms` (the kernel driver, built by DKMS for
+  every installed kernel; needs `linux-headers` or `linux-lts-headers`).
+  Install them with `# pacman -U` and check them with `sha256sum -c
+  SHA256SUMS`.
+- **Gentoo:** the overlay
+  [linux-refs-overlay](https://github.com/nvaert1986/linux-refs-overlay)
+  has `sys-fs/linux-refs-tools`, `sys-fs/linux-refs-fuse` and
+  `sys-fs/linux-refs-kmod` (the kernel driver, rebuilt with
+  `emerge @module-rebuild` after a kernel update).
+- **Debian and Ubuntu:** no packages, because their kernels are older than
+  6.18. The tools and `refs-fuse` build from source as below; the kernel
+  driver needs Linux 6.18 or later.
+- **Everything else:** from source, as below.
+
+Commands starting with `$` run as your normal user, commands starting with
+`#` as root.
 
 ## Step 1: get the source
 
-Download the release archive `linux-refs-1.0.0.tar.gz` from the releases
+Download the release archive `linux-refs-1.1.0.tar.gz` from the releases
 page and unpack it, or clone the repository at the release tag:
 
 ```
-$ git clone --branch v1.0.0 https://github.com/nvaert1986/linux-refs.git
+$ git clone --branch v1.1.0 https://github.com/nvaert1986/linux-refs.git
 $ cd linux-refs
 ```
 
@@ -28,14 +45,18 @@ For the tools and the FUSE driver:
 
 | Distribution | Command |
 |---|---|
-| Debian, Ubuntu | `# apt install build-essential pkg-config libfuse3-dev fuse3` |
-| Fedora | `# dnf install gcc make pkgconf-pkg-config fuse3-devel fuse3` |
-| openSUSE | `# zypper install gcc make pkg-config fuse3-devel fuse3` |
-| Arch Linux | `# pacman -S --needed base-devel fuse3` |
-| Gentoo | `# emerge --ask --noreplace sys-fs/fuse:3 virtual/pkgconfig` |
+| Debian, Ubuntu | `# apt install build-essential pkg-config libfuse3-dev fuse3 liblz4-dev libzstd-dev` |
+| Fedora | `# dnf install gcc make pkgconf-pkg-config fuse3-devel fuse3 lz4-devel libzstd-devel` |
+| openSUSE | `# zypper install gcc make pkg-config fuse3-devel fuse3 liblz4-devel libzstd-devel` |
+| Arch Linux | `# pacman -S --needed base-devel fuse3 lz4 zstd` |
+| Gentoo | `# emerge --ask --noreplace sys-fs/fuse:3 virtual/pkgconfig app-arch/lz4 app-arch/zstd` |
 
 Leave out the FUSE packages if you do not want `refs-fuse`: the tools build
-without them.
+without them. The LZ4 and ZSTD libraries are for compressed files (ReFS
+compression on Windows Server 2025); each is optional: without one, files
+compressed in its format are refused with a message naming the library.
+The kernel driver uses the kernel's own decompressors (`LZ4_DECOMPRESS`,
+`ZSTD_DECOMPRESS`, built into the kernels of the common distributions).
 
 For the kernel driver, also the headers (build files) of the kernel you
 run:
@@ -123,7 +144,8 @@ otherwise `mount -t refs` loads it when needed.
 
 **After a kernel update** the module has to be built, signed and installed
 again for the new kernel (repeat step 4 after booting it). The packages
-planned after 1.0.0 will do this automatically.
+do this automatically (`linux-refs-dkms` on Arch through DKMS,
+`sys-fs/linux-refs-kmod` on Gentoo with `emerge @module-rebuild`).
 
 **Built into the kernel** instead, for those who build their own kernel:
 

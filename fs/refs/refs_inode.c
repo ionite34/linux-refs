@@ -54,6 +54,7 @@ struct inode *refs_alloc_inode(struct super_block *sb)
 	ri->kind = REFS_K_REAL;
 	ri->sname = NULL;
 	ri->slen = 0;
+	ri->mirror = NULL;
 	return &ri->vfs_inode;
 }
 
@@ -67,6 +68,8 @@ void refs_evict_inode(struct inode *inode)
 {
 	truncate_inode_pages_final(&inode->i_data);
 	refs_file_evict(inode);
+	refs_dirlist_free(REFS_I(inode)->mirror);
+	REFS_I(inode)->mirror = NULL;
 	clear_inode(inode);
 }
 

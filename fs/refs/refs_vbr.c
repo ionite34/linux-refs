@@ -32,10 +32,12 @@ u16 refs_vbr_checksum(const u8 *vbr, size_t len)
 	return sum;
 }
 
+/* 3.1 (Server 2016, spec 011, F-V31-011) and 3.4 to 3.14; not 3.2, 3.3 */
 static bool version_supported(u8 major, u8 minor)
 {
-	return major == REFS_MAJOR && minor >= REFS_MINOR_MIN &&
-	       minor <= REFS_MINOR_MAX;
+	return major == REFS_MAJOR &&
+	       (minor == REFS_MINOR_31 ||
+		(minor >= REFS_MINOR_MIN && minor <= REFS_MINOR_MAX));
 }
 
 /**
@@ -92,16 +94,21 @@ int refs_vbr_parse(const u8 *sector, size_t len, u64 dev_size,
 	/*
 	 * FR-011: only the verified geometry (F-VBR-008, F-VBR-009): 512-byte
 	 * sectors with 8 or 128 sectors per cluster; 4096-byte sectors with
-	 * one sector per cluster on 3.14 (EXP-022; D on 3.4 and 3.7, so
-	 * refused there, and 64 KiB clusters on them were never seen)
+	 * one sector per cluster on 3.14 (EXP-022) and with 1 or 16 on 3.1
+	 * (EXP-089, EXP-090, F-V31-015); D on 3.4 and 3.7, so refused there,
+	 * as 64 KiB clusters on 4096-byte sectors of 3.14 (never seen)
 	 */
 	if (v->sector_size == REFS_VBR_SECTOR_4KN) {
-		if (v->major != REFS_MAJOR || v->minor < REFS_MINOR_4KN) {
+		bool v31 = v->major == REFS_MAJOR && v->minor == REFS_MINOR_31;
+
+		if (!v31 && (v->major != REFS_MAJOR ||
+			     v->minor < REFS_MINOR_4KN)) {
 			refs_err("4096-byte sectors on ReFS %u.%u not supported",
 				 v->major, v->minor);
 			return -EOPNOTSUPP;
 		}
-		if (spc != REFS_VBR_SPC_4KN) {
+		if (spc != REFS_VBR_SPC_4KN &&
+		    !(v31 && spc == REFS_VBR_SPC_4KN_64K)) {
 			refs_err("%u sectors per cluster not supported with 4096-byte sectors",
 				 spc);
 			return -EOPNOTSUPP;
@@ -130,7 +137,16 @@ int refs_vbr_parse(const u8 *sector, size_t len, u64 dev_size,
 	 * clear on 3.4, 3.7 and 3.14 and read normally (F-VBR-029, F-VBR-033)
 	 */
 
-	/* FR-013: container size from the VBR (F-VBR-016) */
+	/*
+	 * FR-013: container size from the VBR (F-VBR-016). 3.1 stores 0 and
+	 * means 64 MiB (F-V31-004, spec 011 FR-002); a 0 on any other version
+	 * stays refused (spec 011 clarification 1).
+	 */
+	if (!v->container_size && v->major == REFS_MAJOR &&
+	    v->minor == REFS_MINOR_31) {
+		v->container_size = REFS_CONT_SIZE_31;
+		v->cont_size_default = true;
+	}
 	if (!v->container_size) {
 		refs_err("container size is zero");
 		return -EOPNOTSUPP;

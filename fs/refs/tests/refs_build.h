@@ -20,7 +20,7 @@
 
 /**
  * struct refs_bparams - layout of a synthetic volume
- * @minor: 4, 7 or 14 (selects the version-specific layout)
+ * @minor: 1, 4, 7 or 14 (selects the version-specific layout)
  * @cluster_size: 4096 or 65536
  * @clusters: volume length in clusters (128 in the layouts)
  */
@@ -88,7 +88,7 @@ struct rb_iroot {
 	u64 rows;
 };
 
-#define RB_NLAYOUTS 6
+#define RB_NLAYOUTS 8
 extern const struct refs_bparams rb_layouts[RB_NLAYOUTS];
 #define RB_VOLSIG 0xd3e0b586U	/* XOR of the builder's GUID words */
 
@@ -229,10 +229,74 @@ struct rb_tree_args {
  * @ns_fault: defect in directory RB_NS_FAULT_DIR (enum rb_ns_fault)
  * @cont4_flags: the flags word (value +0x14, F-FEAT-027) of container 4
  *	in both container tables
+ * @cz: container 4 compressed and compacted into container 5 (needs
+ *	RB_BIG_CLUSTERS clusters; replaces the @csigns root 10 row)
  * @csigns: signs of compression to build (REFS_VOL_SIGN_ROOT10: a row in
  *	global root 10; REFS_VOL_SIGN_COUNT: a nonzero compressed-container
  *	count in both container table roots), F-FEAT-029
  */
+/**
+ * struct rb_cz - container 4 compressed and compacted (spec 013 T004;
+ *	F-FEAT-034 to F-FEAT-037, F-FEAT-048, F-CONT-013, F-CONT-016)
+ * @format: the row's compression format (1 LZ4, 2 ZSTD; others refused)
+ * @bitmap: container 4's allocation bitmap, one bit per cluster
+ * @uph: units per compression header
+ * @nranges: compacted ranges the stream is split into (1 to 4), laid out
+ *	in container 5 in reverse order
+ * @fault: one defect (enum rb_cz_fault)
+ * @sum: the unit checksums (enum rb_cz_sum): CRC-32C (the default), none
+ *	(as below 3.13, F-FEAT-052) or CRC-64 (F-FEAT-053)
+ *
+ * The dense data is cut into RB_CZ_UNIT units (the last one short); even
+ * units of at least 8 KiB are compressed (an LZ4 block or a ZSTD frame
+ * written without a compressor: literals, a run of one byte, five literal
+ * bytes), the others stored raw. Every unit has its CRC-32C.
+ */
+struct rb_cz {
+	u16 format;
+	u64 bitmap;
+	u16 uph;
+	u32 nranges;
+	int fault;
+	int sum;
+};
+
+enum rb_cz_sum {
+	RB_CZ_SUM_CRC32C,
+	RB_CZ_SUM_NONE,
+	RB_CZ_SUM_CRC64,
+};
+
+#define RB_CZ_UNIT		65536
+#define RB_CZ_STREAM_START	210	/* real LCN in container 5 */
+#define RB_CZ_STREAM_MAX	42	/* clusters there up to its end */
+
+enum rb_cz_fault {
+	RB_CZ_OK,
+	RB_CZ_BM_FIRST,		/* the bitmap names another first LCN */
+	RB_CZ_BM_MISSING,	/* no type 3 row */
+	RB_CZ_HDR_GAP,		/* header 1 does not start where 0 ends */
+	RB_CZ_HDR_UNITS,	/* header 0 has more units than per header */
+	RB_CZ_HDR_MISSING,	/* header 0 left out */
+	RB_CZ_UNIT_ORDER,	/* unit 1's end before unit 0's */
+	RB_CZ_UNIT_CSUM,	/* unit 0's checksum wrong */
+	RB_CZ_DECODE,		/* unit 0 decodes one byte short */
+	RB_CZ_CSUM_TYPE,	/* the row's checksum type 2 */
+	RB_CZ_HDR_FLAGS,	/* header 0 without unit checksums */
+	RB_CZ_TARGET,		/* range 0 starts in container 4 itself */
+	RB_CZ_STREAM_LONG,	/* the last header's stream end past the ranges */
+	RB_CZ_BM_TWICE,		/* two type 3 rows (another index too) */
+	RB_CZ_BM_INDEX,		/* the type 3 row has index 1 */
+	RB_CZ_HDR_TWICE,	/* header 0's row twice */
+	RB_CZ_HDR_SHORTVAL,	/* header 0's value cut before its checksums */
+	RB_CZ_NO_HDRS,		/* no type 7 rows */
+	RB_CZ_HDR_ODDLEN,	/* the last header's length not whole clusters */
+	RB_CZ_NFAULTS
+};
+
+u8 rb_cz_byte(const struct refs_bparams *bp, const struct rb_cz *z, u64 coff,
+	      u32 b);
+
 struct rb_vol_opts {
 	u32 nobj;
 	u32 per_leaf;
@@ -245,6 +309,7 @@ struct rb_vol_opts {
 	int ns_fault;
 	unsigned int csigns;
 	u32 cont4_flags;
+	const struct rb_cz *cz;
 };
 
 /**

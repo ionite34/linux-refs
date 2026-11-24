@@ -27,7 +27,7 @@ expect() {
 		fail "layout $1 $2: exit $e, result '$r', expected exit $3, '$4 $5'"
 }
 
-for l in 0 1 2 3 4 5; do
+for l in 0 1 2 3 4 5 6 7; do	# 6, 7: 3.1 (spec 011)
 	expect "$l" ok 0 0 0
 	expect "$l" bad-objtree 1 1 0
 	expect "$l" pair-differ 0 0 1
@@ -42,6 +42,12 @@ for l in 0 1 2 3 4 5; do
 	"$B/rb-write" "$l" ok "$tmp/v.img"
 	"$B/refs-info" --check --json "$tmp/v.img" >"$tmp/j" &&
 		python3 -I -m json.tool "$tmp/j" >/dev/null || fail "layout $l: JSON"
+	# the 3.1 container size note only where the default was used (spec
+	# 011 FR-004; builder volumes have a container size field)
+	grep -q container_size_default "$tmp/j" &&
+		fail "layout $l: container_size_default without the 3.1 default"
+	"$B/refs-info" "$tmp/v.img" | grep -q 'ReFS 3.1 default' &&
+		fail "layout $l: 3.1 default note without the default"
 done
 
 # --offset: a volume behind 1 MiB of zeros

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * refs_kshim.c - kernel back end of the shim: memory, logging and the
- * block-device reader (spec 008 T002).
+ * refs_kshim.c - kernel back end of the shim: memory, logging, the
+ * block-device reader (spec 008 T002) and the decompressors (spec 013).
  */
 #include <linux/blkdev.h>
 #include <linux/highmem.h>
@@ -14,6 +14,13 @@
 #include <linux/crc32.h>
 #if IS_ENABLED(CONFIG_CRC64)
 #include <linux/crc64.h>
+#endif
+/* the kernel's own decompressors (spec 013 clarification 2) */
+#if IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
+#include <linux/lz4.h>
+#endif
+#if IS_ENABLED(CONFIG_ZSTD_DECOMPRESS)
+#include <linux/zstd.h>
 #endif
 
 #include "refs_kernel.h"
@@ -32,7 +39,22 @@ void *refs_zalloc(size_t size)
 }
 
 /**
- * refs_free() - free memory from refs_zalloc()
+ * refs_alloc() - allocate memory that is not zeroed
+ * @size: number of bytes
+ *
+ * Only for buffers the caller fills completely before reading them (the
+ * page data of refs_page_read(), spec 012 T008).
+ *
+ * Context: may sleep.
+ * Return: the memory, or NULL if it cannot be allocated.
+ */
+void *refs_alloc(size_t size)
+{
+	return kvmalloc(size, GFP_KERNEL);
+}
+
+/**
+ * refs_free() - free memory from refs_zalloc() or refs_alloc()
  * @ptr: the memory; NULL is allowed
  */
 void refs_free(void *ptr)
@@ -194,4 +216,110 @@ int refs_bdev_create(struct block_device *bdev, struct refs_dev **out)
 	dev->size = bdev_nr_bytes(bdev);
 	*out = dev;
 	return 0;
+}
+
+#if !IS_ENABLED(CONFIG_LZ4_DECOMPRESS) || !IS_ENABLED(CONFIG_ZSTD_DECOMPRESS)
+/* A codec this kernel lacks: the per-file refusal names the option */
+static int refs_no_codec(const char *name, const char *option)
+{
+	pr_warn_ratelimited("refs: compressed data in %s format: this kernel has no %s decompressor (%s); file refused\n",
+			    name, name, option);
+	return -EOPNOTSUPP;
+}
+#endif
+
+#if IS_ENABLED(CONFIG_ZSTD_DECOMPRESS)
+struct refs_zstd {
+	zstd_dctx *dctx;
+	size_t size;
+	u8 ws[];
+};
+
+static int refs_zstd_decode(void **ctx, const void *src, u32 slen, void *dst,
+			    u32 dlen)
+{
+	struct refs_zstd *z = *ctx;
+	size_t got;
+
+	if (!z) {
+		size_t size = zstd_dctx_workspace_bound();
+
+		z = kvmalloc(sizeof(*z) + size, GFP_KERNEL);
+		if (!z)
+			return -ENOMEM;
+		z->size = size;
+		z->dctx = zstd_init_dctx(z->ws, size);
+		if (!z->dctx) {
+			kvfree(z);
+			return -ENOMEM;
+		}
+		*ctx = z;
+	}
+	/* exactly one frame (F-FEAT-048), all of @src */
+	got = zstd_find_frame_compressed_size(src, slen);
+	if (zstd_is_error(got) || got != slen)
+		return -EINVAL;
+	got = zstd_decompress_dctx(z->dctx, dst, dlen, src, slen);
+	return !zstd_is_error(got) && got == dlen ? 0 : -EINVAL;
+}
+#endif
+
+/**
+ * refs_pcache_default() - the kernel's verified-page cache (spec 012)
+ * @bytes: set to 0
+ *
+ * The kernel driver passes its own cache (refs_kpcache_ops, spec 012
+ * T007) in refs_open_opts; there is no environment default.
+ *
+ * Return: NULL.
+ */
+const struct refs_pcache_ops *refs_pcache_default(u64 *bytes)
+{
+	*bytes = 0;
+	return NULL;
+}
+
+/**
+ * refs_decompress() - decode one compression unit (see refs_shim.h)
+ * @ctx: codec context
+ * @format: 1 LZ4 block, 2 ZSTD frame
+ * @src: stored bytes
+ * @slen: their length
+ * @dst: destination
+ * @dlen: exact uncompressed length
+ *
+ * Context: may sleep (the first ZSTD unit allocates the context).
+ * Return: 0, -EOPNOTSUPP, -ENOMEM or -EINVAL.
+ */
+int refs_decompress(void **ctx, u16 format, const void *src, u32 slen,
+		    void *dst, u32 dlen)
+{
+	if (slen > INT_MAX || dlen > INT_MAX)
+		return -EINVAL;
+	switch (format) {
+	case 1:
+#if IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
+		return LZ4_decompress_safe(src, dst, slen, dlen) == (int)dlen ?
+		       0 : -EINVAL;
+#else
+		return refs_no_codec("LZ4", "CONFIG_LZ4_DECOMPRESS");
+#endif
+	case 2:
+#if IS_ENABLED(CONFIG_ZSTD_DECOMPRESS)
+		return refs_zstd_decode(ctx, src, slen, dst, dlen);
+#else
+		return refs_no_codec("ZSTD", "CONFIG_ZSTD_DECOMPRESS");
+#endif
+	default:
+		return -EINVAL;
+	}
+}
+
+/**
+ * refs_decompress_free() - free a codec context
+ * @ctx: the context, or NULL
+ */
+void refs_decompress_free(void *ctx)
+{
+	kvfree(ctx);
 }

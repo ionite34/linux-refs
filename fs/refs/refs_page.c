@@ -213,6 +213,12 @@ static int parse_node(struct refs_page *pg)
 	if (rs < REFS_IHDR_SIZE || rs % 8 || rs > re || re > ks || ks > ke ||
 	    ke > space || (ke - ks) / REFS_KIDX_ENTRY_SIZE < pg->nrows)
 		return page_bad(pg, "index header bounds");
+	/*
+	 * An inner node leads to its children through its rows: without one
+	 * it is not a node, and every walk takes its last row (nrows - 1)
+	 */
+	if (pg->level && !pg->nrows)
+		return page_bad(pg, "inner node without rows");
 	pg->kidx = pg->ihdr + ks;
 
 	/* every live row (F-BTREE-038, F-BTREE-045) */
@@ -307,7 +313,9 @@ void refs_page_put(struct refs_page *pg)
 {
 	if (!pg)
 		return;
-	if (!pg->borrowed)
+	if (pg->cref)
+		pg->cops->release(pg->cache, pg->cref);
+	else if (!pg->borrowed)
 		refs_free(pg->data);
 	refs_free(pg);
 }
@@ -323,7 +331,10 @@ void refs_page_put(struct refs_page *pg)
  * @out: the page; release with refs_page_put()
  *
  * Every cluster is translated on its own (F-CONT-011). The checksum must
- * be CRC-64 (F-CSUM-012) and match the whole page (F-CSUM-014).
+ * be CRC-64 (F-CSUM-012) and match the whole page (F-CSUM-014). With a
+ * verified-page cache (spec 012) a page read and verified before under
+ * the same real locations, expected checksum and table is taken from it;
+ * the parse runs either way.
  *
  * Return: 0 or a negative errno.
  */
@@ -332,6 +343,7 @@ int refs_page_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 		   unsigned int flags, struct refs_page **out)
 {
 	const struct refs_vbr *v = pc->v;
+	struct refs_pcache_key key;
 	struct refs_page *pg;
 	u32 i;
 	int ret;
@@ -346,19 +358,38 @@ int refs_page_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 		return -ENOMEM;
 	pg->size = v->page_size;
 	pg->table_id = table_id;
-	pg->data = refs_zalloc(pg->size);
-	if (!pg->data) {
-		refs_free(pg);
-		return -ENOMEM;
-	}
 
+	memset(&key, 0, sizeof(key));
+	key.digest = ref->digest;
+	key.table_id = table_id;
+	key.size = pg->size;
+	key.csum_type = ref->csum_type;
 	for (i = 0; i < v->clusters_per_page; i++) {
 		u64 lcn = ref->lcn[i];
 
 		ret = cmap ? refs_vlcn_to_lcn(cmap, lcn, &lcn) : 0;
-		if (!ret)
-			ret = refs_read_cluster(pc->dev, v, lcn,
-						pg->data + i * v->cluster_size);
+		if (ret)
+			goto fail;
+		key.lcn[i] = lcn;
+	}
+	if (pc->cache) {
+		/* a hit: the verified page by reference, not copied (T008) */
+		pg->data = (u8 *)pc->cops->get(pc->cache, &key, &pg->cref);
+		if (pg->data) {
+			pg->cops = pc->cops;
+			pg->cache = pc->cache;
+			goto parse;
+		}
+	}
+	/* filled whole below (every cluster): not zeroed */
+	pg->data = refs_alloc(pg->size);
+	if (!pg->data) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	for (i = 0; i < v->clusters_per_page; i++) {
+		ret = refs_read_cluster(pc->dev, v, key.lcn[i],
+					pg->data + i * v->cluster_size);
 		if (ret)
 			goto fail;
 	}
@@ -369,6 +400,12 @@ int refs_page_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 				     (unsigned long long)ref->lcn[0]);
 		goto fail;
 	}
+	/* the cache takes the buffer over (no copy) when it keeps it */
+	if (pc->cache && !pc->cops->put(pc->cache, &key, pg->data, &pg->cref)) {
+		pg->cops = pc->cops;
+		pg->cache = pc->cache;
+	}
+parse:
 	ret = refs_page_parse(pg, ref->lcn, pc->volsig, table_id, flags);
 	if (ret)
 		goto fail;

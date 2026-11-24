@@ -270,7 +270,6 @@ static void layer_tree(const struct refs_stream *s, const struct refs_layer *l,
 	t->table_id = s->holder;
 	t->cmp = refs_cmp_extent_key;
 	t->compact = true;
-	t->rows_slack = s->simple;	/* F-BTREE-024 */
 }
 
 /* Summary of a stream table in the form the record schema gives */
@@ -340,7 +339,8 @@ static int check_ext(void *ctx, const struct refs_row *row)
 	struct check_ctx *c = ctx;
 	struct refs_stream *s = c->s;
 	struct refs_ext e;
-	u64 first, last;
+	u64 first, got;
+	u32 ci;
 	int ret;
 
 	if (!(row->flags & REFS_ROW_FLAG_COMPACT))
@@ -380,22 +380,13 @@ static int check_ext(void *ctx, const struct refs_row *row)
 		return 0;	/* never read: no translation (F-REC-085) */
 	if (e.lcn > U64_MAX - e.count)
 		return st_bad(s, "extent LCN range");
-	/*
-	 * first and last cluster in one container: with that, contiguous
-	 * real LCNs mean the whole extent lies in its single range
-	 * (F-CONT-011)
-	 */
-	if (e.lcn / (2 * s->vol->cmap.n) !=
-	    (e.lcn + e.count - 1) / (2 * s->vol->cmap.n))
-		return st_bad(s, "extent not inside one container");
-	ret = refs_vlcn_to_lcn(&s->vol->cmap, e.lcn, &first);
-	if (!ret)
-		ret = refs_vlcn_to_lcn(&s->vol->cmap, e.lcn + e.count - 1, &last);
-	if (ret)
+	ret = refs_vlcn_map(&s->vol->cmap, e.lcn, e.count, &first, &got, &ci);
+	if (ret < 0)
 		return ret;
-	if (last - first != e.count - 1)
+	if (got != e.count)
 		return st_bad(s, "extent not inside one container");
-	return 0;
+	/* a compressed container is loaded and checked now (spec 013) */
+	return ret == REFS_XLAT_COMPRESSED ? refs_cz_check(s->vol, ci) : 0;
 }
 
 /* Sizes against the standard information (FR-024, F-REC-084, F-REC-086) */
@@ -817,6 +808,29 @@ static u64 run_bytes(const struct refs_stream *s, const struct run *r, u64 pos,
 }
 
 /*
+ * @n bytes from byte @skip of virtual cluster @vlcn, inside one extent
+ * (checked at open to lie in one range or one compressed container): a
+ * plain container is read in place, a compressed one through
+ * refs_cz_read() (spec 013 T006)
+ */
+static int read_virt(struct refs_stream *s, u64 vlcn, u32 skip, u8 *out,
+		     u64 n)
+{
+	u64 clusters = (skip + n + s->cs - 1) / s->cs, lcn, got;
+	u32 ci;
+	int ret;
+
+	ret = refs_vlcn_map(&s->vol->cmap, vlcn, clusters, &lcn, &got, &ci);
+	if (ret == REFS_XLAT_COMPRESSED)
+		return refs_cz_read(s->vol, ci, lcn, skip, out, n);
+	if (ret)
+		return ret;
+	if (got != clusters)
+		return st_bad(s, "run not inside one container");
+	return refs_dev_read(s->vol->dev, lcn * s->cs + skip, out, n);
+}
+
+/*
  * Bytes [@pos, @pos + @n) of a checksummed run: every unit they touch is
  * read whole and verified first (F-FEAT-008), then the wanted part copied.
  * A mismatch is an I/O error for this read only (FR-051).
@@ -829,18 +843,14 @@ static int read_verified(struct refs_stream *s, const struct run *r, u64 pos,
 	u32 units = (r->ext_len - EXT_SIZE) / s->dsize;
 
 	while (pos < end) {
-		u64 ustart = ext0 + u * s->unit, vlcn, real, take;
+		u64 ustart = ext0 + u * s->unit, vlcn, take;
 		u32 skip;
 		int ret;
 
 		if (u >= units)
 			return st_bad(s, "read past the extent's digests");
 		vlcn = r->ext_lcn + (ustart - ext0) / s->cs;
-		ret = refs_vlcn_to_lcn(&s->vol->cmap, vlcn, &real);
-		if (!ret)
-			ret = refs_dev_read(s->vol->dev,
-					    real * s->cs + ustart % s->cs,
-					    s->ubuf, s->unit);
+		ret = read_virt(s, vlcn, ustart % s->cs, s->ubuf, s->unit);
 		if (ret)
 			return ret;
 		if (s->dsize == 4 ?
@@ -897,7 +907,7 @@ int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
 	}
 	while (pos < end) {
 		struct run r;
-		u64 n, real;
+		u64 n;
 
 		ret = find_run(s, pos / s->cs, &r);
 		if (ret)
@@ -911,11 +921,7 @@ int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
 		} else if (!r.data) {
 			memset(out, 0, n);
 		} else {
-			ret = refs_vlcn_to_lcn(&s->vol->cmap, r.lcn, &real);
-			if (!ret)
-				ret = refs_dev_read(s->vol->dev,
-						    real * s->cs + pos % s->cs,
-						    out, n);
+			ret = read_virt(s, r.lcn, pos % s->cs, out, n);
 			if (ret)
 				return ret;
 		}

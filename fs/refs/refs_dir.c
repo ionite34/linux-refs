@@ -171,14 +171,23 @@ struct refs_dirlist *refs_dirlist_new(void)
 		kfree(l);
 		return NULL;
 	}
+	refcount_set(&l->ref, 1);
 	return l;
 }
 
+/* Another reference to a built listing */
+struct refs_dirlist *refs_dirlist_get(struct refs_dirlist *l)
+{
+	refcount_inc(&l->ref);
+	return l;
+}
+
+/* Drop a reference; the last one frees the listing */
 void refs_dirlist_free(struct refs_dirlist *l)
 {
 	size_t i;
 
-	if (!l)
+	if (!l || !refcount_dec_and_test(&l->ref))
 		return;
 	for (i = 0; i < l->n; i++)
 		kfree(l->d[i]);

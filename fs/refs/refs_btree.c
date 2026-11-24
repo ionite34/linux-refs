@@ -305,9 +305,13 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 		refs_page_put(stack[sp].pg);
 	if (ret == REFS_ITER_STOP)
 		ret = 0;
-	else if (!ret && (ti.pages != max_pages ||
-			  (ti.rows != tree_rows &&
-			   !(t->rows_slack && ti.rows + 1 == tree_rows))))
+	/*
+	 * The root's row count is an upper bound, not an exact count: Windows
+	 * leaves it above the rows (root 11 of Server 2016, 3.4 stream
+	 * tables, empty files given EAs on 3.10) and never checks it; a count
+	 * below the rows walked was never seen (F-BTREE-024, Q-039)
+	 */
+	else if (!ret && (ti.pages != max_pages || ti.rows > tree_rows))
 		ret = tree_bad(t, "page or row counter mismatch");
 out:
 	refs_free(last_key);

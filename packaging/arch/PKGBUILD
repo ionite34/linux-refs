@@ -1,0 +1,74 @@
+# Maintainer: nvaert1986 <25772781+nvaert1986@users.noreply.github.com>
+# SPDX-License-Identifier: GPL-2.0-only
+
+pkgbase=linux-refs
+pkgname=(linux-refs-dkms linux-refs-tools linux-refs-fuse)
+pkgver=1.1.0
+pkgrel=1
+pkgdesc='Read-only ReFS driver for Linux'
+arch=('x86_64')
+url='https://github.com/nvaert1986/linux-refs'
+license=('GPL-2.0-only')
+# a split PKGBUILD lists the packages' dependencies here too (namcap)
+makedepends=('gcc' 'make' 'pkgconf' 'fuse3' 'lz4' 'zstd' 'dkms')
+options=('!debug')
+source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+	'dkms.conf')
+# The release archive cannot hold its own checksum: the PKGBUILD attached to
+# each GitHub release carries the real sha256 of that release's archive.
+sha256sums=('SKIP'
+            'SKIP')
+
+build() {
+	cd "$pkgbase-$pkgver"
+	# upstream's userspace Makefile ignores LDFLAGS; passing them through CFLAGS
+	# (cc forwards the -Wl options at link time) gives full RELRO
+	make tools PREFIX=/usr CFLAGS="$CFLAGS $LDFLAGS"
+}
+
+package_linux-refs-dkms() {
+	pkgdesc='Read-only ReFS kernel driver (DKMS, kernel 6.18 or newer)'
+	arch=('any')
+	depends=('dkms')
+	optdepends=('linux-refs-tools: inspect volumes and extract files'
+		'linux-headers: build the module for the linux kernel'
+		'linux-lts-headers: build the module for the linux-lts kernel')
+
+	cd "$pkgbase-$pkgver"
+	local dest="$pkgdir/usr/src/linux-refs-$pkgver"
+	install -d "$dest/fs/refs"
+	# no tests/ directory: it is only used with REFS_KUNIT=y
+	install -m 0644 fs/refs/Kbuild fs/refs/*.c fs/refs/*.h "$dest/fs/refs/"
+	install -m 0644 "$srcdir/dkms.conf" "$dest/dkms.conf"
+	install -Dm 0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+}
+
+package_linux-refs-tools() {
+	pkgdesc='Read-only ReFS tools: inspect volumes and extract files'
+	# DT_NEEDED of refs-info, refs-ls, refs-cat, refs-extract: libc, liblz4.so.1,
+	# libzstd.so.1; no dlopen
+	depends=('glibc' 'lz4' 'zstd')
+	optdepends=('linux-refs-fuse: mount ReFS volumes through FUSE'
+		'linux-refs-dkms: kernel driver for mount -t refs')
+
+	cd "$pkgbase-$pkgver"
+	local t
+	for t in refs-info refs-ls refs-cat refs-extract; do
+		install -Dm 0755 "userspace/build/$t" "$pkgdir/usr/bin/$t"
+		install -Dm 0644 "man/$t.1" "$pkgdir/usr/share/man/man1/$t.1"
+	done
+	install -Dm 0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+}
+
+package_linux-refs-fuse() {
+	pkgdesc='Mount ReFS volumes read-only through FUSE'
+	# DT_NEEDED of refs-fuse: libc, libfuse3.so.4, liblz4.so.1, libzstd.so.1; no dlopen
+	depends=('glibc' 'fuse3' 'lz4' 'zstd')
+	optdepends=('linux-refs-tools: inspect volumes and extract files'
+		'linux-refs-dkms: kernel driver for mount -t refs')
+
+	cd "$pkgbase-$pkgver"
+	install -Dm 0755 userspace/build/refs-fuse "$pkgdir/usr/bin/refs-fuse"
+	install -Dm 0644 man/refs-fuse.1 "$pkgdir/usr/share/man/man1/refs-fuse.1"
+	install -Dm 0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+}

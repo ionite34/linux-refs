@@ -9,6 +9,7 @@
 
 #include <linux/fs.h>
 #include <linux/mutex.h>
+#include <linux/refcount.h>
 #include <linux/rbtree.h>
 #include <linux/uidgid.h>
 
@@ -31,6 +32,7 @@
  * @nocsum: data checksums are not verified (spec 009 FR-020)
  * @mode: streams= (spec 009 clarification 4)
  * @sdir: streamdir=, or NULL for the default name (kmalloc'd)
+ * @cache_mb: cache_mb=, the verified-page cache in MiB (spec 012 T007)
  */
 struct refs_mount_opts {
 	kuid_t uid;
@@ -42,6 +44,7 @@ struct refs_mount_opts {
 	bool nocsum;
 	enum refs_map_mode mode;
 	char *sdir;
+	unsigned int cache_mb;
 };
 
 /**
@@ -94,6 +97,9 @@ static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
  * @kind: enum refs_kind
  * @sname: REFS_K_SFILE: the stream name as stored (kmalloc'd)
  * @slen: its length in code units
+ * @mirror: REFS_K_MIRROR: its listing, built on the first open and shared
+ *	by later ones (the volume does not change while mounted; spec 012
+ *	T008); freed with the inode. Set under the volume lock.
  * @vfs_inode: the VFS inode
  */
 struct refs_inode_info {
@@ -104,6 +110,7 @@ struct refs_inode_info {
 	u8 kind;
 	u8 *sname;
 	u16 slen;
+	struct refs_dirlist *mirror;
 	struct inode vfs_inode;
 };
 
@@ -161,12 +168,15 @@ struct refs_dirent;
  * @max: room in @d
  * @buf: NAME_BYTES bytes for building a name
  * @sbi: the volume (for inode numbers)
+ * @ref: references (open files and a mirror inode); not changed once
+ *	built
  */
 struct refs_dirlist {
 	struct refs_dirent **d;
 	size_t n, max;
 	char *buf;
 	struct refs_sb_info *sbi;
+	refcount_t ref;
 };
 
 size_t refs_entry_name(const struct refs_entry *e, char *buf);
@@ -174,6 +184,7 @@ struct refs_dirlist *refs_dirlist_new(void);
 int refs_dirlist_add(struct refs_dirlist *l, const char *name, size_t len,
 		     u64 ino, u8 type);
 void refs_dirlist_free(struct refs_dirlist *l);
+struct refs_dirlist *refs_dirlist_get(struct refs_dirlist *l);
 int refs_iterate(struct file *file, struct dir_context *ctx);
 int refs_dir_release(struct inode *inode, struct file *file);
 

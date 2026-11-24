@@ -121,9 +121,10 @@ static int add_obj(void *ctx, const struct refs_object *o)
 	return 0;
 }
 
+/* F-OBJ-001: 71, 72, 74 rows; 0 (not checked) for 3.1, not given there */
 static unsigned int base_objects(unsigned int minor)
 {
-	return minor == 4 ? 71 : minor == 7 ? 72 : 74;	/* F-OBJ-001 */
+	return minor == 1 ? 0 : minor == 4 ? 71 : minor == 7 ? 72 : 74;
 }
 
 /* Open, identity and values against the metadata and the facts */
@@ -160,8 +161,10 @@ static void lab_open_values(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, vol->objtab.first_bad);
 		l->n = 0;
 		KUNIT_EXPECT_EQ(test, refs_obj_iter(vol, add_obj, l), 0);
-		if (!strcmp(images[i].dataset, "base"))
-			KUNIT_EXPECT_EQ(test, l->n, base_objects(images[i].minor));
+		if (!strcmp(images[i].dataset, "base") &&
+		    base_objects(images[i].minor))
+			KUNIT_EXPECT_EQ(test, l->n,
+					base_objects(images[i].minor));
 		refs_volume_close(vol);
 		refs_dev_put(dev);
 	}
@@ -978,7 +981,6 @@ static int first_cluster(struct refs_volume *vol, struct refs_ns *ns,
 		t.table_id = rv.holder;
 		t.cmp = refs_cmp_extent_key;
 		t.compact = true;
-		t.rows_slack = refs_attr_simple_keys(rv.rec.schema);
 		ret = refs_tree_floor(&t, key, sizeof(key), first_row, &vlcn,
 				      NULL);
 	}
@@ -1079,7 +1081,8 @@ static void lab_damage_integrity(struct kunit *test)
 		refs_volume_close(vol);
 		refs_dev_put(dev);
 	}
-	KUNIT_EXPECT_EQ(test, tested, 6);
+	/* the features images of 3.1 (spec 011), 3.4, 3.7, 3.14, both sizes */
+	KUNIT_EXPECT_EQ(test, tested, 8);
 	free(line);
 	free(good);
 	free(buf);

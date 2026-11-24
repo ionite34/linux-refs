@@ -36,10 +36,14 @@ static const u8 rb_guid[16] = {
 };
 
 /* Page reference size: 0x68 on 3.4/3.7, 0x30 on 3.14 (F-CSUM-008, VD-05) */
-/* The six examined layouts: 3.4, 3.7, 3.14 with 4 KiB and 64 KiB clusters */
+/*
+ * The examined layouts: 3.4, 3.7, 3.14 with 4 KiB and 64 KiB clusters, then
+ * 3.1 with both (spec 011; appended so layouts 0 to 5 keep their numbers)
+ */
 const struct refs_bparams rb_layouts[RB_NLAYOUTS] = {
 	{ 4, 4096, 128 }, { 7, 4096, 128 }, { 14, 4096, 128 },
 	{ 4, 65536, 128 }, { 7, 65536, 128 }, { 14, 65536, 128 },
+	{ 1, 4096, 128 }, { 1, 65536, 128 },
 };
 
 /* The VBR of a volume from rb_volume(), checked. */
@@ -103,7 +107,9 @@ void rb_vbr_fix_csum(u8 *sector)
 /* A VBR (F-VBR-001 to F-VBR-024) in a 512-byte sector. */
 void rb_vbr(u8 *sector, const struct refs_bparams *bp)
 {
-	u32 flags = 0x02 | REFS_VBR_FLAG_OLD_OK;	/* F-VBR-020, F-VBR-021 */
+	/* F-VBR-020, F-VBR-021; 3.1: 0x0A, flag 0x04 clear (F-V31-003) */
+	u32 flags = 0x02 | (bp->minor == REFS_MINOR_31 ? 0x08 :
+			    REFS_VBR_FLAG_OLD_OK);
 
 	memset(sector, 0, REFS_VBR_SECTOR_SIZE);
 	memcpy(sector + REFS_VBR_FSNAME_OFF, REFS_VBR_FSNAME,
@@ -218,8 +224,10 @@ void rb_ckpt(u8 *clus, const struct refs_bparams *bp, u64 lcn, u64 clock)
 	rb_put32(clus + REFS_CKPT_REF_SIZE_OFF, rs);
 	rb_put64(clus + REFS_CKPT_CLOCK_OFF, clock);
 	rb_put64(clus + 0x68, clock - 1);				/* F-CKPT-009 */
+	/* 3.1: flags 0 (F-V31-009) */
 	rb_put32(clus + REFS_CKPT_FLAGS_OFF,
-		 v314 ? 0x2 | 0x80 | 0x200 | 0x400 | 0x2000 : 0x2);
+		 v314 ? 0x2 | 0x80 | 0x200 | 0x400 | 0x2000 :
+		 bp->minor == REFS_MINOR_31 ? 0 : 0x2);
 	rb_put32(clus + REFS_CKPT_PAYLOAD_OFF, v314 ? 0x388 : 0x680);
 	rb_put32(clus + REFS_CKPT_PAYLOAD_LEN, 0x20);
 	rb_put32(clus + REFS_CKPT_ROOT_COUNT_OFF, REFS_CKPT_ROOT_COUNT);
@@ -458,10 +466,387 @@ void rb_slot_lcns(const struct refs_bparams *bp, u32 slot, u64 *lcns)
 		lcns[i] = i < cpp ? RB_PAGE_AREA + slot * cpp + i : 0;
 }
 
+/* Compressed container 4 (spec 013 T004): the laid-out stream and rows */
+#define RB_CZ_MAXHDR	64
+struct rb_czlay {
+	const struct rb_cz *z;
+	u8 *stream;
+	u64 slen;
+	u32 nr;
+	u64 rstart[REFS_CONT_MAX_RANGES];
+	u64 rlen[REFS_CONT_MAX_RANGES];
+	u64 rreal[REFS_CONT_MAX_RANGES];
+	u64 roff[REFS_CONT_MAX_RANGES];
+	u32 nhdr;
+	u8 *hval[RB_CZ_MAXHDR];
+	u32 hlen[RB_CZ_MAXHDR];
+	u8 bval[0x38];
+};
+
+static u32 rb_pop64(u64 x)
+{
+	u32 n = 0;
+
+	for (; x; x &= x - 1)
+		n++;
+	return n;
+}
+
+static u64 cz_total(const struct refs_bparams *bp, const struct rb_cz *z)
+{
+	return (u64)rb_pop64(z->bitmap) * bp->cluster_size;
+}
+
+static u8 cz_pat(u64 x)
+{
+	return (u8)(x * 131 + (x >> 8) * 7 + 0x5A);
+}
+
+static u32 cz_ulen(u64 total, u64 u)
+{
+	u64 left = total - u * RB_CZ_UNIT;
+
+	return left < RB_CZ_UNIT ? left : RB_CZ_UNIT;
+}
+
+/* Byte @b of the dense data: literals, a run of one byte, five literals */
+static u8 cz_dense(u64 total, u64 b)
+{
+	u64 u = b / RB_CZ_UNIT, off = b % RB_CZ_UNIT;
+	u32 ulen = cz_ulen(total, u);
+
+	if (off < 4096 || off + 5 >= ulen)
+		return cz_pat(b);
+	return cz_pat(u * RB_CZ_UNIT + 4095);
+}
+
+/* The byte a reader must return: byte @b of container 4's cluster @coff */
+u8 rb_cz_byte(const struct refs_bparams *bp, const struct rb_cz *z, u64 coff,
+	      u32 b)
+{
+	u64 d = rb_pop64(z->bitmap & ((1ULL << coff) - 1));
+
+	return cz_dense(cz_total(bp, z), d * bp->cluster_size + b);
+}
+
+static bool cz_compressed(u64 total, u64 u)
+{
+	return !(u % 2) && cz_ulen(total, u) == RB_CZ_UNIT;
+}
+
+/* An LZ4 length beyond the token's nibble (255s, then the rest) */
+static u32 lz4_len(u8 *p, u32 n)
+{
+	u32 k = 0;
+
+	for (; n >= 255; n -= 255)
+		p[k++] = 255;
+	p[k++] = n;
+	return k;
+}
+
+/*
+ * Unit @u as one raw LZ4 block (F-FEAT-048): 4096 literals, a match of
+ * offset 1 up to five bytes before the end, five literals; @cut makes it
+ * decode one byte short
+ */
+static u32 cz_lz4(u8 *out, u64 total, u64 u, bool cut)
+{
+	u32 ulen = cz_ulen(total, u), m = ulen - 4096 - 5 - cut, k = 0, i;
+	u64 b0 = u * RB_CZ_UNIT;
+
+	out[k++] = 0xFF;
+	k += lz4_len(out + k, 4096 - 15);
+	for (i = 0; i < 4096; i++)
+		out[k++] = cz_dense(total, b0 + i);
+	out[k++] = 1;
+	out[k++] = 0;
+	k += lz4_len(out + k, m - 4 - 15);
+	out[k++] = 0x50;
+	for (i = ulen - 5; i < ulen; i++)
+		out[k++] = cz_dense(total, b0 + i);
+	return k;
+}
+
+static void zblock(u8 *p, u32 size, u32 type, bool last)
+{
+	u32 h = size << 3 | type << 1 | last;
+
+	p[0] = h;
+	p[1] = h >> 8;
+	p[2] = h >> 16;
+}
+
+/*
+ * Unit @u as one ZSTD frame (F-FEAT-048): single segment, 4-byte content
+ * size, no checksum; a raw block of 4096 bytes, an RLE block, a raw block
+ * of five bytes; @cut makes the blocks one byte short of the content size
+ */
+static u32 cz_zstd(u8 *out, u64 total, u64 u, bool cut)
+{
+	u32 ulen = cz_ulen(total, u), m = ulen - 4096 - 5 - cut, k = 0, i;
+	u64 b0 = u * RB_CZ_UNIT;
+
+	rb_put32(out, 0xFD2FB528);
+	out[4] = 0xA0;
+	rb_put32(out + 5, ulen);
+	k = 9;
+	zblock(out + k, 4096, 0, false);
+	k += 3;
+	for (i = 0; i < 4096; i++)
+		out[k++] = cz_dense(total, b0 + i);
+	zblock(out + k, m, 1, false);
+	k += 3;
+	out[k++] = cz_dense(total, b0 + 4095);
+	zblock(out + k, 5, 0, true);
+	k += 3;
+	for (i = ulen - 5; i < ulen; i++)
+		out[k++] = cz_dense(total, b0 + i);
+	return k;
+}
+
+static void cz_free(struct rb_czlay *l)
+{
+	u32 i;
+
+	for (i = 0; i < l->nhdr; i++)
+		refs_free(l->hval[i]);
+	refs_free(l->stream);
+	memset(l, 0, sizeof(*l));
+}
+
+static void cz_key(u8 *k, u32 idx, u32 type)
+{
+	memset(k, 0, 16);
+	rb_put64(k, 4);
+	rb_put32(k + 8, idx);
+	rb_put32(k + 12, type);
+}
+
+/* The stream, the headers, the bitmap and the ranges of @z */
+static int cz_layout(const struct refs_bparams *bp, const struct rb_cz *z,
+		     struct rb_czlay *l)
+{
+	u32 cs = bp->cluster_size, nunits, u, h, r, k;
+	u64 total = cz_total(bp, z), pos = 0, sc, at;
+	u32 *ends, dsize;
+	u64 *csums;
+	u16 type;
+
+	memset(l, 0, sizeof(*l));
+	l->z = z;
+	nunits = (total + RB_CZ_UNIT - 1) / RB_CZ_UNIT;
+	type = z->sum == RB_CZ_SUM_NONE ? REFS_CZ_CSUM_NONE :
+	       z->sum == RB_CZ_SUM_CRC64 ? REFS_CZ_CSUM_CRC64 :
+	       REFS_CZ_CSUM_CRC32C;
+	dsize = type == REFS_CZ_CSUM_NONE ? 0 :
+		type == REFS_CZ_CSUM_CRC64 ? 8 : 4;
+	if (!nunits || !z->uph || !z->nranges ||
+	    z->nranges > REFS_CONT_MAX_RANGES)
+		return -EINVAL;
+	l->nhdr = (nunits + z->uph - 1) / z->uph;
+	if (l->nhdr > RB_CZ_MAXHDR)
+		return -EINVAL;
+	l->stream = refs_zalloc((size_t)RB_CZ_STREAM_MAX * cs);
+	ends = refs_zalloc(nunits * 4);
+	csums = refs_zalloc(nunits * 8);
+	if (!l->stream || !ends || !csums)
+		goto nomem;
+	for (u = 0; u < nunits; u++) {
+		u8 *out = l->stream + pos;
+		u32 n;
+
+		if (pos + RB_CZ_UNIT > (u64)RB_CZ_STREAM_MAX * cs)
+			goto inval;
+		if (cz_compressed(total, u) && z->format == 2)
+			n = cz_zstd(out, total, u, !u && z->fault == RB_CZ_DECODE);
+		else if (cz_compressed(total, u))
+			n = cz_lz4(out, total, u, !u && z->fault == RB_CZ_DECODE);
+		else
+			for (n = 0; n < cz_ulen(total, u); n++)
+				out[n] = cz_dense(total, u * RB_CZ_UNIT + n);
+		csums[u] = z->sum == RB_CZ_SUM_CRC64 ? refs_crc64_nvme(out, n) :
+			   refs_crc32c(out, n);
+		pos += n;
+		ends[u] = pos;
+	}
+	l->slen = pos;
+	if (z->fault == RB_CZ_HDR_ODDLEN && cz_ulen(total, nunits - 1) < 1024)
+		goto inval;
+	if (z->fault == RB_CZ_UNIT_CSUM)
+		csums[0] ^= 1;
+	if (z->fault == RB_CZ_UNIT_ORDER && nunits > 1)
+		ends[1] = ends[0] - 1;
+
+	/* headers (type 7, F-FEAT-035) */
+	for (h = 0; h < l->nhdr; h++) {
+		u32 u0 = h * z->uph, n = nunits - u0 < z->uph ? nunits - u0 :
+								 z->uph;
+		u32 vlen = REFS_CZ_HDR_SIZE + (4 + dsize) * n;
+		u64 ulen = 0, s0 = u0 ? ends[u0 - 1] : 0;
+		bool last = h == l->nhdr - 1;
+		u8 *v = refs_zalloc(vlen);
+
+		if (!v)
+			goto nomem;
+		l->hval[h] = v;
+		l->hlen[h] = vlen;
+		for (k = 0; k < n; k++)
+			ulen += cz_ulen(total, u0 + k);
+		cz_key(v, h, REFS_CZ_ROW_HEADER);
+		rb_put64(v + REFS_CZ_HDR_USTART_OFF, (u64)u0 * RB_CZ_UNIT +
+			 (h == 1 && z->fault == RB_CZ_HDR_GAP ? RB_CZ_UNIT : 0));
+		if (last && z->fault == RB_CZ_HDR_ODDLEN)
+			ulen -= 512;
+		rb_put64(v + REFS_CZ_HDR_ULEN_OFF, ulen);
+		rb_put64(v + REFS_CZ_HDR_SSTART_OFF, s0);
+		rb_put64(v + REFS_CZ_HDR_SLEN_OFF, ends[u0 + n - 1] - s0);
+		rb_put32(v + REFS_CZ_HDR_FLAGS_OFF,
+			 (dsize && (h || z->fault != RB_CZ_HDR_FLAGS) ?
+			  REFS_CZ_HDR_F_CSUMS : 0) |
+			 (last && ulen % RB_CZ_UNIT ? REFS_CZ_HDR_F_SHORT : 0));
+		if (!h && z->fault == RB_CZ_HDR_SHORTVAL)
+			l->hlen[h] = vlen - 4;
+		rb_put32(v + REFS_CZ_HDR_UNITS_OFF, n +
+			 (!h && z->fault == RB_CZ_HDR_UNITS));
+		rb_put32(v + REFS_CZ_HDR_SIZE_OFF, REFS_CZ_HDR_SIZE);
+		rb_put16(v + REFS_CZ_HDR_CSUM_OFF, type);
+		for (k = 0; k < n; k++) {
+			u8 *d = v + REFS_CZ_HDR_SIZE + 4 * n + dsize * k;
+
+			rb_put32(v + REFS_CZ_HDR_SIZE + 4 * k, ends[u0 + k]);
+			if (dsize == 4)
+				rb_put32(d, csums[u0 + k]);
+			else if (dsize == 8)
+				rb_put64(d, csums[u0 + k]);
+		}
+	}
+
+	/* the bitmap (type 3) */
+	cz_key(l->bval, 0, REFS_CZ_ROW_BITMAP);
+	l->bval[REFS_CZ_BM_ONE_OFF] = 1;
+	rb_put64(l->bval + REFS_CZ_BM_FIRST_OFF, 4ULL * 2 * RB_CONT_CLUSTERS +
+		 (z->fault == RB_CZ_BM_FIRST));
+	rb_put64(l->bval + REFS_CZ_BM_BITS_OFF, RB_CONT_CLUSTERS);
+	l->bval[REFS_CZ_BM_DATA_OFF_OFF] = REFS_CZ_BM_DATA_OFF;
+	rb_put64(l->bval + REFS_CZ_BM_DATA_OFF, z->bitmap);
+
+	/* the ranges: pieces of the stream, in reverse order in container 5 */
+	sc = (l->slen + cs - 1) / cs;
+	l->nr = z->nranges;
+	if (sc < l->nr || sc > RB_CZ_STREAM_MAX)
+		goto inval;
+	for (r = 0, at = 0; r < l->nr; r++) {
+		l->rlen[r] = sc / l->nr + (r < sc % l->nr);
+		l->roff[r] = at;
+		at += l->rlen[r];
+	}
+	for (r = l->nr, at = RB_CZ_STREAM_START; r-- > 0;) {
+		l->rreal[r] = at;
+		l->rstart[r] = at + RB_CONT5_VDELTA;
+		at += l->rlen[r];
+	}
+	if (z->fault == RB_CZ_TARGET)
+		l->rstart[0] = 4ULL * 2 * RB_CONT_CLUSTERS;
+	if (z->fault == RB_CZ_STREAM_LONG) {
+		if (l->rlen[l->nr - 1] < 2)
+			goto inval;
+		l->rlen[l->nr - 1]--;
+	}
+	refs_free(ends);
+	refs_free(csums);
+	return 0;
+nomem:
+	refs_free(ends);
+	refs_free(csums);
+	cz_free(l);
+	return -ENOMEM;
+inval:
+	refs_free(ends);
+	refs_free(csums);
+	cz_free(l);
+	return -EINVAL;
+}
+
+/* Container 4's row as compressed and compacted (F-FEAT-027, F-FEAT-034) */
+static void cz_row(u8 *val, const struct refs_bparams *bp,
+		   const struct rb_czlay *l)
+{
+	u32 vlen = rb_cont_vlen(bp), r;
+
+	rb_put32(val + REFS_CONT_FLAGS_OFF,
+		 REFS_CONT_FLAG_COMPRESSED | REFS_CONT_FLAG_COMPACTED);
+	rb_put16(val + REFS_CONT_CZ_FORMAT_OFF, l->z->format);
+	rb_put32(val + REFS_CONT_CZ_UNIT_OFF, RB_CZ_UNIT);
+	rb_put16(val + REFS_CONT_CZ_UPH_OFF, l->z->uph);
+	rb_put16(val + REFS_CONT_CZ_CSUM_OFF,
+		 l->z->fault == RB_CZ_CSUM_TYPE ? 9 :
+		 l->z->sum == RB_CZ_SUM_NONE ? REFS_CZ_CSUM_NONE :
+		 l->z->sum == RB_CZ_SUM_CRC64 ? REFS_CZ_CSUM_CRC64 :
+		 REFS_CZ_CSUM_CRC32C);
+	rb_put32(val + REFS_CONT_RANGE_COUNT_OFF, l->nr);
+	memset(val + vlen - REFS_CONT_RANGE_SIZE, 0, REFS_CONT_RANGE_SIZE);
+	for (r = 0; r < l->nr; r++) {
+		u8 *p = val + vlen - (l->nr - r) * REFS_CONT_RANGE_SIZE;
+
+		rb_put64(p, l->rstart[r]);
+		rb_put64(p + 8, l->rlen[r]);
+	}
+}
+
+/* The stream into container 5's clusters */
+static void cz_put_stream(u8 *vol, const struct refs_bparams *bp,
+			  const struct rb_czlay *l)
+{
+	u32 cs = bp->cluster_size, r;
+
+	for (r = 0; r < l->nr; r++) {
+		u64 from = l->roff[r] * cs, n = l->rlen[r] * cs;
+
+		if (from >= l->slen)
+			continue;
+		if (n > l->slen - from)
+			n = l->slen - from;
+		memcpy(vol + l->rreal[r] * cs, l->stream + from, n);
+	}
+}
+
+/*
+ * Root 10's rows for @l: bitmap (type 3), its copy as type 5 (or a second
+ * type 3 row, index 1, for RB_CZ_BM_TWICE), headers
+ */
+static u32 cz_rows(struct rb_czlay *l, struct rb_row *rows, u8 *b5)
+{
+	int f = l->z->fault;
+	u32 n = 0, h;
+
+	memcpy(b5, l->bval, sizeof(l->bval));
+	rb_put32(b5 + REFS_CZ_KEY_TYPE_OFF, f == RB_CZ_BM_TWICE ? 3 : 5);
+	if (f == RB_CZ_BM_TWICE)
+		rb_put32(b5 + REFS_CZ_KEY_INDEX_OFF, 0);
+	if (f == RB_CZ_BM_INDEX)
+		rb_put32(l->bval + REFS_CZ_KEY_INDEX_OFF, 1);
+	if (f != RB_CZ_BM_MISSING)
+		rows[n++] = (struct rb_row){ l->bval, 16, l->bval,
+					     sizeof(l->bval), 0, false };
+	rows[n++] = (struct rb_row){ b5, 16, b5, sizeof(l->bval), 0, false };
+	for (h = 0; h < l->nhdr && f != RB_CZ_NO_HDRS; h++) {
+		if (!h && f == RB_CZ_HDR_MISSING)
+			continue;
+		rows[n++] = (struct rb_row){ l->hval[h], 16, l->hval[h],
+					     l->hlen[h], 0, false };
+		if (!h && f == RB_CZ_HDR_TWICE) {
+			rows[n] = rows[n - 1];
+			n++;
+		}
+	}
+	return n;
+}
+
 /* A container table page at @slot with table ID @tid; its reference */
 static void rb_cont_table(u8 *vol, u8 *page, const struct refs_bparams *bp,
 			  u32 slot, u64 tid, u8 *ref, u64 ncompressed,
-			  u32 cont4_flags)
+			  u32 cont4_flags, const struct rb_czlay *cz)
 {
 	u8 keys[RB_NCONTS + 2][REFS_CONT_KEY_LEN], vals[RB_NCONTS + 2][0xE0];
 	struct rb_row rows[RB_NCONTS + 2] = {};
@@ -475,6 +860,8 @@ static void rb_cont_table(u8 *vol, u8 *page, const struct refs_bparams *bp,
 		rb_cont_row(keys[i], vals[i], bp, c[0], c[1], c[2], 1);
 		if (c[0] == 4)		/* F-FEAT-027 */
 			rb_put32(vals[i] + REFS_CONT_FLAGS_OFF, cont4_flags);
+		if (c[0] == 4 && cz)
+			cz_row(vals[i], bp, cz);
 		rows[i].key = keys[i];
 		rows[i].klen = REFS_CONT_KEY_LEN;
 		rows[i].val = vals[i];
@@ -496,7 +883,7 @@ static void rb_cont_table(u8 *vol, u8 *page, const struct refs_bparams *bp,
  * refs_free().
  */
 static u8 *rb_volume_base(const struct refs_bparams *bp, u64 ncompressed,
-			  u32 cont4_flags)
+			  u32 cont4_flags, const struct rb_czlay *cz)
 {
 	u32 cs = bp->cluster_size;
 	u64 bytes = rb_bytes(bp);
@@ -515,9 +902,9 @@ static u8 *rb_volume_base(const struct refs_bparams *bp, u64 ncompressed,
 	rb_supb(vol + (bp->clusters - 2) * cs, bp, bp->clusters - 2);
 	rb_supb(vol + (bp->clusters - 3) * cs, bp, bp->clusters - 3);
 	rb_cont_table(vol, page, bp, RB_SLOT_CONT, 0x0B, ref7, ncompressed,
-		      cont4_flags);
+		      cont4_flags, cz);
 	rb_cont_table(vol, page, bp, RB_SLOT_CONT2, 0x0C, ref8, ncompressed,
-		      cont4_flags);
+		      cont4_flags, cz);
 	for (c = 0; c < 2; c++) {
 		u64 lcn = c ? RB_CKPT_LCN1 : RB_CKPT_LCN0;
 		u8 *ck = vol + lcn * cs;
@@ -682,8 +1069,12 @@ int rb_tree_build(u8 *vol, const struct rb_tree_args *a, u8 *root_ref,
 			}
 			if (root) {
 				pages_below = total;
-				if (fault == RB_FAULT_ROWS)
-					n++;
+				/*
+				 * a count below the rows: one above them is
+				 * allowed (an upper bound, F-BTREE-024)
+				 */
+				if (fault == RB_FAULT_ROWS && n)
+					n--;
 				if (fault == RB_FAULT_PAGES)
 					pages_below++;
 				if (fault == RB_FAULT_LAST_FLAG)
@@ -788,7 +1179,7 @@ static int rb_place(u8 *vol, struct rb_region *rg, int nrg,
 		    struct rb_tree_args *a, const struct rb_row *rows, u32 n,
 		    u8 *ref)
 {
-	u32 np;
+	u32 np = 0;
 	int i, ret = -ENOSPC;
 
 	for (i = 0; i < nrg; i++) {
@@ -906,6 +1297,7 @@ u8 *rb_volume_ex(const struct refs_bparams *bp, const struct rb_vol_opts *o)
 	static const u64 row_ids[2] = { 1, 2 };
 	struct rb_vol_opts def = { .nobj = 3, .per_leaf = 8 };
 	struct rb_objctx *oc;
+	struct rb_czlay *cz = NULL;
 	struct rb_tree_args a = {};
 	u8 *vol, ref[2][REFS_REF_SIZE_SMALL];
 	u64 next = RB_CONT3_START, ids[RB_MAX_ALLOBJ];
@@ -916,11 +1308,21 @@ u8 *rb_volume_ex(const struct refs_bparams *bp, const struct rb_vol_opts *o)
 		o = &def;
 	if (o->nobj > RB_MAX_OBJ)
 		return NULL;
+	if (o->cz) {
+		cz = refs_zalloc(sizeof(*cz));
+		if (!cz || bp->clusters < RB_BIG_CLUSTERS ||
+		    cz_layout(bp, o->cz, cz)) {
+			refs_free(cz);
+			return NULL;
+		}
+	}
 	vol = rb_volume_base(bp, o->csigns & REFS_VOL_SIGN_COUNT ? 1 : 0,
-			     o->cont4_flags);
+			     o->cont4_flags, cz);
 	oc = refs_zalloc(sizeof(*oc));
 	if (!vol || !oc)
 		goto fail;
+	if (cz)
+		cz_put_stream(vol, bp, cz);
 	if (o->ns) {
 		ids[nids++] = 0x7;
 		ids[nids++] = 0x8;
@@ -1036,8 +1438,21 @@ u8 *rb_volume_ex(const struct refs_bparams *bp, const struct rb_vol_opts *o)
 		page = refs_zalloc(rb_page_size(bp));
 		if (!page)
 			goto fail;
-		if (i == REFS_ROOT_COMPRESSION &&
-		    (o->csigns & REFS_VOL_SIGN_ROOT10)) {
+		if (i == REFS_ROOT_COMPRESSION && cz) {
+			struct rb_row *rows;
+			u8 b5[sizeof(cz->bval)];
+
+			rows = refs_zalloc((RB_CZ_MAXHDR + 3) * sizeof(*rows));
+			if (!rows) {
+				refs_free(page);
+				goto fail;
+			}
+			ir.rows = cz_rows(cz, rows, b5);
+			rb_page(page, bp, lcns, g->table_id, 0, &ir, rows,
+				ir.rows);
+			refs_free(rows);
+		} else if (i == REFS_ROOT_COMPRESSION &&
+			   (o->csigns & REFS_VOL_SIGN_ROOT10)) {
 			/* one compression header row (F-FEAT-029): invented */
 			static const u8 k[16] = { 3, 0, 0, 0, 0, 0, 0, 0,
 						  0, 0, 0, 0, 7 };
@@ -1068,9 +1483,15 @@ u8 *rb_volume_ex(const struct refs_bparams *bp, const struct rb_vol_opts *o)
 		rb_ckpt_set_root(vol + lcn * cs, bp, REFS_ROOT_OBJECT2, ref[1]);
 	}
 	refs_free(oc);
+	if (cz)
+		cz_free(cz);
+	refs_free(cz);
 	return vol;
 fail:
 	refs_free(oc);
+	if (cz)
+		cz_free(cz);
+	refs_free(cz);
 	refs_free(vol);
 	return NULL;
 }
@@ -1101,6 +1522,8 @@ u32 rb_rec_schema(const struct refs_bparams *bp, bool dir)
 		return dir ? REFS_SCHEMA_DIRREC_314 : REFS_SCHEMA_FILE_314;
 	if (bp->minor >= 7)
 		return dir ? REFS_SCHEMA_DIRREC_37 : REFS_SCHEMA_FILE_37;
+	if (bp->minor == REFS_MINOR_31)		/* F-V31-006 */
+		return dir ? REFS_SCHEMA_DIRREC_31 : REFS_SCHEMA_FILE_31;
 	return dir ? REFS_SCHEMA_DIRREC_34 : REFS_SCHEMA_FILE_34;
 }
 
@@ -1264,6 +1687,8 @@ static void rb_summary(u8 *emb, bool form34, const struct rb_sum *s)
 
 static u32 rb_stream_schema(const struct refs_bparams *bp)
 {
+	if (bp->minor == REFS_MINOR_31)		/* F-V31-007 */
+		return REFS_SCHEMA_STREAM_120;
 	return bp->minor >= 14 ? REFS_SCHEMA_STREAM_200 : REFS_SCHEMA_STREAM_1A0;
 }
 
@@ -1389,7 +1814,7 @@ int rb_stream_table_ml(u8 *vol, const struct refs_bparams *bp, bool form34,
 	u32 size = (n ? n : 1) * 0x20;
 	u8 *rv = refs_zalloc(size), ref[REFS_REF_SIZE_SMALL];
 	struct rb_row *rows = refs_zalloc((n ? n : 1) * sizeof(*rows));
-	u32 np;
+	u32 np = 0;
 	int ret = -ENOMEM;
 
 	if (rv && rows && rb_ext_rows(bp, e, n, vol, rv, size, rows))

@@ -2,23 +2,22 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # lab-pass.sh: every lab image through the kernel test VM (spec 008 T008
-# to T011), in batches of at most 26 disks, one VM per batch, one after
+# to T011), in batches (a batch of more than 24 disks over several VMs), one after
 # the other (run.sh takes the VM lock for each):
-#   a  the 12 VHDs of refs-3.{4,7,14}, two damaged copies (only the
+#   a  the 16 VHDs of refs-3.{1,4,7,14}, two damaged copies (only the
 #      damaged file fails with EIO; with nocsum it reads as stored),
 #      cache/efs (encrypted files refused)
-#   b  upgrade, upgrade31 mid/after, 4kn, win11
-#   g  compression (the files in compressed containers refused),
+#   b  upgrade, upgrade31 (before, mid, after), 4kn, win11
+#   g  compression (every file read, spec 013),
 #      cache/reparse (raw reparse data as an xattr), ZERO (not ReFS)
 #   c  cache/large (about 34 GiB of file data)
 #   d  cache/capped (ReFS 3.5, 3.6, 3.8 to 3.13; F-V3X-013)
-#   e, f  fault-injected builder volumes (rb-write, 8 modes; e: layouts
-#      0 to 2, f: 3 to 5): mounted and walked, no report, oops, hang
-#      or write (spec 008 SC-004)
-# Skipped: upgrade31 before images, ReFS 3.1 on 4096-byte sectors and
-# ReFS 1.x (release 1.1 and 1.2).
+#   e, f, h  fault-injected builder volumes (rb-write, 8 modes; e: layouts
+#      0 to 2, f: 3 to 5, h: the 3.1 layouts 6 and 7, spec 011): mounted
+#      and walked, no report, oops, hang or write (spec 008 SC-004)
+# Skipped: ReFS 1.x (release 1.2).
 #
-# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g c d e f)
+# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g c d e f h)
 # A batch holds at most 25 images (with the output disk, vda to vdz).
 # Cache from REFS_CACHE (default ~/Projects/linux-refs-images/cache);
 # damaged copies in /mnt/vm/linux-refs-work, made on first use.
@@ -48,7 +47,7 @@ meta_opts() {
 	return 0
 }
 
-a=("$C"/refs-3.4/*.vhd "$C"/refs-3.7/*.vhd "$C"/refs-3.14/*.vhd)
+a=("$C"/refs-3.1/*.vhd "$C"/refs-3.4/*.vhd "$C"/refs-3.7/*.vhd "$C"/refs-3.14/*.vhd)
 for v in "$C"/refs-3.14/features_c4k_*.vhd "$C"/refs-3.7/features_c64k_*.vhd; do
 	[[ -f $v ]] || continue
 	n=$(basename "$v" .vhd)
@@ -69,17 +68,13 @@ for r in "$C"/efs/*.raw; do
 done
 
 # shellcheck disable=SC2034 # used through the nameref below
-b=("$C"/upgrade/*.raw "$C"/upgrade31/*_mid.raw "$C"/upgrade31/*_after.raw
-   "$C"/win11/refs-3.14/*.vhd)
-# 4kn: 3.14 only; ReFS 3.1 on 4096-byte sectors (EXP-089, EXP-090) is
-# release 1.1 (refused in 1.0)
-for r in "$C"/4kn/*.raw; do
-	[[ -f $r && $(jq -r .refs_version "${r%.raw}.meta.json") != 3.1 ]] &&
-		b+=("$r")
-done
+b=("$C"/upgrade/*.raw "$C"/upgrade31/*.raw
+   "$C"/4kn/*.raw "$C"/win11/refs-3.14/*.vhd)
 g=()
+# compressed containers are read (spec 013): no refused count from the
+# images' metadata, which records what 1.0 refused
 for r in "$C"/compression/*.raw; do
-	[[ -f $r ]] && g+=("$r$(meta_opts "$r")")
+	[[ -f $r ]] && g+=("$r")
 done
 for r in "$C"/reparse/*.raw; do	# spec 009 T011
 	[[ -f $r ]] && g+=("$r")
@@ -100,26 +95,41 @@ done
 
 # fault-injected builder volumes, made on first use
 modes="bad-objtree pair-differ bad-objtab bad-supb ns ns-badrec vbr-upgraded vbr-older"
-e=() f=()
+e=() f=() h=()
 mkdir -p "$W/hostile"
-for l in 0 1 2 3 4 5; do
+for l in 0 1 2 3 4 5 6 7; do
 	for m in $modes; do
 		v=$W/hostile/l$l-$m.img
 		[[ -f $v ]] || "$B/rb-write" "$l" "$m" "$v" ||
 			{ echo "lab-pass: rb-write $l $m failed"; exit 1; }
-		if ((l < 3)); then e+=("$v::hostile"); else f+=("$v::hostile"); fi
+		if ((l < 3)); then
+			e+=("$v::hostile")
+		elif ((l < 6)); then
+			f+=("$v::hostile")
+		else
+			h+=("$v::hostile")	# 3.1 (spec 011 T005)
+		fi
 	done
 done
 
 fail=0
-for x in "${@:-a b g c d e f}"; do
+for x in "${@:-a b g c d e f h}"; do
 	for y in $x; do
 		declare -n arr=$y
 		t=900
 		[[ $y == c ]] && t=3000
 		echo "=== batch $y (${#arr[@]} disks) $(date +%T)"
-		REFS_LOG_DIR=$L VM_TIMEOUT=$t tests/kernel/run.sh "$bz" "${arr[@]}" ||
-			fail=1
+		# at most 24 disks per VM (run.sh takes 25 with ZERO); a batch
+		# that grew past that runs in several VMs, one after the other,
+		# each with its own log folder (run.sh names its log after the
+		# kernel, so a second VM would overwrite the first one's log)
+		for ((i = 0; i < ${#arr[@]}; i += 24)); do
+			lp=$L
+			((${#arr[@]} > 24)) && lp=$L/vm$((i / 24 + 1)) &&
+				mkdir -p "$lp"
+			REFS_LOG_DIR=$lp VM_TIMEOUT=$t tests/kernel/run.sh "$bz" \
+				"${arr[@]:i:24}" || fail=1
+		done
 		echo "=== batch $y done $(date +%T)"
 		unset -n arr
 	done

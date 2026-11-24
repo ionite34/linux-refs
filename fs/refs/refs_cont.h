@@ -10,18 +10,42 @@
 #include "refs_page.h"
 
 /**
+ * struct refs_czrow - the compression fields of a compacted container's row
+ * (F-FEAT-034, F-CONT-013)
+ * @format: compression format (REFS_CZ_FORMAT_*)
+ * @uph: units per compression header
+ * @csum: checksum type of the units
+ * @unit: unit size in bytes (uncompressed)
+ * @nranges: compacted ranges, 1 to REFS_CONT_MAX_RANGES
+ * @rstart: each range's start, a virtual LCN in another container
+ * @rlen: each range's length in clusters
+ */
+struct refs_czrow {
+	u16 format;
+	u16 uph;
+	u16 csum;
+	u32 unit;
+	u32 nranges;
+	u64 rstart[REFS_CONT_MAX_RANGES];
+	u64 rlen[REFS_CONT_MAX_RANGES];
+};
+
+/**
  * struct refs_cont - one container (F-CONT-002 to F-CONT-009)
  * @id: container ID
- * @start: real start LCN of its single range
- * @len: length of the range in clusters
+ * @start: real start LCN of its single range (the first compacted range,
+ *	a virtual LCN, for a compacted container)
+ * @len: length of that range in clusters
  * @flags: the u32 at value +0x14 (F-FEAT-027): bit 0x2 compressed, 0x8
- *	compacted; translation refuses both
+ *	compacted
+ * @cz: index of its compression fields in the map's @cz, or U32_MAX
  */
 struct refs_cont {
 	u64 id;
 	u64 start;
 	u64 len;
 	u32 flags;
+	u32 cz;
 };
 
 /**
@@ -31,6 +55,9 @@ struct refs_cont {
  * @max: room in @e
  * @count: containers in @e
  * @e: the containers
+ * @czmax: room in @cz
+ * @czcount: compacted containers in @cz
+ * @cz: the compression fields of compacted containers
  */
 struct refs_cmap {
 	u64 n;
@@ -38,7 +65,13 @@ struct refs_cmap {
 	u32 max;
 	u32 count;
 	struct refs_cont *e;
+	u32 czmax;
+	u32 czcount;
+	struct refs_czrow *cz;
 };
+
+/* refs_vlcn_map(): the run lies in a compressed container */
+#define REFS_XLAT_COMPRESSED	1
 
 int refs_cmap_init(struct refs_cmap *m, const struct refs_vbr *v);
 void refs_cmap_free(struct refs_cmap *m);
@@ -48,5 +81,7 @@ int refs_cmap_load(struct refs_cmap *m, const struct refs_pctx *pc,
 int refs_cmap_load_pair(struct refs_cmap *m, const struct refs_pctx *pc,
 			const struct refs_ckpt *ck, int *copy);
 int refs_vlcn_to_lcn(const struct refs_cmap *m, u64 vlcn, u64 *lcn);
+int refs_vlcn_map(const struct refs_cmap *m, u64 vlcn, u64 n, u64 *lcn,
+		  u64 *count, u32 *ci);
 
 #endif /* REFS_CONT_H */

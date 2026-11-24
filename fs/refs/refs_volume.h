@@ -8,6 +8,7 @@
 
 #include "refs_btree.h"
 #include "refs_ckpt.h"
+#include "refs_compress.h"
 #include "refs_cont.h"
 
 /**
@@ -15,10 +16,18 @@
  * @force_version: accept a 3.x version outside 3.4 to 3.14 (logged)
  * @nocsum: do not compare data checksums (integrity streams) for
  *	recovery; metadata checksums stay on (spec 009 clarification 3)
+ * @unverified: compressed forms to read on driver facts only
+ *	(REFS_CZ_ALLOW_OPTIN bits, from refs_cz_unverified(); logged)
+ * @pcache: the verified-page cache to use instead of the environment's
+ *	default (refs_pcache_default()), or NULL
+ * @pcache_bytes: its size per volume; 0 with @pcache set: no cache
  */
 struct refs_open_opts {
 	bool force_version;
 	bool nocsum;
+	unsigned int unverified;
+	const struct refs_pcache_ops *pcache;
+	u64 pcache_bytes;
 };
 
 /**
@@ -34,6 +43,9 @@ struct refs_open_opts {
  * @compress_signs: signs of compression found at open (F-FEAT-029):
  *	REFS_VOL_SIGN_ROOT10, REFS_VOL_SIGN_COUNT; logged, never fatal
  * @nocsum: data checksums are not compared (refs_open_opts)
+ * @cz_allow: compressed forms the facts do not verify yet, read anyway
+ *	(REFS_CZ_ALLOW_*; REFS_CZ_ALLOW_DEFAULT at open, tests turn more on)
+ * @cz: compression state, loaded on first use (refs_compress.c)
  */
 struct refs_volume {
 	struct refs_dev *dev;
@@ -46,6 +58,8 @@ struct refs_volume {
 	struct refs_tree_pair objtab;
 	unsigned int compress_signs;
 	bool nocsum;
+	unsigned int cz_allow;
+	struct refs_cz *cz;
 };
 
 #define REFS_VOL_SIGN_ROOT10	0x1	/* global root 10 holds rows */

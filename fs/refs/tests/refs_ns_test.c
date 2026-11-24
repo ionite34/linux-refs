@@ -292,10 +292,14 @@ static void ns_row_parser(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, e.ref_reparse_tag, 0xA0000003);
 	row.val_len = 84;
 	KUNIT_EXPECT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
-	val[80] = 1;		/* the 3.14 tail must be zero */
-	KUNIT_EXPECT_EQ(test, refs_ns_row_entry(&row, 0x600, &e),
-			-REFS_EFSCORRUPTED);
-	val[80] = 0;
+	/* a subdirectory with EAs: its EA size in the tail (F-NS-017) */
+	rb_put16(val + 0x48, 30);
+	rb_put16(val + 0x4A, 6);
+	val[80] = 1;		/* not checked: Windows copies the tail */
+	KUNIT_EXPECT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+	KUNIT_EXPECT_TRUE(test, e.is_dir);
+	KUNIT_EXPECT_EQ(test, e.dir_id, 0x701);
+	memset(val + 0x48, 0, 12);
 	row.val_len = 80;
 	KUNIT_EXPECT_EQ(test, refs_ns_row_entry(&row, 0x600, &e),
 			-REFS_EFSCORRUPTED);

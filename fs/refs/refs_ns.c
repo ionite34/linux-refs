@@ -19,7 +19,7 @@
 #define NAME_FILE	1	/* F-NS-008 */
 #define NAME_REF	2	/* F-NS-009 */
 #define REF_LEN		72	/* F-NS-017: 3.4 and 3.7 */
-#define REF_LEN_314	84	/* F-NS-017, VD-24: 3.14, 12 zero bytes more */
+#define REF_LEN_314	84	/* F-NS-017: 3.10 and 3.14, 12 bytes more */
 #define REF_FILENO	0x00	/* F-NS-010 */
 #define REF_DIR		0x08	/* F-NS-011 */
 #define REF_TAG		0x44	/* F-NS-016 */
@@ -277,12 +277,11 @@ int refs_ns_row_entry(const struct refs_row *row, u64 dir_id,
 		return -EOPNOTSUPP;
 	if (row->val_len != REF_LEN && row->val_len != REF_LEN_314)
 		return ns_bad(dir_id, "reference size");
-	if (row->val_len == REF_LEN_314) {
-		static const u8 zeros[REF_LEN_314 - REF_LEN];
-
-		if (memcmp(row->val + REF_LEN, zeros, sizeof(zeros)))
-			return ns_bad(dir_id, "reference tail");
-	}
+	/*
+	 * The twelve bytes after 0x48 of the 84-byte form hold the EA size of
+	 * a subdirectory with EAs, zero otherwise; Windows copies them
+	 * unchecked, so they are not checked here either (F-NS-017, Q-038)
+	 */
 	e->file_number = refs_le64(row->val + REF_FILENO);
 	e->dir_id = refs_le64(row->val + REF_DIR);
 	e->ref_reparse_tag = refs_le32(row->val + REF_TAG);

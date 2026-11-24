@@ -15,7 +15,13 @@
  * "REFS-TEST: ok NAME" or "REFS-TEST: FAIL NAME: detail"; then the VM
  * ends (reboot with QEMU's -no-reboot). Disks with a serial starting
  * "hostile" (fault-injected builder volumes, spec 008 T011) are mounted
- * where they mount and walked; any error is fine, a crash or hang is not. The KUnit suites built into the
+ * where they mount and walked; any error is fine, a crash or hang is not.
+ * Disks with a serial starting "bench-refs" or "bench-ntfs3" (spec 012
+ * T003) are not walked for a listing but timed, one after the other,
+ * after the walkers: mount, a tree walk with stat, listing the largest
+ * directory, sequential reads of every file, 4 KiB random reads, memory
+ * used; cold (caches dropped before each workload) and warm, three runs;
+ * one JSON record per run and state on the output disk. The KUnit suites built into the
  * kernel have already run during boot. Built with gcc -static; no
  * busybox (owner decision).
  */
@@ -36,6 +42,8 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <stdbool.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "refs_sha256.h"
@@ -111,6 +119,11 @@ static void option_checks(const char *dev)
 		umount("/mnt");
 	r = mount(dev, "/mnt", "refs", MS_RDONLY, "streamdir=:");
 	check("streamdir=: refused", r == -1, "accepted");
+	if (!r)
+		umount("/mnt");
+	/* unverified= is gone (CRC-64 units verified, owner 2026-11-23) */
+	r = mount(dev, "/mnt", "refs", MS_RDONLY, "unverified=crc64");
+	check("unverified=crc64 refused", r == -1, "accepted");
 	if (!r)
 		umount("/mnt");
 }
@@ -482,6 +495,302 @@ static void hostile_disk(const char *d, const char *serial)
 	check(serial, umount(mnt) == 0, strerror(errno));
 }
 
+/* The benchmark (spec 012 T003) */
+#define BENCH_RUNS	3
+#define BENCH_RAND	4096	/* 4 KiB random reads per run */
+#define BENCH_MAXFILES	200000
+
+static struct {
+	char **path;
+	off_t *size;
+	size_t n;
+	char bigdir[512];
+	size_t bigdir_n;
+	unsigned long long entries;
+} bf;
+
+static double now_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static void drop_caches(void)
+{
+	int fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
+
+	sync();
+	if (fd >= 0) {
+		if (write(fd, "3", 1) != 1)
+			printf("REFS-INFO: drop_caches failed\n");
+		close(fd);
+	}
+}
+
+/*
+ * Memory in kB (/proc/meminfo): in use (total minus free), the kernel's
+ * slab caches (inodes, dentries, the driver's own allocations) and the
+ * page cache. The total alone was too noisy to compare (spec 012 T003);
+ * slab and page cache say what a file system holds.
+ */
+struct bench_mem {
+	long used;
+	long slab;
+	long cached;
+};
+
+static struct bench_mem mem_now(void)
+{
+	char line[128];
+	long total = 0, free_kb = 0, v;
+	struct bench_mem m = {};
+	FILE *f = fopen("/proc/meminfo", "r");
+
+	while (f && fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "MemTotal: %ld", &v) == 1)
+			total = v;
+		else if (sscanf(line, "MemFree: %ld", &v) == 1)
+			free_kb = v;
+		else if (sscanf(line, "Slab: %ld", &v) == 1)
+			m.slab = v;
+		else if (sscanf(line, "Cached: %ld", &v) == 1)
+			m.cached = v;
+	}
+	if (f)
+		fclose(f);
+	m.used = total - free_kb;
+	return m;
+}
+
+/* Discovery (untimed): every regular file, the largest directory */
+static int bench_find(const char *path, const struct stat *st, int flag,
+		      struct FTW *ftw)
+{
+	(*progress)++;
+	if (flag == FTW_D) {
+		DIR *dir = opendir(path);
+		size_t n = 0;
+
+		while (dir && readdir(dir))
+			n++;
+		if (dir)
+			closedir(dir);
+		if (n > bf.bigdir_n && strlen(path) < sizeof(bf.bigdir)) {
+			bf.bigdir_n = n;
+			snprintf(bf.bigdir, sizeof(bf.bigdir), "%s", path);
+		}
+	} else if (flag == FTW_F && S_ISREG(st->st_mode) &&
+		   bf.n < BENCH_MAXFILES) {
+		bf.path[bf.n] = strdup(path);
+		bf.size[bf.n++] = st->st_size;
+	}
+	return 0;
+}
+
+static int bench_count(const char *path, const struct stat *st, int flag,
+		       struct FTW *ftw)
+{
+	bf.entries++;
+	(*progress)++;
+	return 0;
+}
+
+/* Every file read in 1 MiB pieces; the bytes read */
+static unsigned long long bench_seq(void)
+{
+	unsigned long long total = 0;
+	size_t i;
+
+	for (i = 0; i < bf.n; i++) {
+		int fd = open(bf.path[i], O_RDONLY);
+		ssize_t n;
+
+		while (fd >= 0 && (n = read(fd, chunk, CHUNK)) > 0) {
+			total += n;
+			(*progress)++;	/* the watchdog sees long reads move */
+		}
+		if (fd >= 0)
+			close(fd);
+	}
+	return total;
+}
+
+/* BENCH_RAND 4 KiB reads at fixed pseudo-random places in large files */
+static unsigned int bench_rand(void)
+{
+	unsigned long long x = 0x9E3779B97F4A7C15ULL;
+	unsigned int done = 0, tries;
+	size_t i;
+
+	for (tries = 0; done < BENCH_RAND && tries < 8 * BENCH_RAND; tries++) {
+		int fd;
+
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		i = x % (bf.n ? bf.n : 1);
+		if (!bf.n || bf.size[i] < 65536)
+			continue;
+		fd = open(bf.path[i], O_RDONLY);
+		if (fd < 0)
+			continue;
+		if (pread(fd, chunk, 4096,
+			  (off_t)((x >> 20) % (bf.size[i] / 4096)) * 4096) == 4096)
+			done++;
+		(*progress)++;
+		close(fd);
+	}
+	return done;
+}
+
+static void bench_walk(void)
+{
+	bf.entries = 0;
+	nftw("/bench", bench_count, 64, FTW_PHYS);
+}
+
+static void bench_list(void)
+{
+	DIR *dir = opendir(bf.bigdir);
+
+	while (dir && readdir(dir))
+		(*progress)++;
+	if (dir)
+		closedir(dir);
+}
+
+static unsigned long long seq_bytes;
+static unsigned int rand_reads;
+
+/* lstat() of every regular file by its full path (spec 012 T008) */
+static void bench_stat(void)
+{
+	struct stat st;
+	size_t i;
+
+	for (i = 0; i < bf.n; i++) {
+		lstat(bf.path[i], &st);
+		(*progress)++;
+	}
+}
+
+static void bench_seq_run(void)
+{
+	seq_bytes = bench_seq();
+}
+
+static void bench_rand_run(void)
+{
+	rand_reads = bench_rand();
+}
+
+/*
+ * One workload timed: cold drops the caches first, warm runs it once
+ * untimed first (so the caches hold what it needs)
+ */
+static double timed(bool cold, void (*fn)(void))
+{
+	double t;
+
+	if (cold)
+		drop_caches();
+	else
+		fn();
+	t = now_ms();
+	fn();
+	return now_ms() - t;
+}
+
+/* One record: the workloads of @state; memory used after the walk */
+static void bench_record(const char *serial, const char *fs, int run,
+			 const char *state, double mount_ms,
+			 const struct bench_mem *base)
+{
+	bool cold = *state == 'c';
+	double walk, list, seq, rnd, sta;
+	struct bench_mem m;
+
+	walk = timed(cold, bench_walk);
+	m = mem_now();
+	list = timed(cold, bench_list);
+	seq = timed(cold, bench_seq_run);
+	rnd = timed(cold, bench_rand_run);
+	sta = timed(cold, bench_stat);
+	fprintf(listing,
+		"{\"bench\":\"%s\",\"fs\":\"%s\",\"run\":%d,\"state\":\"%s\","
+		"\"mount_ms\":%.3f,\"walk_ms\":%.3f,\"entries\":%llu,"
+		"\"list_ms\":%.3f,\"list_entries\":%zu,\"seq_ms\":%.3f,"
+		"\"seq_bytes\":%llu,\"rand_ms\":%.3f,\"rand_reads\":%u,"
+		"\"stat_ms\":%.3f,\"stat_files\":%zu,"
+		"\"mem_kb\":%ld,\"slab_kb\":%ld,\"cache_kb\":%ld}\n", serial,
+		fs, run, state, mount_ms, walk, bf.entries, list, bf.bigdir_n,
+		seq, seq_bytes, rnd, rand_reads, sta, bf.n, m.used - base->used,
+		m.slab - base->slab, m.cached - base->cached);
+	fflush(listing);
+}
+
+/* Mount disk @d with @fs at /bench (its partition, or the whole disk) */
+static int bench_mount(const char *d, const char *fs, double *ms)
+{
+	const char *opts = strcmp(fs, "refs") ? NULL : "driveletter=D";
+	char dev[32];
+	double t = now_ms();
+	int i;
+
+	for (i = 1; i <= 8; i++) {
+		snprintf(dev, sizeof(dev), "/dev/%s%d", d, i);
+		if (!access(dev, F_OK) &&
+		    !mount(dev, "/bench", fs, MS_RDONLY, opts))
+			goto ok;
+	}
+	snprintf(dev, sizeof(dev), "/dev/%s", d);
+	if (mount(dev, "/bench", fs, MS_RDONLY, opts))
+		return -1;
+ok:
+	*ms = now_ms() - t;
+	return 0;
+}
+
+static void bench_disk(const char *d, const char *serial)
+{
+	const char *fs = strncmp(serial, "bench-ntfs3", 11) ? "refs" : "ntfs3";
+	double mount_ms;
+	struct bench_mem base;
+	size_t i;
+	int run;
+
+	mkdir("/bench", 0755);
+	bf.path = calloc(BENCH_MAXFILES, sizeof(*bf.path));
+	bf.size = calloc(BENCH_MAXFILES, sizeof(*bf.size));
+	if (!bf.path || !bf.size || bench_mount(d, fs, &mount_ms)) {
+		check(serial, 0, "bench: no mount");
+		return;
+	}
+	nftw("/bench", bench_find, 64, FTW_PHYS);
+	umount("/bench");
+	printf("REFS-INFO: bench %s (%s): %zu files, largest directory %zu entries\n",
+	       serial, fs, bf.n, bf.bigdir_n);
+	for (run = 1; run <= BENCH_RUNS; run++) {
+		drop_caches();
+		base = mem_now();
+		if (bench_mount(d, fs, &mount_ms)) {
+			check(serial, 0, "bench: mount failed");
+			break;
+		}
+		bench_record(serial, fs, run, "cold", mount_ms, &base);
+		bench_record(serial, fs, run, "warm", 0, &base);
+		umount("/bench");
+	}
+	check(serial, run > BENCH_RUNS, "bench runs");
+	for (i = 0; i < bf.n; i++)
+		free(bf.path[i]);
+	free(bf.path);
+	free(bf.size);
+	memset(&bf, 0, sizeof(bf));
+}
+
 #define WALKERS		4	/* disks walked at once (4 vCPUs) */
 
 /* Walk disk @d (serial @serial) in a child; its listing in /walk-<d> */
@@ -572,6 +881,8 @@ static void walk_disks(void)
 				umount("/mnt");
 			continue;
 		}
+		if (!strncmp(serial, "bench-", 6))
+			continue;	/* timed alone, below */
 		if (!first[0] && strncmp(serial, "hostile", 7))
 			snprintf(first, sizeof(first), "%s", d);
 		while (running >= WALKERS)
@@ -581,6 +892,13 @@ static void walk_disks(void)
 	}
 	while (running)
 		walk_wait(&running);
+	/* the benchmark disks, one at a time, nothing else running */
+	for (i = 0; i < n; i++) {
+		snprintf(d, sizeof(d), "vd%c", 'a' + i);
+		disk_serial(d, serial, sizeof(serial));
+		if (!strncmp(serial, "bench-", 6))
+			bench_disk(d, serial);
+	}
 	/* the listings in disk order */
 	for (i = 0; i < n; i++) {
 		snprintf(path, sizeof(path), "/walk-vd%c", 'a' + i);

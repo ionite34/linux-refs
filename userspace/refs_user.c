@@ -60,7 +60,26 @@ void *refs_zalloc(size_t size)
 }
 
 /**
- * refs_free() - free memory from refs_zalloc()
+ * refs_alloc() - allocate memory that is not zeroed
+ * @size: number of bytes
+ *
+ * Only for buffers the caller fills completely before reading them (the
+ * page data of refs_page_read(), spec 012 T008); counts for
+ * refs_user_fail_alloc_after() as refs_zalloc() does.
+ *
+ * Return: the memory, or NULL if it cannot be allocated.
+ */
+void *refs_alloc(size_t size)
+{
+	if (fail_alloc_after == 0)
+		return NULL;
+	if (fail_alloc_after > 0)
+		fail_alloc_after--;
+	return malloc(size ? size : 1);
+}
+
+/**
+ * refs_free() - free memory from refs_zalloc() or refs_alloc()
  * @ptr: the memory; NULL is allowed
  */
 void refs_free(void *ptr)
@@ -355,3 +374,4 @@ int refs_slicedev_range(struct refs_dev *base, u64 off, u64 len,
 	*out = dev;
 	return 0;
 }
+

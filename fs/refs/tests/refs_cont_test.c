@@ -44,6 +44,8 @@ static int open_vol(const struct refs_bparams *bp, struct vol *vo)
 	vo->pc.dev = vo->ov;
 	vo->pc.v = &vo->v;
 	vo->pc.volsig = vo->sb.volsig;
+	vo->pc.cops = NULL;
+	vo->pc.cache = NULL;
 	return ret;
 }
 
@@ -195,7 +197,7 @@ static void cont_compressed_refused(struct kunit *test)
 	struct crow c;
 	u8 sec[REFS_VBR_SECTOR_SIZE];
 	u64 lcn;
-	unsigned int i;
+	unsigned int i, j;
 
 	rb_vbr(sec, bp);
 	KUNIT_ASSERT_EQ(test, refs_vbr_parse(sec, sizeof(sec), rb_bytes(bp),
@@ -233,6 +235,14 @@ static void cont_compressed_refused(struct kunit *test)
 		crow(&c, bp, 2, 16, 8, i);
 		rb_put32(c.val + REFS_CONT_FLAGS_OFF, REFS_CONT_FLAG_COMPRESSED |
 						      REFS_CONT_FLAG_COMPACTED);
+		/* every range valid (1.1 checks each one, add_compacted()) */
+		for (j = 1; j <= i && j <= 4; j++) {
+			u8 *rp = c.val + rb_cont_vlen(bp) -
+				 j * REFS_CONT_RANGE_SIZE;
+
+			rb_put64(rp, 3 * 2 * N + 8 * j);
+			rb_put64(rp + 8, 8);
+		}
 		KUNIT_EXPECT_EQ(test, refs_cmap_add_row(&m, &c.row),
 				i >= 1 && i <= 4 ? 0 : -REFS_EFSCORRUPTED);
 		if (i >= 1 && i <= 4)
@@ -296,7 +306,7 @@ static void cont_load_refusals(struct kunit *test)
 {
 	const struct refs_bparams *bp = &l314;
 	struct rb_iroot ir_schema = { 0xE030, 0, 1 };
-	struct rb_iroot ir_count = { REFS_SCHEMA_CONTAINER, 0, 2 };
+	struct rb_iroot ir_count = { REFS_SCHEMA_CONTAINER, 0, 0 };	/* < rows */
 	struct rb_iroot ir_deep = { REFS_SCHEMA_CONTAINER, 1, 1 };
 	struct rb_iroot ir_ok = { REFS_SCHEMA_CONTAINER, 0, 1 };
 	struct refs_cmap m;

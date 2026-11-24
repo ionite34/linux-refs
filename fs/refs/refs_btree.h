@@ -53,8 +53,6 @@ typedef int (*refs_row_fn)(void *ctx, const struct refs_row *row);
  * @emb_len: length of @emb
  * @compact: leaves may hold compact rows (stream tables, F-BTREE-049,
  *	F-BTREE-054)
- * @rows_slack: the root's row count may be one higher than the leaf rows
- *	(3.4-form stream tables, F-BTREE-024)
  */
 struct refs_tree {
 	const struct refs_pctx *pc;
@@ -66,7 +64,6 @@ struct refs_tree {
 	const u8 *emb;
 	u32 emb_len;
 	bool compact;
-	bool rows_slack;
 };
 
 /**

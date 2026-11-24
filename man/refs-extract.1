@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-EXTRACT 1 2026-11-20 "linux-refs 1.0.0" "User Commands"
+.TH REFS-EXTRACT 1 2026-11-23 "linux-refs 1.1.0" "User Commands"
 .nh
 .SH NAME
 refs-extract \- copy files and directory trees out of a ReFS volume
@@ -118,7 +118,7 @@ Keep the data read before a failure as
 Print the summary as one JSON object (files, directories, links,
 hard_links, streams, bytes, failed, names_escaped).
 .TP
-.BI \-\-offset " BYTES" "\fR, \fP" \-\-partition " N" "\fR, \fP" \-\-partitions
+.BI \-\-offset " BYTES" "\fR, \fP" \-\-partition " N" "\fR, \fP" \-\-partitions "\fR, \fP" \-\-cache\-mb " N"
 As in
 .BR refs-info (1).
 .TP

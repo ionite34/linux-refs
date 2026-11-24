@@ -11,6 +11,7 @@
 
 #include <kunit/test.h>
 
+#include "refs_pcache.h"
 #include "refs_user.h"
 
 #define MAX_SUITES 64
@@ -131,6 +132,12 @@ int main(void)
 	/* the refusal tests log on purpose; REFS_TEST_LOG=1 shows the lines */
 	if (!getenv("REFS_TEST_LOG"))
 		refs_user_set_log_quiet(true);
+	/*
+	 * the suites run without the verified-page cache, as the kernel's
+	 * do; REFS_TEST_PCACHE=1 runs them all with it (spec 012 T005)
+	 */
+	refs_user_set_pcache(getenv("REFS_TEST_PCACHE") ?
+			     (u64)REFS_PCACHE_DEFAULT_MB << 20 : 0);
 	for (i = 0; i < nsuites; i++)
 		n += selected(suites[i]);
 	printf("KTAP version 1\n1..%d\n", n);

@@ -20,6 +20,9 @@ static const char common_help[] =
 	"                     the partition choice)\n"
 	"  --partition N      use partition N of a disk image (1-based)\n"
 	"  --partitions       list the partitions of IMAGE and exit\n"
+	"  --cache-mb N       cache of verified metadata pages, in MiB\n"
+	"                     (default 64; 0 turns it off)\n"
+
 	"  --help             show this help and exit\n"
 	"  --version          show the version and exit\n"
 	"\n"
@@ -39,6 +42,7 @@ enum {
 	OPT_OFFSET = 0x100,
 	OPT_PARTITION,
 	OPT_PARTITIONS,
+	OPT_CACHE_MB,
 	OPT_HELP,
 	OPT_VERSION,
 };
@@ -47,11 +51,13 @@ static const struct option common_opts[] = {
 	{ "offset", required_argument, NULL, OPT_OFFSET },
 	{ "partition", required_argument, NULL, OPT_PARTITION },
 	{ "partitions", no_argument, NULL, OPT_PARTITIONS },
+	{ "cache-mb", required_argument, NULL, OPT_CACHE_MB },
 	{ "help", no_argument, NULL, OPT_HELP },
 	{ "version", no_argument, NULL, OPT_VERSION },
 };
 
 #define MAX_OPTS	32
+#define REFS_TOOL_CACHE_MB_MAX	65536
 
 /* one of the common options; --help and --version exit 0 */
 static void common_option(struct refs_tool *t, int opt, const char *arg)
@@ -76,6 +82,14 @@ static void common_option(struct refs_tool *t, int opt, const char *arg)
 		break;
 	case OPT_PARTITIONS:
 		t->list = true;
+		break;
+	case OPT_CACHE_MB:	/* spec 012 T006 */
+		errno = 0;
+		v = strtoull(arg, &end, 0);
+		if (*end || !*arg || *arg == '-' || errno ||
+		    v > REFS_TOOL_CACHE_MB_MAX)
+			refs_tool_usage(t);
+		refs_user_set_pcache(v << 20);
 		break;
 	case OPT_HELP:
 		printf("usage: %s\n\n%s%s", t->usage, t->help ? t->help : "",

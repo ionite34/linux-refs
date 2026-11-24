@@ -52,6 +52,8 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 	pc.dev = dev;
 	pc.v = &v;
 	pc.volsig = refs_le32(hdr + REFS_HDR_VOLSIG_OFF);
+	pc.cops = NULL;
+	pc.cache = NULL;
 	t.pc = &pc;
 	t.cmap = NULL;
 	t.root = &root;

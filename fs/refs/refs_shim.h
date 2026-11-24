@@ -44,7 +44,16 @@ void refs_dev_put(struct refs_dev *dev);
 int refs_memdev_create(const void *data, size_t len, struct refs_dev **out);
 
 void *refs_zalloc(size_t size);
+/* not zeroed: only for buffers the caller fills completely before use */
+void *refs_alloc(size_t size);
 void refs_free(void *ptr);
+
+struct refs_pcache_ops;
+/*
+ * The environment's verified-page cache for refs_volume_open() (spec 012):
+ * its operations and size per volume, or NULL for none
+ */
+const struct refs_pcache_ops *refs_pcache_default(u64 *bytes);
 
 /*
  * Raw CRC registers (no inversion), see refs_crc.h: CRC-32C (F-CSUM-009)
@@ -52,6 +61,27 @@ void refs_free(void *ptr);
  */
 u32 refs_crc32c_update(u32 crc, const void *p, size_t len);
 u64 refs_crc64_update(u64 crc, const void *p, size_t len);
+
+/**
+ * refs_decompress() - decode one compression unit (spec 013, F-FEAT-048)
+ * @ctx: the caller's codec context: NULL at first, kept by the caller and
+ *	freed with refs_decompress_free()
+ * @format: 1: a raw LZ4 block; 2: one ZSTD frame
+ * @src: the stored bytes
+ * @slen: their length
+ * @dst: destination
+ * @dlen: the exact uncompressed length
+ *
+ * No codec of the driver's own: the kernel's LZ4 and ZSTD decompressors,
+ * or liblz4 and libzstd in userspace, each optional.
+ *
+ * Return: 0 when all of @src decodes to exactly @dlen bytes; -EOPNOTSUPP
+ * when the codec is not available (logged, naming the kernel option or
+ * the package); -ENOMEM; -EINVAL for anything else.
+ */
+int refs_decompress(void **ctx, u16 format, const void *src, u32 slen,
+		    void *dst, u32 dlen);
+void refs_decompress_free(void *ctx);
 
 /**
  * enum refs_log_level - log levels of refs_log()

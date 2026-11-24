@@ -390,9 +390,11 @@ static void stream_31_schemas(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, f->table);
 		tlen = rb_stream_table(f->table, &d->bp, true, a, 2, &sa);
 		KUNIT_ASSERT_NE(test, tlen, 0);
+		/* the builder's own form: 0x120 on its 3.1 layouts (F-V31-007) */
 		KUNIT_ASSERT_EQ(test, refs_le32(f->table + REFS_IROOT_SCHEMA_OFF),
 				d->bp.minor >= 14 ? REFS_SCHEMA_STREAM_200 :
-				REFS_SCHEMA_STREAM_1A0);
+				d->bp.minor == REFS_MINOR_31 ?
+				REFS_SCHEMA_STREAM_120 : REFS_SCHEMA_STREAM_1A0);
 		rb_put32(f->table + REFS_IROOT_SCHEMA_OFF, REFS_SCHEMA_STREAM_120);
 		data_rows(&f->r, true, f->table, tlen, f->hdr, 1);
 		make_rec(test, &d->bp, &f->r, sa.size, sa.alloc,
@@ -636,6 +638,319 @@ static void stream_refusals(struct kunit *test)
 					       s2.alloc, form34), -EOPNOTSUPP);
 		dvol_close(d);
 	}
+}
+
+/*
+ * Compressed containers (spec 013 T001 to T006; F-FEAT-034 to F-FEAT-037,
+ * F-FEAT-048, F-CONT-016): container 4 compressed and compacted into
+ * container 5 by the builder. Its bitmap has gaps, so the dense index
+ * differs from the offset; the file's extents are the bitmap's runs.
+ */
+#define CZ_BITMAP	(0x3FFULL | 0xFFFFFFF000ULL | (0x3FULL << 48))
+#define CZ_CLUSTERS	44	/* bits set in CZ_BITMAP */
+
+static int cvol_init(struct dvol *d, unsigned int layout,
+		     const struct rb_cz *z)
+{
+	struct rb_vol_opts o = { .nobj = 3, .per_leaf = 8, .cz = z };
+
+	memset(d, 0, sizeof(*d));
+	d->bp = rb_layouts[layout];
+	d->bp.clusters = RB_BIG_CLUSTERS;
+	d->img = rb_volume_ex(&d->bp, &o);
+	return d->img ? 0 : -ENOMEM;
+}
+
+/* File offset @off of the czfile() extents: container 4's cluster, byte */
+static u8 cz_expect(const struct refs_bparams *bp, const struct rb_cz *z,
+		    u64 off)
+{
+	u64 vcn = off / bp->cluster_size, coff;
+
+	coff = vcn < 10 ? vcn : vcn < 38 ? vcn + 2 : vcn + 10;
+	return rb_cz_byte(bp, z, coff, off % bp->cluster_size);
+}
+
+static const struct rb_ext cz_ext[3] = {
+	{ 0, 10, C4(RB_CONT4_START + 0), 0x50 },
+	{ 10, 28, C4(RB_CONT4_START + 12), 0x50 },
+	{ 38, 6, C4(RB_CONT4_START + 48), 0x50 },
+};
+
+static void stream_compressed(struct kunit *test)
+{
+	static const unsigned int layouts[] = { 2, 5 };
+	static const u16 formats[] = { REFS_CZ_FORMAT_LZ4, REFS_CZ_FORMAT_ZSTD };
+	static const u32 nranges[] = { 1, 2, 3 };
+	unsigned int n;
+
+	/* every layout x format x range count */
+	for (n = 0; n < 12; n++) {
+		unsigned int i = n / 6, j = n / 3 % 2, k = n % 3;
+		struct rb_cz z = { formats[j], CZ_BITMAP, 2, nranges[k], RB_CZ_OK,
+				   RB_CZ_SUM_CRC32C };
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+		struct refs_stream *s;
+		struct rb_sum sum;
+		u64 size, off, bad = 0, st, len;
+		u32 cs, step, done, b;
+		u8 *buf;
+		bool m;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_EQ(test, cvol_init(d, layouts[i], &z), 0);
+		cs = d->bp.cluster_size;
+		size = (u64)CZ_CLUSTERS * cs - 100;
+		sum = (struct rb_sum){ size, CZ_CLUSTERS * cs, size,
+				       CZ_CLUSTERS * cs, 0x1 };
+		dfile_make(test, &d->bp, f, cz_ext, 3, &sum, sum.alloc);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		/* three or four ranges only with the switch (F-CONT-013) */
+		KUNIT_EXPECT_EQ(test, d->vol->cz_allow, REFS_CZ_ALLOW_DEFAULT);
+		if (nranges[k] > 2 && !REFS_CZ_MULTIRANGE_VERIFIED) {
+			KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &f->rv,
+								   REFS_S_DATA,
+								   NULL, 0, &s),
+					-EOPNOTSUPP);
+			d->vol->cz_allow |= REFS_CZ_ALLOW_MULTIRANGE;
+			/* the refusal is kept for this volume: reopen */
+			refs_volume_close(d->vol);
+			KUNIT_ASSERT_EQ(test, refs_volume_open(d->dev, NULL,
+							       &d->vol), 0);
+			d->vol->cz_allow |= REFS_CZ_ALLOW_MULTIRANGE;
+		}
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f->rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		step = cs == 4096 ? 5003 : 80003;
+		buf = kunit_kzalloc(test, step, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		for (off = 0; off < size; off += step) {
+			KUNIT_ASSERT_EQ(test, refs_stream_read(s, off, buf, step,
+							       &done), 0);
+			for (b = 0; b < done; b++)
+				if (buf[b] != cz_expect(&d->bp, &z, off + b))
+					bad++;
+		}
+		KUNIT_EXPECT_EQ(test, bad, 0);
+		/* backwards, one cluster at a time: the unit cache's refills */
+		for (off = CZ_CLUSTERS; off-- > 0;) {
+			KUNIT_ASSERT_EQ(test, refs_stream_read(s, off * cs, buf, 64,
+							       &done), 0);
+			KUNIT_EXPECT_EQ(test, buf[63],
+					cz_expect(&d->bp, &z, off * cs + 63));
+		}
+		/* data without a disk address (FR-072, spec 013 T006) */
+		KUNIT_ASSERT_EQ(test, refs_stream_map(s, cs, &st, &len, &m), 0);
+		KUNIT_EXPECT_TRUE(test, m);
+		KUNIT_EXPECT_EQ(test, len, 9ULL * cs);
+		refs_stream_close(s);
+		dvol_close(d);
+	}
+}
+
+/*
+ * The file of cz_ext on a volume with @z, read whole with the forms of
+ * @allow turned on and compared with cz_expect(): 0, or the first error
+ */
+static int cz_read_all(struct kunit *test, unsigned int layout,
+		       const struct rb_cz *z, unsigned int allow)
+{
+	struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+	struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct refs_stream *s = NULL;
+	struct rb_sum sum;
+	u64 size, off, bad = 0;
+	u32 cs, done, b;
+	u8 *buf;
+	int ret;
+
+	if (!d || !f || cvol_init(d, layout, z))
+		return -ENOMEM;
+	cs = d->bp.cluster_size;
+	size = (u64)CZ_CLUSTERS * cs - 100;
+	sum = (struct rb_sum){ size, CZ_CLUSTERS * cs, size, CZ_CLUSTERS * cs,
+			       0x1 };
+	dfile_make(test, &d->bp, f, cz_ext, 3, &sum, sum.alloc);
+	buf = kunit_kzalloc(test, cs, GFP_KERNEL);
+	ret = buf ? dvol_open(d) : -ENOMEM;
+	if (!ret) {
+		d->vol->cz_allow |= allow;
+		ret = refs_stream_open_rec(d->vol, &f->rv, REFS_S_DATA, NULL,
+					   0, &s);
+	}
+	for (off = 0; !ret && off < size; off += cs) {
+		ret = refs_stream_read(s, off, buf, cs, &done);
+		for (b = 0; !ret && b < done; b++)
+			if (buf[b] != cz_expect(&d->bp, z, off + b))
+				bad++;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0);
+	refs_stream_close(s);
+	dvol_close(d);
+	return ret;
+}
+
+/*
+ * The forms of Q-033 (F-FEAT-052, F-FEAT-053): units without checksums
+ * (below 3.13: read with the length check only), CRC-64 unit checksums
+ * and format 3 (refused unless their switches are on, then read)
+ */
+static void stream_compressed_forms(struct kunit *test)
+{
+	static const unsigned int layouts[] = { 2, 5 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(layouts); i++) {
+		struct rb_cz z = { REFS_CZ_FORMAT_LZ4, CZ_BITMAP, 2, 1,
+				   RB_CZ_OK, RB_CZ_SUM_NONE };
+		unsigned int l = layouts[i];
+
+		KUNIT_EXPECT_EQ(test, cz_read_all(test, l, &z, 0), 0);
+		/* without checksums a changed checksum area does not matter */
+		z.fault = RB_CZ_UNIT_CSUM;
+		KUNIT_EXPECT_EQ(test, cz_read_all(test, l, &z, 0), 0);
+		z.fault = RB_CZ_OK;
+		z.format = REFS_CZ_FORMAT_ZSTD;
+		KUNIT_EXPECT_EQ(test, cz_read_all(test, l, &z, 0), 0);
+
+		z.sum = RB_CZ_SUM_CRC64;
+		KUNIT_EXPECT_EQ(test, cz_read_all(test, l, &z, 0),
+				REFS_CZ_CSUM64_VERIFIED ? 0 : -EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, cz_read_all(test, l, &z,
+						  REFS_CZ_ALLOW_CSUM64), 0);
+		z.fault = RB_CZ_UNIT_CSUM;
+		KUNIT_EXPECT_EQ(test, cz_read_all(test, l, &z,
+						  REFS_CZ_ALLOW_CSUM64), -EIO);
+
+		z.fault = RB_CZ_OK;
+		z.sum = RB_CZ_SUM_CRC32C;
+		z.format = REFS_CZ_FORMAT_LZ4_HW;
+		KUNIT_EXPECT_EQ(test, cz_read_all(test, l, &z, 0),
+				REFS_CZ_FORMAT3_VERIFIED ? 0 : -EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, cz_read_all(test, l, &z,
+						  REFS_CZ_ALLOW_FORMAT3), 0);
+	}
+}
+
+/*
+ * Options cannot turn on compressed forms (constitution 1.0.3: none is
+ * offered now; unverified=crc64 was removed when EXP-101 verified CRC-64
+ * units): the parser takes no name, and refs_open_opts.unverified turns
+ * on nothing; CRC-64 units read by default
+ */
+static void stream_compressed_option(struct kunit *test)
+{
+	struct rb_cz z = { REFS_CZ_FORMAT_LZ4, CZ_BITMAP, 2, 1, RB_CZ_OK,
+			   RB_CZ_SUM_CRC64 };
+	struct refs_open_opts oo = { .unverified = ~0U };
+	struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+	unsigned int bits = 0;
+
+	KUNIT_EXPECT_EQ(test, refs_cz_unverified("crc64", &bits), -EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_cz_unverified("format3", &bits), -EINVAL);
+	KUNIT_EXPECT_EQ(test, bits, 0);
+
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	KUNIT_ASSERT_EQ(test, cvol_init(d, 2, &z), 0);
+	KUNIT_ASSERT_EQ(test, refs_memdev_create(d->img, rb_bytes(&d->bp),
+						 &d->dev), 0);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(d->dev, &oo, &d->vol), 0);
+	KUNIT_EXPECT_EQ(test, d->vol->cz_allow, REFS_CZ_ALLOW_DEFAULT);
+	KUNIT_EXPECT_TRUE(test, d->vol->cz_allow & REFS_CZ_ALLOW_CSUM64);
+	dvol_close(d);
+	/* CRC-64 units read by default (F-FEAT-053, EXP-101) */
+	KUNIT_EXPECT_EQ(test, cz_read_all(test, 2, &z, 0), 0);
+	KUNIT_EXPECT_EQ(test, cz_read_all(test, 5, &z, 0), 0);
+}
+
+/* Open and read 64 bytes of a file on a volume with @z, or the error */
+static int cz_try(struct kunit *test, unsigned int layout,
+		  const struct rb_cz *z, const struct rb_ext *e, u32 cont4)
+{
+	struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+	struct rb_sum sum;
+	u32 cs;
+	int ret;
+
+	if (!d)
+		return -ENOMEM;
+	if (z)
+		ret = cvol_init(d, layout, z);
+	else
+		ret = dvol_init(d, layout, cont4);
+	if (ret)
+		return ret;
+	cs = d->bp.cluster_size;
+	sum = (struct rb_sum){ 2 * cs, 2 * cs, 2 * cs, 2 * cs, 0x1 };
+	ret = dvol_open(d);
+	if (!ret)
+		ret = try_open(test, d, e, 1, &sum, sum.size, sum.alloc,
+			       d->bp.minor < 7);
+	dvol_close(d);
+	return ret;
+}
+
+/* One case per refusal of the compressed path (spec 013 Story 2) */
+static void stream_compressed_refusals(struct kunit *test)
+{
+	static const struct {
+		int fault;
+		int ret;
+	} faults[] = {
+		{ RB_CZ_BM_FIRST, -REFS_EFSCORRUPTED },
+		{ RB_CZ_BM_MISSING, -REFS_EFSCORRUPTED },
+		{ RB_CZ_HDR_GAP, -REFS_EFSCORRUPTED },
+		{ RB_CZ_HDR_UNITS, -REFS_EFSCORRUPTED },
+		{ RB_CZ_HDR_MISSING, -REFS_EFSCORRUPTED },
+		{ RB_CZ_UNIT_ORDER, -REFS_EFSCORRUPTED },
+		{ RB_CZ_UNIT_CSUM, -EIO },
+		{ RB_CZ_DECODE, -EIO },
+		{ RB_CZ_CSUM_TYPE, -EOPNOTSUPP },
+		{ RB_CZ_HDR_FLAGS, -REFS_EFSCORRUPTED },
+		{ RB_CZ_TARGET, -EOPNOTSUPP },
+		{ RB_CZ_STREAM_LONG, -REFS_EFSCORRUPTED },
+		{ RB_CZ_BM_TWICE, -REFS_EFSCORRUPTED },
+		{ RB_CZ_BM_INDEX, -REFS_EFSCORRUPTED },
+		{ RB_CZ_HDR_TWICE, -REFS_EFSCORRUPTED },
+		{ RB_CZ_HDR_SHORTVAL, -REFS_EFSCORRUPTED },
+		{ RB_CZ_NO_HDRS, -REFS_EFSCORRUPTED },
+		{ RB_CZ_HDR_ODDLEN, -REFS_EFSCORRUPTED },
+	};
+	struct rb_ext e[1] = { { 0, 2, C4(RB_CONT4_START), 0x50 } };
+	struct rb_ext hole[1] = { { 0, 2, C4(RB_CONT4_START + 10), 0x50 } };
+	struct rb_cz z = { REFS_CZ_FORMAT_LZ4, CZ_BITMAP, 2, 1, RB_CZ_OK,
+			   RB_CZ_SUM_CRC32C };
+	unsigned int i, f;
+
+	for (f = 0; f < 2; f++) {
+		z.format = f ? REFS_CZ_FORMAT_ZSTD : REFS_CZ_FORMAT_LZ4;
+		for (i = 0; i < ARRAY_SIZE(faults); i++) {
+			z.fault = faults[i].fault;
+			KUNIT_EXPECT_EQ_MSG(test, cz_try(test, 2, &z, e, 0),
+					    faults[i].ret, "fault %d format %u",
+					    faults[i].fault, z.format);
+		}
+	}
+	z.fault = RB_CZ_OK;
+	z.format = REFS_CZ_FORMAT_LZ4;
+	KUNIT_EXPECT_EQ(test, cz_try(test, 2, &z, e, 0), 0);
+	KUNIT_EXPECT_EQ(test, cz_try(test, 5, &z, e, 0), 0);
+	/* a cluster whose bit is clear holds no data (F-FEAT-037 step 1) */
+	KUNIT_EXPECT_EQ(test, cz_try(test, 2, &z, hole, 0), -REFS_EFSCORRUPTED);
+	/* below 3.14 (Q-033), format 3 (Q-033), unknown formats */
+	KUNIT_EXPECT_EQ(test, cz_try(test, 0, &z, e, 0), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, cz_try(test, 4, &z, e, 0), -EOPNOTSUPP);
+	z.format = REFS_CZ_FORMAT_LZ4_HW;
+	KUNIT_EXPECT_EQ(test, cz_try(test, 2, &z, e, 0),
+			REFS_CZ_FORMAT3_VERIFIED ? 0 : -EOPNOTSUPP);
+	z.format = 9;
+	KUNIT_EXPECT_EQ(test, cz_try(test, 2, &z, e, 0), -EOPNOTSUPP);
+	/* compacted without compressed (format 0, never seen) */
+	KUNIT_EXPECT_EQ(test, cz_try(test, 2, NULL, e,
+				     REFS_CONT_FLAG_COMPACTED), -EOPNOTSUPP);
 }
 
 /*
@@ -1411,6 +1726,10 @@ static struct kunit_case refs_stream_test_cases[] = {
 	KUNIT_CASE_SLOW(stream_multilevel),	/* about 22 s */
 	KUNIT_CASE(stream_resident),
 	KUNIT_CASE(stream_refusals),
+	KUNIT_CASE(stream_compressed),
+	KUNIT_CASE(stream_compressed_refusals),
+	KUNIT_CASE(stream_compressed_forms),
+	KUNIT_CASE(stream_compressed_option),
 	KUNIT_CASE(stream_efs),
 	KUNIT_CASE(stream_checksums),
 	KUNIT_CASE(stream_set_refusals),

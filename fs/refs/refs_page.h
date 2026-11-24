@@ -6,6 +6,7 @@
 #ifndef REFS_PAGE_H
 #define REFS_PAGE_H
 
+#include "refs_pcache.h"
 #include "refs_ref.h"
 #include "refs_vbr.h"
 
@@ -16,11 +17,15 @@ struct refs_cmap;
  * @dev: the volume device
  * @v: geometry
  * @volsig: volume signature from the superblock (F-SUPB-007)
+ * @cops: the verified-page cache's operations, or NULL (spec 012)
+ * @cache: the volume's cache from @cops->create()
  */
 struct refs_pctx {
 	struct refs_dev *dev;
 	const struct refs_vbr *v;
 	u32 volsig;
+	const struct refs_pcache_ops *cops;
+	void *cache;
 };
 
 /**
@@ -41,6 +46,9 @@ struct refs_pctx {
  *	checked
  * @borrowed: @data belongs to the caller (an embedded root inside a row
  *	value); refs_page_put() frees only the structure
+ * @cops: with @cref: the cache @data belongs to
+ * @cache: that cache
+ * @cref: the cache's reference to @data (read-only), or NULL
  */
 struct refs_page {
 	u8 *data;
@@ -57,6 +65,9 @@ struct refs_page {
 	u32 kidx;
 	bool compact;
 	bool borrowed;
+	const struct refs_pcache_ops *cops;
+	void *cache;
+	void *cref;
 };
 
 /* Flags of refs_page_parse() and refs_page_read() */

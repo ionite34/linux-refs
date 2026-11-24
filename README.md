@@ -13,15 +13,15 @@ files off them, without Windows. It comes as:
 
 All three share the same core code, so they see a volume the same way.
 
-**Status:** release 1.0.0. Release gate: passed (one documented test-harness
-exception, [docs/TESTING.md](docs/TESTING.md)).
+**Status:** release 1.1.0. Release gate: passed
+([docs/TESTING.md](docs/TESTING.md), section 11).
 
 ## Safe by design
 
 - **It never writes.** Every mount is read-only and nothing is ever
   written to your disk or image.
 - **It never guesses.** If a file cannot be read with certainty (for
-  example a compressed or encrypted file), you get an error for that one
+  example an encrypted file), you get an error for that one
   file instead of wrong data. The rest of the volume stays readable.
 - **It expects broken disks.** A damaged or deliberately malformed volume
   gives errors, not crashes. This was tested hard, with sanitizers and
@@ -47,8 +47,8 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it reads
 
-- ReFS 3.4 to 3.14: Windows Server 2019, 2022 and 2025, and Windows 11
-  (Dev Drives). Volumes upgraded from older versions, and volumes that were
+- ReFS 3.1 and 3.4 to 3.14: Windows Server 2016, 2019, 2022 and 2025, and
+  Windows 11 (Dev Drives). Volumes upgraded from older versions, and volumes that were
   not shut down cleanly, read too.
 - Partitions, whole disks, raw disk images and fixed VHD files (GPT or MBR,
   512- or 4096-byte sectors). VHDX and qcow2 through
@@ -63,8 +63,8 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it does not do (yet)
 
-It cannot read compressed or EFS-encrypted files, ReFS 1.x (Windows Server
-2012) or ReFS 3.1 to 3.3 (Windows Server 2016) volumes, Storage Spaces or
+It cannot read EFS-encrypted files, ReFS 1.x (Windows Server
+2012) or ReFS 3.2 and 3.3 (early Windows 10) volumes, Storage Spaces or
 BitLocker volumes (unlock those first, for example with dislocker), and it
 never writes. Exactly what is and is not supported, per version and per
 feature: [docs/SUPPORT.md](docs/SUPPORT.md).
@@ -99,8 +99,8 @@ linux-refs was written with the assistance of Claude AI (Anthropic).
 
 ## Roadmap
 
-- **1.1:** Windows Server 2016 volumes (ReFS 3.1), compressed files (LZ4,
-  ZSTD), faster metadata reads.
+- **1.1:** compressed files (LZ4, ZSTD), faster metadata reads (Windows
+  Server 2016 volumes, ReFS 3.1, are already in).
 - **1.2:** ReFS 1.x (Windows Server 2012), stream snapshots as files,
   extended attributes.
 - **1.3:** Storage Spaces, EFS decryption with your own key (tools and

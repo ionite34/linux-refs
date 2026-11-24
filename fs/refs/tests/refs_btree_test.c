@@ -65,6 +65,8 @@ static int tv_open(struct tv *tv, const struct refs_bparams *bp, u8 *vol)
 	tv->pc.dev = tv->ov;
 	tv->pc.v = &tv->v;
 	tv->pc.volsig = RB_VOLSIG;
+	tv->pc.cops = NULL;
+	tv->pc.cache = NULL;
 	return ret;
 }
 
@@ -501,18 +503,18 @@ static void btree_embedded(struct kunit *test)
 			}
 			KUNIT_EXPECT_FALSE(test, c.bad_val);
 
-			/* row count one too high: only with the slack option */
+			/*
+			 * the row count is an upper bound (F-BTREE-024): above
+			 * the rows is fine, below them is corrupt
+			 */
 			rb_put64(emb + REFS_IROOT_ROW_COUNT_OFF, n + 1);
-			KUNIT_EXPECT_EQ(test, iter_fresh(&t, &c),
-					-REFS_EFSCORRUPTED);
-			t.rows_slack = true;
-			KUNIT_EXPECT_EQ(test, iter_fresh(&t, &c),
-					0);
-			rb_put64(emb + REFS_IROOT_ROW_COUNT_OFF, n + 2);
+			KUNIT_EXPECT_EQ(test, iter_fresh(&t, &c), 0);
+			rb_put64(emb + REFS_IROOT_ROW_COUNT_OFF, n + 7);
+			KUNIT_EXPECT_EQ(test, iter_fresh(&t, &c), 0);
+			rb_put64(emb + REFS_IROOT_ROW_COUNT_OFF, n - 1);
 			KUNIT_EXPECT_EQ(test, iter_fresh(&t, &c),
 					-REFS_EFSCORRUPTED);
 			rb_put64(emb + REFS_IROOT_ROW_COUNT_OFF, n);
-			t.rows_slack = false;
 
 			/* children of another table; pages below miscounted */
 			if (s) {

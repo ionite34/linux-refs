@@ -25,6 +25,10 @@ void refs_user_fail_alloc_after(int n);
  */
 void refs_user_set_log_quiet(bool quiet);
 
+struct refs_pcache_ops;
+extern const struct refs_pcache_ops refs_user_pcache_ops;
+void refs_user_set_pcache(u64 bytes);
+
 typedef void (*refs_user_log_fn)(enum refs_log_level level, const char *line);
 void refs_user_set_log_fn(refs_user_log_fn fn);
 

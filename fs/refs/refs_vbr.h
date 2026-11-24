@@ -19,7 +19,9 @@
  *	0x40 is set, else 2 (F-VBR-012, F-FEAT-031)
  * @flags: VBR flags (F-VBR-013)
  * @serial: volume serial number (F-VBR-015)
- * @container_size: container size in bytes (F-VBR-016)
+ * @container_size: container size in bytes (F-VBR-016); 64 MiB for a 0
+ *	field on 3.1 (F-V31-004)
+ * @cont_size_default: @container_size is the 3.1 default, not the field
  * @vbr_len: VBR length (F-VBR-005)
  * @clusters: volume length in whole clusters (F-SUPB-005)
  * @exact_clusters: the volume length is a whole number of clusters
@@ -37,6 +39,7 @@ struct refs_vbr {
 	u16 csum_type;
 	u64 serial;
 	u64 container_size;
+	bool cont_size_default;
 	u16 vbr_len;
 	u64 clusters;
 	bool exact_clusters;

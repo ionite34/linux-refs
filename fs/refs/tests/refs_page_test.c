@@ -231,6 +231,9 @@ static void page_level_refusals(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, parse(pg, true), -REFS_EFSCORRUPTED);
 	pg->data[H_ROOT + REFS_IHDR_LEVEL_OFF] = 1;
 	KUNIT_EXPECT_EQ(test, parse(pg, true), 0);
+	/* an inner node without rows (a fuzz finding, 2026-11-23) */
+	rb_put32(pg->data + H_ROOT + REFS_IHDR_ROW_COUNT_OFF, 0);
+	KUNIT_EXPECT_EQ(test, parse(pg, true), -REFS_EFSCORRUPTED);
 
 	/* 0x04 and 0x08 occur and are not interpreted (F-BTREE-060) */
 	pg = build(test, &l314, true);
@@ -306,6 +309,8 @@ static void open_meta(struct kunit *test, struct refs_dev *dev,
 	pc->dev = dev;
 	pc->v = v;
 	pc->volsig = sb->volsig;
+	pc->cops = NULL;
+	pc->cache = NULL;
 }
 
 /* Reading from a device: checksum, type, LCNs, translation (FR-042) */
@@ -386,6 +391,155 @@ static void page_read(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, refs_page_read(&pc, &m, &ref, 0x600, REFS_PAGE_ROOT,
 						     &pg), -REFS_EFSBADCRC);
 		refs_cmap_free(&m);
+		refs_dev_put(ov);
+	}
+}
+
+/*
+ * A test cache of a few pages (spec 012 T005): the kernel and userspace
+ * suites both use it, so the hook is tested the same way in both
+ */
+#define TC_SLOTS	4
+struct tcache {
+	struct refs_pcache_key k[TC_SLOTS];
+	u8 *data[TC_SLOTS];
+	u32 n;
+	u32 hits;
+	u32 puts;
+	int refs;	/* references not released */
+};
+
+static void *tc_create(u64 bytes)
+{
+	return NULL;
+}
+
+static void tc_destroy(void *c)
+{
+}
+
+static bool tc_same(const struct refs_pcache_key *a,
+		    const struct refs_pcache_key *b)
+{
+	return !memcmp(a->lcn, b->lcn, sizeof(a->lcn)) &&
+	       a->digest == b->digest && a->table_id == b->table_id &&
+	       a->size == b->size && a->csum_type == b->csum_type;
+}
+
+static const void *tc_get(void *cache, const struct refs_pcache_key *k,
+			  void **ref)
+{
+	struct tcache *c = cache;
+	u32 i;
+
+	for (i = 0; i < c->n; i++)
+		if (tc_same(&c->k[i], k)) {
+			c->hits++;
+			c->refs++;
+			*ref = c;
+			return c->data[i];
+		}
+	return NULL;
+}
+
+static int tc_put(void *cache, const struct refs_pcache_key *k, void *buf,
+		  void **ref)
+{
+	struct tcache *c = cache;
+
+	c->puts++;
+	if (c->n == TC_SLOTS)
+		return -ENOSPC;
+	c->data[c->n] = buf;		/* taken over */
+	c->k[c->n++] = *k;
+	c->refs++;
+	*ref = c;
+	return 0;
+}
+
+static void tc_release(void *cache, void *ref)
+{
+	struct tcache *c = cache;
+
+	c->refs--;
+}
+
+static const struct refs_pcache_ops tc_ops = {
+	tc_create, tc_destroy, tc_get, tc_put, tc_release
+};
+
+/*
+ * The verified-page cache hook (spec 012 T005): a hit skips the read and
+ * the checksum, not the parse; a reference to the same location with
+ * another checksum is read and verified again (and fails), never served
+ * the cached page
+ */
+static void page_cache(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		const struct refs_bparams *bp = &rb_layouts[i];
+		struct refs_dev *dev = NULL, *ov = NULL;
+		struct tcache *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+		struct refs_pageref ref;
+		struct refs_page *pg = NULL;
+		struct refs_vbr v;
+		struct refs_supb sb;
+		struct refs_ckpt ck;
+		struct refs_pctx pc;
+		u32 j;
+
+		KUNIT_ASSERT_NOT_NULL(test, c);
+		KUNIT_ASSERT_EQ(test, rb_volume_dev(bp, &dev), 0);
+		KUNIT_ASSERT_EQ(test, refs_overlay_create(dev, &ov), 0);
+		open_meta(test, ov, &v, &sb, &ck, &pc);
+		pc.cops = &tc_ops;
+		pc.cache = c;
+
+		ref = ck.roots[REFS_ROOT_CONTAINER];
+		for (j = 0; j < 2; j++) {
+			KUNIT_ASSERT_EQ(test, refs_page_read(&pc, NULL, &ref,
+							     REFS_TID_CONTAINER,
+							     REFS_PAGE_ROOT, &pg), 0);
+			KUNIT_EXPECT_EQ(test, pg->nrows, RB_NCONTS);
+			refs_page_put(pg);
+		}
+		KUNIT_EXPECT_EQ(test, c->puts, 1);
+		KUNIT_EXPECT_EQ(test, c->hits, 1);
+		/* the same location, another checksum: read, fails, not kept */
+		ref.digest ^= 1;
+		KUNIT_EXPECT_EQ(test, refs_page_read(&pc, NULL, &ref,
+						     REFS_TID_CONTAINER,
+						     REFS_PAGE_ROOT, &pg),
+				-REFS_EFSBADCRC);
+		KUNIT_EXPECT_EQ(test, c->hits, 1);
+		KUNIT_EXPECT_EQ(test, c->puts, 1);
+		/* another table: a miss, and the parse refuses the page */
+		ref.digest ^= 1;
+		KUNIT_EXPECT_EQ(test, refs_page_read(&pc, NULL, &ref, 0x0C,
+						     REFS_PAGE_ROOT, &pg),
+				-REFS_EFSCORRUPTED);
+		KUNIT_EXPECT_EQ(test, c->hits, 1);
+		/* the disk changes under a cached page: the verified copy */
+		KUNIT_ASSERT_EQ(test, rb_overlay_flip(ov, ref.lcn[0] *
+						      bp->cluster_size + 0x100,
+						      1), 0);
+		KUNIT_EXPECT_EQ(test, refs_page_read(&pc, NULL, &ref,
+						     REFS_TID_CONTAINER,
+						     REFS_PAGE_ROOT, &pg), 0);
+		refs_page_put(pg);
+		KUNIT_EXPECT_EQ(test, c->hits, 2);
+		/* without the cache it is read and fails */
+		pc.cache = NULL;
+		KUNIT_EXPECT_EQ(test, refs_page_read(&pc, NULL, &ref,
+						     REFS_TID_CONTAINER,
+						     REFS_PAGE_ROOT, &pg),
+				-REFS_EFSBADCRC);
+		/* every reference was released with its page (T008) */
+		KUNIT_EXPECT_EQ(test, c->refs, 0);
+		for (j = 0; j < c->n; j++)
+			refs_free(c->data[j]);
 		refs_dev_put(ov);
 	}
 }
@@ -490,6 +644,7 @@ static struct kunit_case refs_page_test_cases[] = {
 	KUNIT_CASE(page_level_refusals),
 	KUNIT_CASE(page_row_refusals),
 	KUNIT_CASE(page_read),
+	KUNIT_CASE(page_cache),
 	KUNIT_CASE(page_compact_rows),
 	{}
 };

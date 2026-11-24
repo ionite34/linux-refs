@@ -59,7 +59,7 @@ ft_ns() {	# FILE_NUMBER SUBDIR_ID
 }
 
 # the builder volume of every layout
-for l in 0 1 2 3 4 5; do
+for l in 0 1 2 3 4 5 6 7; do	# 6, 7: 3.1 (spec 011)
 	img="$tmp/v$l.img"
 	"$B/rb-write" "$l" ns "$img" || { fail "rb-write $l"; continue; }
 	sha=$(sha256sum <"$img")
@@ -91,8 +91,9 @@ for l in 0 1 2 3 4 5; do
 		fail "layout $l: time of Docs"
 	[[ $(stat -c '%U' "$m/Docs/a.txt") == "$(id -un)" ]] ||
 		fail "layout $l: owner"
-	# hard links: one inode, link count 3 (from 3.7 on)
-	if [[ $l != 0 && $l != 3 ]]; then
+	# hard links: one inode, link count 3 (from 3.7 on; not on 3.4, layouts
+	# 0 and 3, nor 3.1, layouts 6 and 7, F-V31-010)
+	if [[ $l != 0 && $l != 3 && $l != 6 && $l != 7 ]]; then
 		[[ $(stat -c '%i %h' "$m/Docs/hl-a.bin" "$m/Docs/hl-b.bin" \
 			"$m/hl-c.bin" | sort -u | wc -l) == 1 &&
 		   $(stat -c %h "$m/hl-c.bin") == 3 ]] ||

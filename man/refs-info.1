@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-INFO 1 2026-11-20 "linux-refs 1.0.0" "User Commands"
+.TH REFS-INFO 1 2026-11-23 "linux-refs 1.1.0" "User Commands"
 .nh
 .SH NAME
 refs-info \- show what a ReFS volume holds and check its metadata
@@ -17,9 +17,14 @@ refs-info \- show what a ReFS volume holds and check its metadata
 .SH DESCRIPTION
 .B refs-info
 reads the boot record, the superblocks, the checkpoints and the global
-tables of a ReFS volume (versions 3.4 to 3.14: Windows Server 2019, 2022
-and 2025 and Windows 11) and prints the volume's version, geometry, checkpoints and table
-roots.
+tables of a ReFS volume (versions 3.1 and 3.4 to 3.14: Windows Server
+2016, 2019, 2022 and 2025 and Windows 11) and prints the volume's version,
+geometry, checkpoints and table roots.
+On a ReFS 3.1 volume, whose boot record stores a container size of 0, the
+container size shown is the 64 MiB that 0 stands for, with a note saying
+so (and
+.B container_size_default
+in the JSON output).
 With
 .B \-\-check
 it walks every page of every global table and every object's table,
@@ -42,7 +47,7 @@ not.
 Print one JSON object instead of text.
 .TP
 .B \-\-force\-version
-Accept a version 3.x outside 3.4 to 3.14 (logged).
+Accept a version 3.x outside 3.1 and 3.4 to 3.14 (logged).
 Reading such a volume may fail; it is never written.
 .TP
 .BI \-\-offset " BYTES"
@@ -59,6 +64,13 @@ Use partition
 List the partitions of
 .I IMAGE
 and exit.
+.TP
+.BI \-\-cache\-mb " N"
+Keep up to
+.I N
+MiB of verified metadata pages in memory (default 64; 0 turns the cache
+off). A page is reused only for the same location and the same expected
+checksum.
 .TP
 .B \-\-help
 Show the usage and exit.

@@ -182,17 +182,12 @@ static refs_key_cmp root_cmp(int i)
 	return NULL;
 }
 
-/*
- * @slack: the root's row count may be one above the leaf rows: global
- * root 11 on volumes formatted by Server 2016 (F-V31-014, F-BTREE-024)
- */
 static void walk_tree(struct refs_volume *vol, const struct refs_pageref *root,
-		      u64 table_id, bool real, refs_key_cmp cmp, bool slack,
+		      u64 table_id, bool real, refs_key_cmp cmp,
 		      struct walk *w)
 {
 	struct refs_tree t = { .pc = &vol->pc, .cmap = real ? NULL : &vol->cmap,
-			       .root = root, .table_id = table_id, .cmp = cmp,
-			       .rows_slack = slack };
+			       .root = root, .table_id = table_id, .cmp = cmp };
 	struct refs_tree_info info = {};
 
 	w->hash = ~0ULL;
@@ -215,7 +210,7 @@ static int walk_object(void *ctx, const struct refs_object *o)
 	struct walk w = {};
 
 	ow->c->objects++;
-	walk_tree(ow->vol, &o->root, o->id, false, NULL, false, &w);
+	walk_tree(ow->vol, &o->root, o->id, false, NULL, &w);
 	ow->c->obj_pages += w.pages;
 	ow->c->obj_rows += w.rows;
 	if (w.err) {
@@ -238,7 +233,7 @@ static void run_check(struct refs_volume *vol, struct check *c)
 		struct walk *w = &c->root[i];
 
 		walk_tree(vol, &vol->ck.roots[i], g->table_id, g->real,
-			  root_cmp(i), i == REFS_ROOT_INTEGRITY, w);
+			  root_cmp(i), w);
 		if (!w->err && w->schema != g->schema)
 			w->err = -REFS_EFSCORRUPTED;
 		if (w->err)
@@ -336,7 +331,8 @@ static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 	       v->sectors * v->sector_size, v->clusters);
 	printf("  Serial number:      0x%016" PRIx64 "\n", v->serial);
 	printf("  Container size:     %" PRIu64 " bytes, %" PRIu64
-	       " clusters\n", v->container_size, v->clusters_per_container);
+	       " clusters%s\n", v->container_size, v->clusters_per_container,
+	       v->cont_size_default ? " (field 0: the ReFS 3.1 default)" : "");
 	printf("  VBR flags:          0x%08x\n", v->flags);
 	printf("Superblock\n");
 	printf("  Copy:               %s, LCN %" PRIu64 "\n",
@@ -417,6 +413,8 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 	jnum("clusters", v->clusters);
 	jstr("serial", "0x%016" PRIx64, v->serial);
 	jnum("container_size", v->container_size);
+	if (v->cont_size_default)	/* spec 011 FR-004 */
+		jbool("container_size_default", true);
 	jnum("vbr_flags", v->flags);
 	jopen("superblock", '{');
 	jint("copy", vol->sb.copy);

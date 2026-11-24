@@ -1,3 +1,85 @@
+# linux-refs 1.1.0 release notes
+
+Release date: 2026-11-24. Release gate: passed on commit
+85f4c8e (2026-11-23), without exceptions. The complete list of what is
+supported is
+[docs/SUPPORT.md](docs/SUPPORT.md).
+
+## New in 1.1.0
+
+- **ReFS 3.1: Windows Server 2016 volumes.** Volumes that Server 2016
+  formatted, and that were never attached to a newer Windows, now read
+  through the tools, `refs-fuse` and the kernel driver, with 4 KiB and
+  64 KiB clusters, integrity streams included. Their boot record stores a
+  container size of 0, which means 64 MiB; `refs-info` shows the size it
+  uses with a note. (Release 1.0 already read 3.1 volumes that a newer
+  Windows had upgraded.) Also on disks with 4096-byte sectors, with 4 KiB
+  and 64 KiB clusters.
+- **Compressed data.** Files on volumes where Windows compressed data
+  (ReFS compression on Server 2025, LZ4 and ZSTD) now read, through the
+  tools, `refs-fuse` and the kernel driver. The kernel driver uses the
+  kernel's own decompressors; the tools and `refs-fuse` use liblz4 and
+  libzstd, each optional (without one, files in its format are refused
+  with a message naming the package). Read on ReFS 3.8 to 3.14, with
+  4 KiB and 64 KiB clusters; still refused: compacted containers of three
+  or four ranges (until they can be tested), and format 3 (LZ4 with Intel
+  QAT hardware).
+
+- **Much faster.** A cache of verified metadata pages (the kernel driver:
+  64 MiB per volume by default, `cache_mb=`; the tools and `refs-fuse`:
+  `--cache-mb`, `-o cache_mb=`), pages shared without copying, and the
+  stream folder's listings kept for the mount (the volume never changes
+  while mounted). Every page is still checked the first time it is read.
+  Measured with the kernel driver in a test VM on the same machine,
+  release 1.0.0 against 1.1.0 (medians of three runs):
+
+  | Volume | Walk, cold | Walk, warm | stat of every file, cold | Read all files, cold |
+  |---|---|---|---|---|
+  | ReFS 3.14, 4 KiB clusters, 10,072 files | 2.9 s to 0.18 s | 1.5 s to 6.5 ms | 1.5 s to 0.12 s | 3.5 s to 0.67 s |
+  | ReFS 3.14, 64 KiB clusters | 9.2 s to 0.21 s | 4.5 s to 6.5 ms | 4.6 s to 0.14 s | 9.5 s to 0.68 s |
+  | ReFS 3.4, 64 KiB clusters | 9.1 s to 0.21 s | 4.5 s to 6.5 ms | 4.6 s to 0.15 s | 10.6 s to 0.90 s |
+  | ReFS 3.14, 10 GiB, 26,032 entries, 8.9 GB of files | 10.5 s to 1.2 s | 4.9 s to 0.17 s | 3.8 s to 0.43 s | 19.2 s to 12.5 s |
+
+  No measurement got slower. The caches cost about 10 MB of kernel memory
+  after walking a 10,000-file volume, at most the cache size (plus the
+  kernel's usual inode and name caches) on large ones. Release 1.0.0 took
+  seconds to list the stream folder on volumes with 64 KiB clusters,
+  because it checked every file for streams again on every listing.
+
+## Fixed in 1.1.0
+
+- **An out-of-bounds read on crafted volumes.** A metadata page that
+  claims to be an inner B+ tree node with no rows passed 1.0.0's checks,
+  and the code then read far beyond the page: a crash of the tools and
+  `refs-fuse`, a possible oops of the kernel driver. Such a page is now
+  refused as damaged. Found by fuzzing.
+- **Folders holding a subdirectory with extended attributes** can be
+  listed again. 1.0.0 refused the whole folder as damaged ("reference
+  tail"): the subdirectory's entry carries its EA size where 1.0.0
+  expected zero bytes. Seen on ReFS 3.10 and 3.14 (for example with WSL's
+  file metadata on a ReFS volume).
+- **Files with WSL metadata.** WSL special files (device nodes, FIFOs,
+  sockets, WSL symlinks) that carry WSL's EAs read again: 1.0.0 refused
+  them as damaged because a table's row counter, which Windows leaves
+  above the real number of rows, was checked for equality. Every row
+  counter is now treated as an upper bound, as Windows does.
+- **Windows attributes as Windows shows them.** Internal bits such as
+  0x40000 (the file has EAs) no longer appear in the attribute xattrs and
+  in `refs-ls -l`; only the bits Windows itself reports are shown.
+- **Building with link-time optimisation** (`-flto`, as Arch and Gentoo
+  do) no longer fails on a false warning in the test builder, and the
+  userspace programs now take `LDFLAGS` (full RELRO in distribution
+  builds).
+
+## Still not supported
+
+- ReFS 3.2 and 3.3 (early Windows 10): no volume of these versions could be
+  made for testing; refused, `force_version` lets you try (logged).
+- Everything else as listed for 1.0.0 below and in
+  [docs/SUPPORT.md](docs/SUPPORT.md).
+
+---
+
 # linux-refs 1.0.0 release notes
 
 Release date: 2026-11-23. Release gate: passed on commit ee3c58a
@@ -130,6 +212,28 @@ it; the tools report it and exit with 1):
 - Record, stream or snapshot forms not seen on a test volume.
 - Data units whose checksum does not match (`EIO`; the `nocsum` option
   reads them as stored, for recovery, and is logged).
+
+Found after the release (fixed in 1.1.0):
+
+- A crafted or badly damaged volume can make the B+ tree code read beyond
+  a metadata page: a page that claims to be an inner node with no rows
+  passed the checks. The tools and `refs-fuse` can crash on such a
+  volume, and the kernel driver can oops while mounting or browsing it.
+  Nothing is written and no data is returned from outside the page. Do
+  not mount ReFS volumes from untrusted sources with 1.0.0 (mounting
+  needs root). Found by fuzzing on 2026-11-23.
+
+- A folder that holds a subdirectory with extended attributes (EAs) cannot
+  be listed: the whole folder is refused as damaged ("reference tail").
+  The subdirectory's entry carries its EA size where 1.0.0 expected zero
+  bytes. Such folders are rare; WSL can create them on a ReFS volume
+  (its file metadata is kept in EAs). No wrong data is returned.
+- WSL special files (device nodes, FIFOs, sockets, WSL symlinks) that also
+  carry WSL's EAs are refused as damaged (a row counter Windows leaves
+  above the rows).
+- Files and folders with EAs show the internal attribute bit 0x40000 in
+  their Windows attributes (`system.ntfs_attrib` and the other attribute
+  xattrs, `refs-ls -l`), which Windows itself does not show.
 
 Not supported:
 

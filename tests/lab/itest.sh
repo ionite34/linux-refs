@@ -94,12 +94,13 @@ while read -r vhd off ver cs dataset tsv; do
 import json, sys
 j = json.load(open(sys.argv[1]))
 ver, cs, dataset = sys.argv[2], int(sys.argv[3]), sys.argv[4]
-base = {"3.4": 71, "3.7": 72, "3.14": 74}          # F-OBJ-001
+# F-OBJ-001 (3.1 not given there yet: its count is not checked)
+base = {"3.4": 71, "3.7": 72, "3.14": 74}
 ok = (j["version"] == ver and j["cluster_size"] == cs and
       j["sectors"] == 4063232 and j["containers"] == 31 and
       j["check"]["failures"] == 0 and j["check"]["warnings"] == 0 and
       all(j["check"]["pairs_same"]) and j["check"]["backup_vbr_same"] and
-      (dataset != "base" or j["objects"] == base[ver]))
+      (dataset != "base" or ver not in base or j["objects"] == base[ver]))
 sys.exit(0 if ok else 1)
 PY
 done <"$tmp/images"
@@ -152,8 +153,13 @@ for raw in "$cache"/upgrade/*.raw "$cache"/upgrade31/*.raw "$cache"/4kn/*.raw; d
 	[[ -f "$raw" ]] || continue
 	name=$(basename "$raw" .raw)
 	off=$(jq -r .partition_offset "${raw%.raw}.meta.json")
-	# the plain 3.1 volumes of upgrade31 are release 1.1 (refused in 1.0)
-	[[ $(jq -r .refs_version "${raw%.raw}.meta.json") == 3.1 ]] && continue
+	# the plain 3.1 volumes of upgrade31 ("before") read from 1.1 on
+	# (spec 011 T007); their container size is the 3.1 default
+	if [[ $(jq -r .refs_version "${raw%.raw}.meta.json") == 3.1 ]] &&
+		! "$B/refs-info" --json "$raw" | grep -q '"container_size_default":true'; then
+		echo "itest: FAIL $name: no 3.1 container size default"
+		fails=$((fails + 1))
+	fi
 	part_ok "$raw" "$off" ||
 		{ echo "itest: FAIL partition of $name"; fails=$((fails + 1)); }
 	if ! "$B/refs-info" --check --json "$raw" >"$tmp/j" \
@@ -217,21 +223,25 @@ sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
 		fails=$((fails + 1))
 done
 
-# compressed data (cache/compression, Q-002, F-FEAT-022, F-FEAT-032): every
-# file reads equal to the manifest or is refused as not supported, never
-# wrong or "damaged"; on the after images exactly the 12 files with data
-# in the compressed container are refused. EFS (cache/efs, F-FEAT-041):
-# the same check, the encrypted files refused (refused_files)
+# compressed data (cache/compression, spec 013; F-FEAT-034 to F-FEAT-037):
+# every file reads equal to the manifest through refs-cat, refs-extract
+# and refs-fuse; nothing is refused (the images' refused_files records
+# what 1.0 refused). EFS (cache/efs, F-FEAT-041): every file reads equal
+# or is refused as not supported, never wrong or "damaged", the
+# encrypted files refused (refused_files)
+for raw in "$cache"/compression/*.raw; do
+	[[ -f "$raw" ]] || continue
+	name=$(basename "$raw" .raw)
+	extract_ok "$raw" "${raw%.raw}.manifest.json" "$name"
+	fuse_check "$raw" "${raw%.raw}.manifest.json" "$name" itest ||
+		fails=$((fails + 1))
+done
 for raw in "$cache"/compression/*.raw "$cache"/efs/*.raw; do
 	[[ -f "$raw" ]] || continue
 	name=$(basename "$raw" .raw)
-	# the expected count from the metadata (F-FEAT-027: files with an
-	# extent in a container with flag 0x2 or 0x8), else by stage
-	want=$(jq -r '.refused_files // empty' "${raw%.raw}.meta.json")
-	if [[ -z "$want" ]]; then
-		want=0
-		[[ $(jq -r .stage "${raw%.raw}.meta.json") == after ]] && want=12
-	fi
+	want=0
+	[[ $raw == */efs/* ]] &&
+		want=$(jq -r '.refused_files // 0' "${raw%.raw}.meta.json")
 	if ! "$B/refs-info" --check --json "$raw" >"$tmp/j" 2>"$tmp/err" ||
 		! python3 -I -c 'import json, sys
 c = json.load(open(sys.argv[1]))["check"]
@@ -251,6 +261,17 @@ done
 # T011): extracted and mounted against the manifest; through the mount
 # every one has its raw buffer as system.refs_reparse
 for raw in "$cache"/reparse/*.raw; do
+	[[ -f "$raw" ]] || continue
+	name=$(basename "$raw" .raw)
+	extract_ok "$raw" "${raw%.raw}.manifest.json" "$name"
+	fuse_check "$raw" "${raw%.raw}.manifest.json" "$name" itest ||
+		fails=$((fails + 1))
+done
+
+# extended attributes (cache/ea, EXP-087, EXP-088, EXP-096, EXP-103): every
+# file and folder reads equal to the manifest, including a subdirectory
+# with EAs, whose reference carries its EA size (F-NS-017, Q-038)
+for raw in "$cache"/ea/*.raw; do
 	[[ -f "$raw" ]] || continue
 	name=$(basename "$raw" .raw)
 	extract_ok "$raw" "${raw%.raw}.manifest.json" "$name"

@@ -136,7 +136,20 @@ static void vbr_versions(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, parse(s, &l314, true, &v), 0);
 	KUNIT_EXPECT_EQ(test, v.minor, 15);
 
+	/* 3.1 accepted (spec 011 FR-001); 3.2 and 3.3 refused, unless forced */
+	s[REFS_VBR_MINOR_OFF] = 1;
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v.minor, 1);
+	s[REFS_VBR_MINOR_OFF] = 2;
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, true, &v), 0);
 	s[REFS_VBR_MINOR_OFF] = 3;
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, true, &v), 0);
+	s[REFS_VBR_MINOR_OFF] = 0;
 	rb_vbr_fix_csum(s);
 	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
 
@@ -225,12 +238,76 @@ static void vbr_read_cluster_bounds(struct kunit *test)
 	refs_dev_put(dev);
 }
 
+/*
+ * The container size field of 3.1 is 0 and means 64 MiB (F-V31-004); a 0 on
+ * 3.4 to 3.14 stays refused (spec 011 FR-002, clarification 1); 3.1 on
+ * 4096-byte sectors is read (FR-008, Q-015)
+ */
+static void vbr_cont_size_31(struct kunit *test)
+{
+	static const u8 minors[] = { 4, 7, 14 };
+	u8 s[REFS_VBR_SECTOR_SIZE];
+	struct refs_vbr v;
+	unsigned int i;
+
+	rb_vbr(s, &l34);
+	s[REFS_VBR_MINOR_OFF] = 1;
+	rb_put64(s + REFS_VBR_CONT_SIZE_OFF, 0);
+	rb_vbr_fix_csum(s);
+	KUNIT_ASSERT_EQ(test, parse(s, &l34, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v.container_size, 0x4000000ULL);
+	KUNIT_EXPECT_TRUE(test, v.cont_size_default);
+	KUNIT_EXPECT_EQ(test, v.clusters_per_container, 0x4000000ULL / 4096);
+
+	/* a nonzero field on 3.1 is used as it is */
+	rb_vbr(s, &l34);
+	s[REFS_VBR_MINOR_OFF] = 1;
+	rb_vbr_fix_csum(s);
+	KUNIT_ASSERT_EQ(test, parse(s, &l34, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v.container_size, (u64)RB_CONT_CLUSTERS * 4096);
+	KUNIT_EXPECT_FALSE(test, v.cont_size_default);
+
+	for (i = 0; i < ARRAY_SIZE(minors); i++) {
+		rb_vbr(s, &l34);
+		s[REFS_VBR_MINOR_OFF] = minors[i];
+		rb_put64(s + REFS_VBR_CONT_SIZE_OFF, 0);
+		rb_vbr_fix_csum(s);
+		KUNIT_EXPECT_EQ(test, parse(s, &l34, false, &v), -EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, parse(s, &l34, true, &v), -EOPNOTSUPP);
+	}
+
+	/*
+	 * 3.1 on 4096-byte sectors (Q-015, F-V31-015): one sector per 4 KiB
+	 * cluster, 16 per 64 KiB cluster; others refused
+	 */
+	for (i = 0; i < 2; i++) {
+		const struct refs_bparams *bp = i ? &rb_layouts[7] :
+						    &rb_layouts[6];
+		u32 spc = i ? 16 : 1;
+
+		rb_vbr(s, bp);
+		rb_put32(s + REFS_VBR_SECTOR_SIZE_OFF, 4096);
+		rb_put32(s + REFS_VBR_SECT_PER_CLUS_OFF, spc);
+		rb_put64(s + REFS_VBR_SECTORS_OFF,
+			 refs_le64(s + REFS_VBR_SECTORS_OFF) / 8);
+		rb_vbr_fix_csum(s);
+		KUNIT_ASSERT_EQ(test, parse(s, bp, false, &v), 0);
+		KUNIT_EXPECT_EQ(test, v.sector_size, 4096);
+		KUNIT_EXPECT_EQ(test, v.cluster_size, bp->cluster_size);
+		KUNIT_EXPECT_EQ(test, v.clusters, bp->clusters);
+		rb_put32(s + REFS_VBR_SECT_PER_CLUS_OFF, 2 * spc);
+		rb_vbr_fix_csum(s);
+		KUNIT_EXPECT_EQ(test, parse(s, bp, false, &v), -EOPNOTSUPP);
+	}
+}
+
 static struct kunit_case refs_vbr_test_cases[] = {
 	KUNIT_CASE(vbr_valid_layouts),
 	KUNIT_CASE(vbr_not_refs),
 	KUNIT_CASE(vbr_geometry),
 	KUNIT_CASE(vbr_versions),
 	KUNIT_CASE(vbr_sizes),
+	KUNIT_CASE(vbr_cont_size_31),
 	KUNIT_CASE(vbr_read_cluster_bounds),
 	{}
 };

@@ -4,14 +4,17 @@ config REFS_FS
 	depends on BLOCK
 	select CRC32
 	select CRC64
+	select LZ4_DECOMPRESS
+	select ZSTD_DECOMPRESS
 	help
 	  Read-only support for Microsoft ReFS 3.x volumes (Windows Server
-	  2019, 2022 and 2025, Windows 11 Dev Drives; ReFS 3.4 to 3.14),
-	  also volumes upgraded from Windows Server 2016. Mounts are always
+	  2016, 2019, 2022 and 2025, Windows 11 Dev Drives; ReFS 3.1 and
+	  3.4 to 3.14), also volumes upgraded in place. Mounts are always
 	  read-only; nothing is ever written to the device. Data checksums
-	  (integrity streams) are verified; files the driver cannot read
-	  correctly (for example compressed data) fail with an error
-	  instead of returning wrong data.
+	  (integrity streams) are verified, and compressed data (LZ4 and
+	  ZSTD) is decompressed with the kernel's own decompressors; files
+	  the driver cannot read correctly fail with an error instead of
+	  returning wrong data.
 
 	  To compile this as a module, choose M here: the module will be
 	  called refs.

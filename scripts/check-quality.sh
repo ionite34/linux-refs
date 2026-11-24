@@ -37,6 +37,8 @@ echo "== checkpatch --strict (${#csrc[@]} files)"
 #                            LLVMFuzzerTestOneInput: CAMELCASE
 #   userspace/tools/*.c,     print u64 with the C99 <inttypes.h> macros
 #   userspace/refs_tool.c    PRIu64/PRIx64/PRIu32: CAMELCASE
+#   userspace/refs_codec.c   libzstd's API names (ZSTD_createDCtx, ...):
+#                            CAMELCASE
 run_checkpatch() {
 	"$ksrc/scripts/checkpatch.pl" --strict --no-tree --terse --show-types "$@" 2>&1 |
 		grep -E ':[0-9]+: (ERROR|WARNING|CHECK):' || true
@@ -48,7 +50,8 @@ for f in "${csrc[@]}"; do
 		cp_out+=$(run_checkpatch --ignore PREFER_KERNEL_TYPES,PREFER_DEFINED_ATTRIBUTE_MACRO -f "$f") ;;
 	userspace/kunit/test.h)
 		cp_out+=$(run_checkpatch --ignore MACRO_ARG_PRECEDENCE -f "$f") ;;
-	fuzz/*.c | userspace/tools/*.c | userspace/refs_tool.c)
+	fuzz/*.c | userspace/tools/*.c | userspace/refs_tool.c | \
+	userspace/refs_codec.c)
 		cp_out+=$(run_checkpatch --ignore CAMELCASE -f "$f") ;;
 	*)
 		cp_out+=$(run_checkpatch -f "$f") ;;

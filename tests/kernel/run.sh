@@ -17,7 +17,10 @@
 # the manifest lacks, named in META with their SHA-256), hostile (a
 # fault-injected volume: mounted and walked, no manifest; only a kernel
 # report, hang or write counts), nocsum (mounted with nocsum: with damaged=,
-# that file must read, only its content differs; spec 009 FR-041).
+# that file must read, only its content differs; spec 009 FR-041),
+# bench=refs or bench=ntfs3 (spec 012 T003: timed by the init with that
+# file system, no manifest; the records are in the listing,
+# LOGDIR/vm-<kernel>.log.listing, as {"bench":...} lines).
 # REFS_NO_KUNIT=1: no KUnit results expected (campaign boots, spec 010).
 # REFS_MODULE=FILE: the driver as a module (the module variant), loaded
 # and unloaded by the init; REFS_APPEND: more kernel arguments (the KASAN
@@ -48,6 +51,8 @@ for arg in "$@"; do
 	serial=img$i
 	[[ $arg == *::hostile* ]] && serial=hostile$i
 	[[ $arg == *::nocsum* ]] && serial=img${i}nocsum
+	[[ $arg == *::bench=refs* ]] && serial=bench-refs$i
+	[[ $arg == *::bench=ntfs3* ]] && serial=bench-ntfs3$i
 	serials[i]=$serial
 	if [[ $img == ZERO ]]; then
 		img=$work/zero.img
@@ -152,7 +157,8 @@ for arg in "$@"; do
 	d=${serials[i]}
 	i=$((i + 1))
 	img=${arg%%::*}
-	[[ $img == ZERO || $arg == *::hostile* ]] && continue
+	[[ $img == ZERO || $arg == *::hostile* || $arg == *::bench=* ]] &&
+		continue
 	man=${img%.*}.manifest.json
 	extra=()
 	rest=${arg#"$img"}

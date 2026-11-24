@@ -5,10 +5,11 @@
  * (summaries, extent rows, layer chains, named streams, snapshots,
  * checksums) against a data volume of the builder.
  *
- * Input: one selector byte, then the data. Selector: layout = sel % 6,
- * mode = sel / 6 % 4: 0 and 3 a record value, 1 a logical attribute key,
- * 2 an attribute value (and the same bytes as a reparse buffer, spec 006
- * T013). Record values also have their reparse point read.
+ * Input: one selector byte, then the data. Selector: layout =
+ * sel % RB_NLAYOUTS, mode = sel / RB_NLAYOUTS % 4: 0 and 3 a record value,
+ * 1 a logical attribute key, 2 an attribute value (and the same bytes as a
+ * reparse buffer, spec 006 T013). Record values also have their reparse
+ * point read.
  */
 #include "fuzz_common.h"
 #include "refs_reparse.h"

@@ -1,0 +1,44 @@
+pkgbase = linux-refs
+	pkgdesc = Read-only ReFS driver for Linux
+	pkgver = 1.1.0
+	pkgrel = 1
+	url = https://github.com/nvaert1986/linux-refs
+	arch = x86_64
+	license = GPL-2.0-only
+	makedepends = gcc
+	makedepends = make
+	makedepends = pkgconf
+	makedepends = fuse3
+	makedepends = lz4
+	makedepends = zstd
+	makedepends = dkms
+	options = !debug
+	source = linux-refs-1.1.0.tar.gz::https://github.com/nvaert1986/linux-refs/archive/refs/tags/v1.1.0.tar.gz
+	source = dkms.conf
+	sha256sums = SKIP
+	sha256sums = SKIP
+
+pkgname = linux-refs-dkms
+	pkgdesc = Read-only ReFS kernel driver (DKMS, kernel 6.18 or newer)
+	arch = any
+	depends = dkms
+	optdepends = linux-refs-tools: inspect volumes and extract files
+	optdepends = linux-headers: build the module for the linux kernel
+	optdepends = linux-lts-headers: build the module for the linux-lts kernel
+
+pkgname = linux-refs-tools
+	pkgdesc = Read-only ReFS tools: inspect volumes and extract files
+	depends = glibc
+	depends = lz4
+	depends = zstd
+	optdepends = linux-refs-fuse: mount ReFS volumes through FUSE
+	optdepends = linux-refs-dkms: kernel driver for mount -t refs
+
+pkgname = linux-refs-fuse
+	pkgdesc = Mount ReFS volumes read-only through FUSE
+	depends = glibc
+	depends = fuse3
+	depends = lz4
+	depends = zstd
+	optdepends = linux-refs-tools: inspect volumes and extract files
+	optdepends = linux-refs-dkms: kernel driver for mount -t refs

@@ -21,9 +21,13 @@
 #include "refs_kernel.h"
 #include "refs_name.h"
 
+/* cache_mb= at most this many MiB (spec 012 T007) */
+#define REFS_KPCACHE_MAX_MB	65536
+
 enum {
 	OPT_UID, OPT_GID, OPT_UMASK, OPT_FMASK, OPT_DMASK, OPT_FORCE_VERSION,
 	OPT_DRIVELETTER, OPT_NOCSUM, OPT_STREAMS, OPT_STREAMDIR,
+	OPT_CACHE_MB,
 };
 
 /* streams= (spec 009 clarification 4) */
@@ -45,6 +49,7 @@ static const struct fs_parameter_spec refs_param_spec[] = {
 	fsparam_flag("nocsum", OPT_NOCSUM),
 	fsparam_enum("streams", OPT_STREAMS, refs_streams_modes),
 	fsparam_string("streamdir", OPT_STREAMDIR),
+	fsparam_u32("cache_mb", OPT_CACHE_MB),
 	{}
 };
 
@@ -89,6 +94,12 @@ static int refs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 	case OPT_STREAMS:
 		o->mode = result.uint_32;
+		break;
+	case OPT_CACHE_MB:	/* spec 012 T007 */
+		if (result.uint_32 > REFS_KPCACHE_MAX_MB)
+			return invalfc(fc, "cache_mb is at most %u",
+				       REFS_KPCACHE_MAX_MB);
+		o->cache_mb = result.uint_32;
 		break;
 	case OPT_STREAMDIR:
 		s = param->string;
@@ -137,6 +148,8 @@ static int refs_show_options(struct seq_file *m, struct dentry *root)
 			   o->mode == REFS_MAP_XATTR ? "xattr" : "none");
 	if (o->sdir)
 		seq_show_option(m, "streamdir", o->sdir);
+	if (o->cache_mb != REFS_PCACHE_DEFAULT_MB)
+		seq_printf(m, ",cache_mb=%u", o->cache_mb);
 	return 0;
 }
 
@@ -168,7 +181,9 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct refs_mount_opts *o = fc->fs_private;
 	struct refs_open_opts oo = { .force_version = o->force_version,
-				     .nocsum = o->nocsum };
+				     .nocsum = o->nocsum,
+				     .pcache = &refs_kpcache_ops,
+				     .pcache_bytes = (u64)o->cache_mb << 20 };
 	static const u8 none[2];
 	struct refs_sb_info *sbi;
 	struct refs_entry root;
@@ -301,6 +316,7 @@ static int refs_init_fs_context(struct fs_context *fc)
 	o->gid = current_gid();
 	o->fmask = 0022;
 	o->dmask = 0022;
+	o->cache_mb = REFS_PCACHE_DEFAULT_MB;
 	fc->fs_private = o;
 	fc->ops = &refs_context_ops;
 	if (fc->purpose != FS_CONTEXT_FOR_RECONFIGURE)

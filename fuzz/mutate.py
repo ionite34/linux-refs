@@ -52,11 +52,14 @@ def sparse_copy(src, dst):
     zero = bytes(BLOCK)
     with open(src, "rb") as fi, open(dst, "wb") as fo:
         fo.truncate(size)
-        for start, length in extents(fi.fileno(), size):
-            fi.seek(start)
+        fd = fi.fileno()
+        # the extents first, then positional reads: SEEK_DATA/SEEK_HOLE
+        # move the descriptor's offset under a buffered reader, which then
+        # read the wrong bytes (lost data on sparse bases, 2026-11-23)
+        for start, length in list(extents(fd, size)):
             pos = start
             while pos < start + length:
-                b = fi.read(min(BLOCK, start + length - pos))
+                b = os.pread(fd, min(BLOCK, start + length - pos), pos)
                 if not b:
                     break
                 if b != zero[:len(b)]:

@@ -5,7 +5,11 @@
  * named streams, its ":" folder when it has streams of its own) and the
  * folder of one entry's streams, whose files are the streams. Every core
  * call holds the volume lock; a listing is read once at open, as for
- * real directories.
+ * real directories. A mirror's listing costs a stream check of every
+ * entry, so it is built on the first open and kept on the inode for the
+ * next ones (the volume never changes while mounted; spec 012 T008: a
+ * warm tree walk of a 10,000-file volume parsed about 52,000 pages for
+ * the mirrors alone).
  */
 #include <linux/fs.h>
 #include <linux/slab.h>
@@ -241,15 +245,28 @@ static int refs_sdir_open(struct inode *inode, struct file *file)
 {
 	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
 	struct refs_inode_info *ri = REFS_I(inode);
-	struct refs_dirlist *l = refs_dirlist_new();
-	struct slist_ctx sc = { l, &ri->e };
+	struct refs_dirlist *l;
+	struct slist_ctx sc;
 	int ret;
 
-	if (!l)
-		return -ENOMEM;
 	mutex_lock(&sbi->lock);
+	/* a mirror's listing is built once and shared (spec 012 T008) */
+	if (ri->kind == REFS_K_MIRROR && ri->mirror) {
+		file->private_data = refs_dirlist_get(ri->mirror);
+		mutex_unlock(&sbi->lock);
+		return 0;
+	}
+	l = refs_dirlist_new();
+	if (!l) {
+		mutex_unlock(&sbi->lock);
+		return -ENOMEM;
+	}
+	sc.l = l;
+	sc.owner = &ri->e;
 	if (ri->kind == REFS_K_MIRROR) {
 		ret = mirror_list(sbi, ri, l);
+		if (!ret)
+			ri->mirror = refs_dirlist_get(l);
 	} else {
 		ret = refs_map_streams(sbi->ns, &ri->e, slist_one, &sc);
 		if (ret == REFS_ITER_STOP)

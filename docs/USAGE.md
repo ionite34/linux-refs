@@ -65,7 +65,9 @@ read-only: a `rw` mount or a remount to `rw` is refused, and nothing is
 ever written to the device. Options: `uid=`, `gid=`, `umask=`, `fmask=`,
 `dmask=` (owner and modes), `driveletter=X` (absolute link targets on that
 drive point into the mount), `force_version` (try a 3.x version outside 3.4
-to 3.14; logged), `streams=`, `streamdir=` and `nocsum` (below). What `ls`, `cp`, `rsync`, `tar` and `find` see is the
+to 3.14; logged), `streams=`, `streamdir=` and `nocsum` (below), and
+`cache_mb=N` (the cache of verified metadata pages, 64 MiB by default, 0
+for none). What `ls`, `cp`, `rsync`, `tar` and `find` see is the
 same as through `refs-fuse`: names with Windows' case rules, sizes, times
 with the creation time as the birth time (`statx`), hard links as one
 inode, symlinks and junctions, sparse files with `SEEK_DATA`/`SEEK_HOLE`.
@@ -100,7 +102,10 @@ disk image, a whole disk, or a fixed VHD, with a GPT or MBR partition
 table and 512- or 4096-byte sectors. The ReFS partition is found by itself
 (by its boot record, never by the partition type); with none or several the
 tool stops and lists them. `--partitions` lists the partitions, `--partition
-N` picks one, `--offset BYTES` gives the start by hand. VHDX, qcow2 and
+N` picks one, `--offset BYTES` gives the start by hand. `--cache-mb N` (and
+`-o cache_mb=N` for `refs-fuse`) sets the cache of verified metadata pages,
+64 MiB by default, 0 for none; a page is reused only for the same location
+and the same expected checksum. VHDX, qcow2 and
 dynamic VHD images are exposed read-only first:
 
 ```

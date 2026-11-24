@@ -9,7 +9,7 @@ B=userspace/build
 out=fuzz/corpus
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for l in 0 1 2 3 4 5; do
+for l in 0 1 2 3 4 5 6 7; do		# 6, 7: 3.1 (spec 011)
 	"$B/rb-write" "$l" ok "$tmp/v$l.img"
 	for k in 0 1 2 3 4; do			# fuzz_data seed records
 		"$B/rb-write" "$l" "rec$k" "$tmp/rec$l-$k"
@@ -18,7 +18,10 @@ done
 python3 -I - "$tmp" "$out" <<'PY'
 import os, struct, sys
 tmp, out = sys.argv[1], sys.argv[2]
-layouts = [(4, 4096), (7, 4096), (14, 4096), (4, 65536), (7, 65536), (14, 65536)]
+# rb_layouts (fs/refs/tests/refs_build.c); NL = RB_NLAYOUTS, the selector base
+layouts = [(4, 4096), (7, 4096), (14, 4096), (4, 65536), (7, 65536), (14, 65536),
+           (1, 4096), (1, 65536)]
+NL = len(layouts)
 
 def put(harness, name, data):
     d = os.path.join(out, harness)
@@ -46,9 +49,9 @@ for l, (minor, cs) in enumerate(layouts):
         lcns = struct.pack("<4Q", 4, 5, 6, 7)
         key = struct.pack("<Q", 2) + b"\0\0\0\0\1\0\0\0"
         put("fuzz_btree", "l%d-cont" % l, bytes([l, 2]) + lcns + key + vol[:16 * cs])
-# fuzz_open: namespace volumes are selectors 6 to 11
-for l in range(6):
-    put("fuzz_open", "ns%d" % l, bytes([6 + l]))
+# fuzz_open: namespace volumes are selectors NL to 2 NL - 1
+for l in range(NL):
+    put("fuzz_open", "ns%d" % l, bytes([NL + l]))
 
 # fuzz_ns: a file and a directory record (F-REC-002, F-REC-009), name rows
 # with a file record and with a subdirectory reference (F-NS-003, F-NS-010),
@@ -80,14 +83,14 @@ put("fuzz_ns", "row-dir", row(b"\x30\x00\x02\x00" + "Docs".encode("utf-16-le"), 
 put("fuzz_ns", "names", bytes([2]) + "café".encode("utf-16-le") + "CAFÉ".encode("utf-16-le"))
 put("fuzz_ns", "utf8", bytes([3]) + "été/\U0001F600 x".encode("utf-8"))
 
-# fuzz_data: selector (layout + 6 x mode), then the input
-for l in range(6):
+# fuzz_data: selector (layout + NL x mode), then the input
+for l in range(NL):
     for k in range(5):
         put("fuzz_data", "rec%d-%d" % (l, k),
             bytes([l]) + open(os.path.join(tmp, "rec%d-%d" % (l, k)), "rb").read())
-put("fuzz_data", "key-simple", bytes([6, 1]) + bytes([0xB0, 0, 0, 0]) +
+put("fuzz_data", "key-simple", bytes([NL, 1]) + bytes([0xB0, 0, 0, 0]) +
     "big".encode("utf-16-le"))
-put("fuzz_data", "key-compact", bytes([6, 0]) +
+put("fuzz_data", "key-compact", bytes([NL, 0]) +
     struct.pack("<HHHH", 2, 0x8000, 0x80, 0x0E) + struct.pack("<QQQ", 0x1000, 8, 0))
 nc = bytearray(72)
 struct.pack_into("<HHI", nc, 0, 3, 0, 0)
@@ -95,12 +98,12 @@ for i, (t, n, o) in enumerate([(0x0C, 2, 0x20), (0x01, 8, 0x28), (0x0E, 24, 0x30
     struct.pack_into("<HHHH", nc, 8 + 8 * i, 0, t, n, o)
 struct.pack_into("<H", nc, 0x20, 0x200)
 struct.pack_into("<QQQQ", nc, 0x28, 0xF000, 0x1000, 8, 0)
-put("fuzz_data", "key-noncompact", bytes([6, 0]) + bytes(nc))
+put("fuzz_data", "key-noncompact", bytes([NL, 0]) + bytes(nc))
 val = bytearray(0x3C + 8)
 struct.pack_into("<IIH", val, 0, 0, len(val) - 0x0C, 0x0C)
 struct.pack_into("<I", val, 0x0C, 0x30)
 struct.pack_into("<QQQQI", val, 0x18, 8, 5, 5, 8, 2)
-put("fuzz_data", "value-resident", bytes([12]) + bytes(val))
+put("fuzz_data", "value-resident", bytes([2 * NL]) + bytes(val))
 
 # reparse buffers as attribute values (mode 2): a relative symlink, a
 # junction (F-REC-077, F-REC-087), a non-Microsoft tag with its GUID
@@ -115,10 +118,10 @@ def link(tag, subst, prnt, flags):
 
 
 put("fuzz_data", "reparse-symlink",
-    bytes([12]) + link(0xA000000C, "..\\deep\\a.txt", "..\\deep\\a.txt", 1))
+    bytes([2 * NL]) + link(0xA000000C, "..\\deep\\a.txt", "..\\deep\\a.txt", 1))
 put("fuzz_data", "reparse-junction",
-    bytes([12]) + link(0xA0000003, "\\??\\D:\\dir", "D:\\dir", None))
-put("fuzz_data", "reparse-guid", bytes([12]) +
+    bytes([2 * NL]) + link(0xA0000003, "\\??\\D:\\dir", "D:\\dir", None))
+put("fuzz_data", "reparse-guid", bytes([2 * NL]) +
     struct.pack("<IHH", 0x1234, 4, 0) + bytes(range(16)) + b"data")
 
 # fuzz_dev: offset, length, bytes
@@ -188,6 +191,25 @@ put("fuzz_part", "mbr", bytes(mbr))
 bare = bytearray(4096)
 vbr(bare, 0, 4)
 put("fuzz_part", "bare", bytes(bare))
+# fuzz_compress (spec 013): selector (bit 0 layout, bit 1 format, bits 2-3
+# target), variant (fuzz_compress.c: 0 sound, then the builder's defects
+# and the refused forms, 23 in all), u16 offset, bytes; a patch past the
+# image's end leaves it whole, so these seeds read the volume as built
+NVAR = 23
+for sel in range(16):
+    t = sel >> 2 & 3
+    if t < 3:
+        put("fuzz_compress", "t%d-%d" % (t, sel & 3),
+            bytes([sel, 0]) + struct.pack("<H", 0xFFFF) +
+            bytes(range(1, 9)) * 512)
+for var in range(1, NVAR):
+    put("fuzz_compress", "var%02d" % var,
+        bytes([2 * (var % 2), var]) + struct.pack("<H", 0xFFFF) + bytes(8))
+# a literal-only LZ4 block and a ZSTD frame of one raw block (8 bytes)
+put("fuzz_compress", "codec-lz4", bytes([12, 0]) + struct.pack("<H", 2) +
+    bytes([0x80]) + b"refs-lz4")
+put("fuzz_compress", "codec-zstd", bytes([14, 0]) + struct.pack("<H", 2) +
+    bytes([0x28, 0xB5, 0x2F, 0xFD, 0x20, 8, 0x41, 0, 0]) + b"refs-zst")
 PY
 find "$out" -type f | wc -l
 du -sh "$out" | cut -f1

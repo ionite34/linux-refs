@@ -6,7 +6,7 @@
  * Usage: rb-write LAYOUT MODE FILE [PREFIX]
  *   LAYOUT  0 to 5: 3.4, 3.7, 3.14 with 4 KiB, then the same with 64 KiB
  *   MODE    ok | bad-objtree | pair-differ | bad-objtab | bad-supb | ns |
- *           ns-badrec
+ *           ns-badrec | cz-lz4 | cz-zstd
  *           (ns: a namespace volume with the upcase table and the
  *           directories of the builder; 4 KiB layouts get 256 clusters)
  *   PREFIX  bytes of zeros before the volume (to test --offset)
@@ -65,6 +65,8 @@ static void older_backup(u8 *vol, bool pending)
 int main(int argc, char **argv)
 {
 	struct rb_vol_opts o = { .nobj = 3, .per_leaf = 8 };
+	struct rb_cz z = { REFS_CZ_FORMAT_LZ4, 0x3FFULL | 0xFFFFFFF000ULL, 2, 2,
+			   RB_CZ_OK, RB_CZ_SUM_CRC32C };
 	struct refs_bparams nsbp;
 	const struct refs_bparams *bp;
 	unsigned long layout, prefix = 0;
@@ -85,6 +87,16 @@ int main(int argc, char **argv)
 	cs = bp->cluster_size;
 	if (!strcmp(mode, "pair-differ"))
 		o.nobj2 = 2;
+	/* cz-lz4, cz-zstd: container 4 compressed (spec 013 T004) */
+	if (!strcmp(mode, "cz-lz4") || !strcmp(mode, "cz-zstd")) {
+		nsbp = *bp;
+		nsbp.clusters = RB_BIG_CLUSTERS;
+		bp = &nsbp;
+		cs = bp->cluster_size;
+		if (!strcmp(mode, "cz-zstd"))
+			z.format = REFS_CZ_FORMAT_ZSTD;
+		o.cz = &z;
+	}
 	if (!strcmp(mode, "ns") || !strcmp(mode, "ns-badrec")) {
 		nsbp = *bp;
 		if (nsbp.cluster_size == 4096)
@@ -123,7 +135,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(mode, "vbr-upgraded") || !strcmp(mode, "vbr-older"))
 		older_backup(vol, !strcmp(mode, "vbr-upgraded"));
 	else if (strcmp(mode, "ok") && strcmp(mode, "pair-differ") &&
-		 strcmp(mode, "ns") && strcmp(mode, "ns-badrec"))
+		 strcmp(mode, "ns") && strcmp(mode, "ns-badrec") && !o.cz)
 		goto usage;
 
 	fd = open(argv[3], O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -139,6 +151,7 @@ int main(int argc, char **argv)
 usage:
 	fprintf(stderr, "usage: rb-write LAYOUT MODE FILE [PREFIX]\n"
 		"MODE: ok, bad-objtree, pair-differ, bad-objtab, bad-supb, ns, ns-badrec,\n"
+		"      cz-lz4, cz-zstd (container 4 compressed into container 5),\n"
 		"      vbr-upgraded, vbr-older (backup VBR of an older version,\n"
 		"      with or without flag 0x80),\n"
 		"      rec0 to rec4 (a seed record value for fuzz_data)\n");

@@ -65,10 +65,11 @@ dirty=$(git status --porcelain --untracked-files=no | wc -l)
 refs_workvol_check release-gate
 G=/mnt/vm/linux-refs-gate/$commit
 K=/mnt/vm/linux-refs-kernels/build
+C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
 mkdir -p "$G"
 SEGMENTS=4
 HARNESSES=("fuzz_btree fuzz_ckpt fuzz_data" "fuzz_dev fuzz_ns fuzz_open"
-	   "fuzz_page fuzz_part" "fuzz_supb fuzz_vbr")
+	   "fuzz_page fuzz_part fuzz_compress" "fuzz_supb fuzz_vbr")
 
 report='' fail=0
 step() {	# step NAME COMMAND...: runs, logs, one report line
@@ -123,12 +124,50 @@ fuzz_off() {
 	return $bad
 }
 
+# spec 012 T009: the benchmark against the newest stored baseline (the
+# previous release's), with one rerun before a regression counts; skipped
+# (logged) until a baseline and the volume pairs exist
+perf() {
+	local base bz=$K/6.18.64-perf/arch/x86/boot/bzImage pairs=() p
+	base=$(find tests/perf/baseline -name '*.json' 2>/dev/null | sort -V | tail -1)
+	while read -r p; do
+		[[ -z $p || $p == \#* ]] && continue
+		# a ReFS volume, optionally with :its NTFS twin
+		if [[ $p == *:* ]]; then
+			pairs+=("$C/${p%%:*}:$C/${p#*:}")
+		else
+			pairs+=("$C/$p")
+		fi
+	done <tests/perf/pairs.txt
+	if [[ -z $base || ${#pairs[@]} -eq 0 ]]; then
+		echo "perf: no baseline or no volumes yet: skipped"
+		return 0
+	fi
+	# stored numbers compare only on the same machine and VM setup
+	if [[ -f ${base%.json}.machine ]] &&
+	   ! diff -q <(grep -E '^(cpu|vm):' "${base%.json}.machine") \
+		     <(tests/perf/machine.sh "$bz" | grep -E '^(cpu|vm):') >/dev/null; then
+		echo "perf: $base was measured on another machine or setup: skipped"
+		echo "perf: measure the previous release here first (tests/perf/save-baseline.sh)"
+		return 0
+	fi
+	for p in 1 2; do
+		rm -rf "$G/perf$p"
+		tests/perf/bench.sh "$bz" "$G/perf$p" "${pairs[@]}" || return 1
+		python3 -I tests/perf/compare.py --baseline "$base" \
+			--out "$G/perf$p/summary.json" "$G/perf$p/records.jsonl" &&
+			return 0
+		echo "perf: worse than $base; run $p of 2"
+	done
+	return 1
+}
+
 lab() {		# lab KERNEL [BATCH...] with the environment given
 	tests/kernel/lab-pass.sh "$K/$1/arch/x86/boot/bzImage" "${@:2}"
 }
 
 checks() {
-	local b="a b g c d e f" upid kpid
+	local b="a b g c d e f h" upid kpid
 	((quick)) && b="a"
 	begin checks
 	# the userspace checks on the E-cores (ucpus), side by side with the
@@ -170,6 +209,8 @@ checks() {
 			done
 			wait
 		}
+		# alone after the lab passes, on the P-cores (spec 012 T009)
+		step "perf" perf
 	) &
 	kpid=$!
 	wait "$upid"
@@ -182,7 +223,7 @@ checks() {
 # one after the other (they share its source tree)
 kernels() {
 	local v
-	for v in "6.18 builtin" "6.18.64 builtin module kasan fuzz" \
+	for v in "6.18 builtin" "6.18.64 builtin module kasan fuzz perf" \
 		 "7.0.14 builtin module" "7.3.5 builtin module"; do
 		(
 			# shellcheck disable=SC2086 # v is words

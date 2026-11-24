@@ -1,6 +1,6 @@
-# What linux-refs 1.0 supports
+# What linux-refs 1.1 supports
 
-This is the exact list of what release 1.0.0 reads, what it refuses and
+This is the exact list of what release 1.1.0 reads, what it refuses and
 what it does not do. "Tested" means: on volumes made by Windows, every
 file compared byte for byte with what Windows recorded
 ([TESTING.md](TESTING.md)).
@@ -13,10 +13,10 @@ data it is not sure of.
 
 ## ReFS versions
 
-| ReFS version | Written by | 1.0.0 | Tested on |
+| ReFS version | Written by | 1.1.0 | Tested on |
 |---|---|---|---|
 | 1.1, 1.2 | Windows Server 2012, 2012 R2 | **No**, volume refused | |
-| 3.1 | Windows Server 2016 | **No**, volume refused | |
+| 3.1 | Windows Server 2016 | **Yes** (new in 1.1) | 4 KiB and 64 KiB clusters, base and feature volumes, and volumes captured before an upgrade, on 512- and 4096-byte sectors |
 | 3.1 upgraded by newer Windows | a Server 2016 volume attached to Server 2019, 2022, 2025 or Windows 10 22H2 (raised to 3.4, 3.7 or 3.14) | **Yes** | volumes captured before, during and after each upgrade |
 | 3.2, 3.3 | Windows 10 1703, 1709 | **No**, volume refused (`force_version` lets you try, logged) | no volume of these versions could be made |
 | 3.4 | Windows Server 2019 | **Yes** | 4 KiB and 64 KiB clusters, base and feature volumes |
@@ -31,21 +31,21 @@ Insider (preview) builds of Windows are not followed.
 
 ## Volume layout
 
-| Item | 1.0.0 |
+| Item | 1.1.0 |
 |---|---|
 | Cluster size 4 KiB | Yes |
 | Cluster size 64 KiB | Yes |
 | Other cluster sizes | No, volume refused |
 | 512-byte sectors | Yes, every supported version |
-| 4096-byte sectors | Yes on 3.14 with 4 KiB clusters; refused otherwise |
+| 4096-byte sectors | Yes on 3.14 with 4 KiB clusters and on 3.1 with 4 KiB and 64 KiB clusters; refused otherwise |
 | Volume size | any; the largest tested is 10 GiB |
 | Containers with one range | Yes |
 | Containers with more than one range | No, refused per file |
-| Compressed or compacted containers | No, refused per file |
+| Compressed and compacted containers (ReFS compression, LZ4 and ZSTD) | Yes on 3.8 to 3.14, 4 KiB and 64 KiB clusters, unit checksums CRC-32C, CRC-64 or none (below 3.13), one or two compacted ranges, several compressed containers per volume. Refused per file: three or four ranges (until tested), format 3 (LZ4 with Intel QAT hardware; cannot be made for testing) |
 
 ## Volume state
 
-| State | 1.0.0 |
+| State | 1.1.0 |
 |---|---|
 | Shut down cleanly | Yes |
 | Not shut down cleanly | Yes, read as of the last checkpoint: changes of about the last 30 seconds before the crash are not visible |
@@ -57,7 +57,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Disks and images
 
-| Item | 1.0.0 |
+| Item | 1.1.0 |
 |---|---|
 | A partition or whole disk (block device) | Yes |
 | Raw disk images | Yes |
@@ -89,14 +89,14 @@ Insider (preview) builds of Windows are not followed.
 | Stream snapshots | read (`refs-cat --snapshot`) | not shown | not shown |
 | Windows attributes (read-only, hidden, system, ...) | letters in `refs-ls -l` | `system.dos_attrib`, `system.ntfs_attrib`, `system.ntfs_attrib_be` | the same |
 | EFS-encrypted files | refused per file | refused per file | refused per file |
-| Compressed files | refused per file | refused per file | refused per file |
+| Compressed files (LZ4, ZSTD) | Yes (liblz4, libzstd; each optional) | Yes (the same) | Yes (the kernel's decompressors) |
 | Extended attributes (ReFS 3.8 and later) | No | No | No |
 | Owners, ACLs, security descriptors | No | No; owner and modes from `uid=`, `gid=`, `umask=`, `fmask=`, `dmask=` | the same |
 | File names Linux cannot show (`/` or NUL in the name; Windows does not create them, so only on damaged or crafted volumes) | not tested | hidden, logged | hidden, logged |
 
 ## Access
 
-| Item | 1.0.0 |
+| Item | 1.1.0 |
 |---|---|
 | Reading | Yes |
 | Writing, deleting, renaming, changing anything | No: every mount is read-only, every change fails with `EROFS` |
@@ -105,7 +105,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Platforms
 
-| Item | 1.0.0 |
+| Item | 1.1.0 |
 |---|---|
 | Kernel driver | Linux 6.18 and later; tested on 6.18.64, 7.0.14 and 7.3.5 (built in and as a module, and under KASAN and UBSAN), built and partly tested on 6.18.0 |
 | FUSE driver | libfuse 3.10 or later; tested with 3.10.5 and 3.18.3 |

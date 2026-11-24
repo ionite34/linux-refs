@@ -11,6 +11,7 @@
 
 #include <kunit/test.h>
 
+#include "refs_pcache.h"
 #include "refs_user.h"
 #include "refs_btree.h"
 #include "refs_crc.h"
@@ -124,6 +125,8 @@ static void btree_allocation_failure(struct kunit *test)
 	pc.dev = dev;
 	pc.v = &v;
 	pc.volsig = RB_VOLSIG;
+	pc.cops = NULL;
+	pc.cache = NULL;
 	t.pc = &pc;
 	t.cmap = NULL;
 	t.root = &root;
@@ -277,6 +280,91 @@ static void log_hook(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, strcmp(logged, "invented 42"), 0);
 }
 
+/* A page of @fill for put(): the cache takes it over */
+static void *up_page(u8 fill)
+{
+	u8 *p = malloc(4096);
+
+	if (p)
+		memset(p, fill, 4096);
+	return p;
+}
+
+/*
+ * The userspace verified-page cache (spec 012 T006, T008): match, LRU,
+ * bound, pages by reference (a held page survives leaving the cache)
+ */
+static void pcache_lru(struct kunit *test)
+{
+	const struct refs_pcache_ops *ops = &refs_user_pcache_ops;
+	struct refs_pcache_key k[4];
+	void *c = ops->create(3 * 4096), *ref, *ref0, *buf;
+	const u8 *p, *held;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	memset(k, 0, sizeof(k));
+	for (i = 0; i < 4; i++) {
+		k[i].lcn[0] = 100 + i;
+		k[i].digest = 0xABC0 + i;
+		k[i].table_id = 0x600;
+		k[i].size = 4096;
+		k[i].csum_type = 2;
+	}
+	for (i = 0; i < 3; i++) {
+		buf = up_page(i + 1);
+		KUNIT_ASSERT_EQ(test, ops->put(c, &k[i], buf, &ref), 0);
+		ops->release(c, ref);
+	}
+	/* a second page under the same key is not taken: the caller's */
+	buf = up_page(9);
+	KUNIT_EXPECT_NE(test, ops->put(c, &k[0], buf, &ref), 0);
+	free(buf);
+	p = ops->get(c, &k[0], &ref);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p[0], 1);
+	ops->release(c, ref);
+	/* any field differing is a miss */
+	k[1].digest ^= 1;
+	KUNIT_EXPECT_NULL(test, ops->get(c, &k[1], &ref));
+	k[1].digest ^= 1;
+	k[1].table_id++;
+	KUNIT_EXPECT_NULL(test, ops->get(c, &k[1], &ref));
+	k[1].table_id--;
+	k[1].lcn[1] = 7;
+	KUNIT_EXPECT_NULL(test, ops->get(c, &k[1], &ref));
+	k[1].lcn[1] = 0;
+	/* hold k[0]; a fourth page evicts the least recently used, k[1] */
+	held = ops->get(c, &k[0], &ref0);
+	KUNIT_ASSERT_NOT_NULL(test, held);
+	buf = up_page(4);
+	KUNIT_ASSERT_EQ(test, ops->put(c, &k[3], buf, &ref), 0);
+	ops->release(c, ref);
+	KUNIT_EXPECT_NULL(test, ops->get(c, &k[1], &ref));
+	p = ops->get(c, &k[2], &ref);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p[0], 3);
+	ops->release(c, ref);
+	/* two more pages push the held k[0] out; it stays valid */
+	for (i = 1; i < 3; i++) {
+		k[i].digest += 0x100;
+		buf = up_page(5);
+		KUNIT_ASSERT_EQ(test, ops->put(c, &k[i], buf, &ref), 0);
+		ops->release(c, ref);
+	}
+	KUNIT_EXPECT_NULL(test, ops->get(c, &k[0], &ref));
+	KUNIT_EXPECT_EQ(test, held[4095], 1);
+	ops->release(c, ref0);
+	ops->destroy(c);
+	/* a page larger than the whole cache is not taken */
+	c = ops->create(4095);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	buf = up_page(1);
+	KUNIT_EXPECT_NE(test, ops->put(c, &k[0], buf, &ref), 0);
+	free(buf);
+	ops->destroy(c);
+}
+
 static struct kunit_case refs_user_test_cases[] = {
 	KUNIT_CASE(filedev_reads),
 	KUNIT_CASE(filedev_open_errors),
@@ -286,6 +374,7 @@ static struct kunit_case refs_user_test_cases[] = {
 	KUNIT_CASE(log_hook),
 	KUNIT_CASE(crc64_sliced),
 	KUNIT_CASE(sha256_vectors),
+	KUNIT_CASE(pcache_lru),
 	{}
 };
 

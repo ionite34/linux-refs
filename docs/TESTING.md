@@ -283,3 +283,87 @@ Flaws found while preparing the release, and what was done about them:
   remount; it is not reachable from a disk. Fixed: a remount's options
   are checked and kept unchanged. The test VM's mount checks remount with
   options and with a bad one (refused), with no kernel report.
+
+## 11. New in 1.1
+
+What release 1.1 added to the tests, and its release gate (passed on
+commit 85f4c8e, 2026-11-23, without exceptions):
+
+- **The release gate.** `checks` (25 of 25: quality, unit and image tests,
+  the facts check, every test kernel built, the lab passes on 6.18,
+  6.18.64, 7.0.14 and 7.3.5 built in and as modules and under KASAN, and
+  the benchmark against release 1.0.0's numbers: nothing slower) and the
+  four fuzzing segments, with a budget the owner set for 1.1: 15 minutes
+  per harness (1.0: 33) and 20,000 mutated volumes per kernel campaign
+  (1.0: 40,000). The eleven userspace harnesses ran 4.26 billion inputs;
+  the kernel campaigns tried 21,849 volumes each (1,849 corpus volumes and
+  20,000 mutated ones), 10,777 of them mounted and read in full on the
+  KASAN kernel and 12,468 on the fuzz kernel. No finding.
+- **A finding before the gate.** A fuzzing round on the evening before
+  found an out-of-bounds read in the B+ tree code (a page claiming to be
+  an inner node without rows; release 1.0.0 has it too); fixed, with a
+  unit test and a regression input, before the gate's commit (release
+  notes, "Fixed in 1.1.0").
+
+- **ReFS 3.1.** The four Server 2016 volumes (4 KiB and 64 KiB clusters,
+  base and features), the volumes captured before their upgrade, and 3.1
+  on 4096-byte sectors (4 KiB and 64 KiB clusters) read every file equal
+  to the manifest through the tools and `refs-fuse` (`make itest`); the
+  test builder has two 3.1 layouts, also in the fault-injected kernel
+  batch.
+- **Compressed data.** Eight compressed lab volumes made by Windows
+  (Server 2025, Windows 11 and volumes capped at 3.12 and 3.13; LZ4 and
+  ZSTD; one, two and three compressed containers per volume; a container
+  in two ranges) read every file equal to the manifest through `refs-cat`,
+  `refs-extract` and `refs-fuse`. The test builder makes compressed
+  volumes without a compressor (raw units, hand-made LZ4 blocks and ZSTD
+  frames) with 18 kinds of damage, each refused as it must be; forms not
+  verified on real volumes when they were written (three or four ranges,
+  3.8 to 3.11, format 3, CRC-64 unit checksums) are read on builder
+  volumes with their switches on and refused with them off; 3.8 to 3.13
+  and CRC-64 units were then verified on Windows volumes and are read by
+  default (every minor version from 3.8 to 3.13 has its own lab volume). Builds without liblz4 or without libzstd
+  refuse exactly the files of that format. An eleventh fuzz harness,
+  `fuzz_compress`, mutates the compression structures and the compressed
+  data of builder volumes and drives the codecs directly; its corpus
+  reaches every refusal of the compression code that a damaged volume can
+  reach. Through the kernel driver (6.18.64 built in, as a module and
+  under KASAN) every compressed lab volume reads equal to its manifest,
+  and a campaign trial mounted and read 175 of 192 mutated compressed
+  volumes on the KASAN and fuzz kernels without a finding.
+- **A correction to the kernel campaign's tool.** `fuzz/mutate.py`, which
+  makes the mutated copies, lost data when it copied a base image with
+  many data extents (it read through a buffered reader while moving the
+  same file descriptor with `SEEK_DATA`): those copies missed metadata
+  pages, so they were refused at mount and tested only the open checks.
+  Found when no mutated compressed volume mounted; fixed (positional
+  reads, a copy is byte-identical to its base). Release 1.0's campaign
+  used mostly builder volumes (one extent each), and its counts of
+  mounted volumes stand; a lab image among its bases could have lost
+  pages the same way, which only means fewer of those were read in full.
+- **Extended attributes.** `make itest` reads the EA lab volumes (3.10
+  and 3.14, Server 2025 and Windows 11) against their manifests; a folder
+  holding a subdirectory with EAs lists (the 1.0.0 bug above).
+- **The verified-page caches.** All unit suites pass with and without the
+  userspace cache; the cache keeps a page only under its exact locations
+  and expected checksum (a test reads two references to one location with
+  different checksums); `refs-fuse` passes its tests with the cache on and
+  off; the kernel cache has its own KUnit suite.
+- **The benchmark** (`tests/perf/`): a test VM (4 CPUs, 2 GiB) times the
+  kernel driver on seven lab volumes (3.4, 3.7 and 3.14 with 4 KiB and
+  64 KiB clusters, and a 10 GiB 3.14 volume): mount, a tree walk, listing
+  the largest directory, reading every file, 4 KiB random reads and a stat
+  of every file, cold (caches dropped) and warm, three runs each. Release
+  1.0.0 and 1.1.0 were measured on the same machine one after the other
+  (the numbers are in the release notes); each release's numbers are
+  stored once (`tests/perf/baseline/`, with the machine they were
+  measured on) and the release gate compares the next release with them:
+  a metric more than 10 % and more than 5 ms slower fails it. Releases
+  are compared with each other, not with the kernel's NTFS driver: NTFS
+  keeps no checksums on its metadata, ReFS does, and every one of them is
+  still checked.
+- **Two corrections to the test tools found on the way.** The test VM's
+  watchdog (no progress for 30 s means a hang) did not count the
+  benchmark's own work, so a long benchmark step looked like a hang; it
+  counts every entry, read and stat now. And `make itest` now includes the
+  volumes with extended attributes.

@@ -35,14 +35,18 @@
 #define REFS_CSUM_TYPE_DEFAULT		2	/* F-FEAT-031: by cluster size */
 #define REFS_VBR_SERIAL_OFF		0x38	/* F-VBR-015, u64 */
 #define REFS_VBR_CONT_SIZE_OFF		0x40	/* F-VBR-016, u64, bytes */
+/* the container size of 3.1, whose field is 0 (F-V31-004) */
+#define REFS_CONT_SIZE_31		0x4000000ULL
 #define REFS_VBR_FLAG_OLD_OK		0x04	/* F-VBR-021 */
 #define REFS_VBR_SECTOR_SIZE		512	/* F-VBR-008, the verified value */
 #define REFS_VBR_SPC_4K			8	/* F-VBR-009 */
 #define REFS_VBR_SPC_64K		128	/* F-VBR-009 */
 #define REFS_VBR_SECTOR_4KN		4096	/* F-VBR-008: 3.14 only */
 #define REFS_VBR_SPC_4KN		1	/* F-VBR-009: 4 KiB clusters */
+#define REFS_VBR_SPC_4KN_64K		16	/* F-VBR-009: 64 KiB, 3.1 only */
 #define REFS_MINOR_4KN			14	/* F-VBR-008 (EXP-022) */
 #define REFS_MAJOR			3	/* F-VBR-010 */
+#define REFS_MINOR_31			1	/* F-V31-003, spec 011 FR-001 */
 #define REFS_MINOR_MIN			4	/* F-VBR-011, spec 003 FR-012 */
 #define REFS_MINOR_MAX			14	/* F-VBR-011, spec 003 FR-012 */
 
@@ -109,6 +113,7 @@
 /* Schema IDs of the tables this core interprets (F-BTREE-020) */
 #define REFS_SCHEMA_OBJECT		0xE030	/* F-CKPT-029, F-CKPT-034 */
 #define REFS_SCHEMA_CONTAINER		0xE0C0	/* F-CKPT-036, F-CKPT-037 */
+#define REFS_SCHEMA_CZINDEX		0xE100	/* F-CKPT-039 */
 
 /* Page reference (docs/format/checksums.md) */
 #define REFS_REF_LCNS			4	/* F-CSUM-002 */
@@ -191,6 +196,40 @@
 #define REFS_CONT_RANGE_COUNT_OFF	0x4C	/* F-CONT-008, u32 */
 #define REFS_CONT_FIXED_SIZE		0x50	/* F-CONT-010 */
 #define REFS_CONT_RANGE_SIZE		16	/* F-CONT-009 */
+#define REFS_CONT_MAX_RANGES		4	/* F-CONT-013, compacted rows */
+/* Compressed container row (F-FEAT-034) */
+#define REFS_CONT_CZ_FORMAT_OFF		0x30	/* u16 */
+#define REFS_CONT_CZ_UNIT_OFF		0x34	/* u32, bytes */
+#define REFS_CONT_CZ_UPH_OFF		0x3A	/* u16, units per header */
+#define REFS_CONT_CZ_CSUM_OFF		0x44	/* u16, unit checksum type */
+#define REFS_CZ_FORMAT_LZ4		1
+#define REFS_CZ_FORMAT_ZSTD		2
+#define REFS_CZ_FORMAT_LZ4_HW		3	/* LZ4 with QAT (D) */
+#define REFS_CZ_CSUM_NONE		0	/* below 3.13 (F-FEAT-052) */
+#define REFS_CZ_CSUM_CRC32C		1	/* F-FEAT-036 */
+#define REFS_CZ_CSUM_CRC64		2	/* F-FEAT-053 (D-high) */
+/* Global root 10 rows (F-FEAT-035): key u64 container, u32 index, u32 type */
+#define REFS_CZ_KEY_LEN			16
+#define REFS_CZ_KEY_INDEX_OFF		0x08
+#define REFS_CZ_KEY_TYPE_OFF		0x0C
+#define REFS_CZ_ROW_BITMAP		3	/* initial allocation bitmap */
+#define REFS_CZ_ROW_HEADER		7	/* compression header */
+#define REFS_CZ_BM_ONE_OFF		0x10	/* u8, 1 */
+#define REFS_CZ_BM_FIRST_OFF		0x18	/* u64, first virtual LCN */
+#define REFS_CZ_BM_BITS_OFF		0x20	/* u64, bits */
+#define REFS_CZ_BM_DATA_OFF_OFF		0x28	/* u8, offset of the bitmap */
+#define REFS_CZ_BM_DATA_OFF		0x30
+#define REFS_CZ_HDR_USTART_OFF		0x10	/* u64 */
+#define REFS_CZ_HDR_ULEN_OFF		0x18	/* u64 */
+#define REFS_CZ_HDR_SSTART_OFF		0x20	/* u64 */
+#define REFS_CZ_HDR_SLEN_OFF		0x28	/* u64 */
+#define REFS_CZ_HDR_FLAGS_OFF		0x30	/* u32 */
+#define REFS_CZ_HDR_UNITS_OFF		0x34	/* u32 */
+#define REFS_CZ_HDR_SIZE_OFF		0x38	/* u32, 0x40 */
+#define REFS_CZ_HDR_CSUM_OFF		0x3C	/* u16 */
+#define REFS_CZ_HDR_SIZE		0x40
+#define REFS_CZ_HDR_F_SHORT		0x1	/* last unit short, raw */
+#define REFS_CZ_HDR_F_CSUMS		0x2	/* unit checksums present */
 
 /* Object table row (docs/format/objects.md) */
 #define REFS_OBJ_KEY_LEN		16	/* F-OBJ-002 */
@@ -250,5 +289,11 @@
 #define REFS_ATTR_NORMAL		0x80
 #define REFS_ATTR_ENCRYPTED		0x4000		/* EFS (F-FEAT-039) */
 #define REFS_ATTR_REF_DIRECTORY		0x10000000	/* in references */
+/*
+ * The stored bits Windows reports (F-NS-039): never 0x40000 (has EAs),
+ * 0x10000000 (the directory form), 0x8, 0x40, 0x10000, 0x200000, 0x800000
+ * and above
+ */
+#define REFS_ATTR_SHOWN_MASK		0x5AFFB7
 
 #endif /* REFS_FORMAT_H */

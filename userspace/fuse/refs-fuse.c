@@ -76,6 +76,8 @@ struct options {
 	int have_fmask, have_dmask;
 	int force_version;
 	int nocsum;
+	unsigned int cache_mb;
+	int have_cache_mb;
 	char *streams;
 	char *streamdir;
 	char *driveletter;
@@ -1378,6 +1380,8 @@ static const struct fuse_opt opt_spec[] = {
 	OPT("dmask=", have_dmask),
 	OPT("force_version", force_version),
 	OPT("nocsum", nocsum),
+	OPT("cache_mb=%u", cache_mb),
+	OPT("cache_mb=", have_cache_mb),
 	OPT("streams=%s", streams),
 	OPT("streamdir=%s", streamdir),
 	OPT("driveletter=%s", driveletter),
@@ -1410,6 +1414,9 @@ static const char help[] =
 	"                       .refs-streams and user.* xattrs), xattr, none\n"
 	"  -o streamdir=NAME    the stream folder's name\n"
 	"  -o nocsum            do not verify data checksums (recovery; logged)\n"
+	"  -o cache_mb=N        cache of verified metadata pages, in MiB\n"
+	"                       (default 64; 0 turns it off)\n"
+
 	"  -f                   stay in the foreground\n"
 	"  -d                   FUSE debug output (implies -f)\n"
 	"  -s                   single-threaded\n\n"
@@ -1487,9 +1494,18 @@ static int open_volume(void)
 				     .nocsum = fs.o.nocsum };
 	static u8 stored[2 * REFS_NS_NAME_MAX];
 	struct refs_entry root;
+
 	struct node *n;
 	char *end;
 	int ret;
+	/* the verified-page cache (spec 012 T006): 64 MiB unless given */
+	if (fs.o.have_cache_mb) {
+		if (fs.o.cache_mb > 65536) {
+			fprintf(stderr, "refs-fuse: cache_mb: at most 65536\n");
+			return -EINVAL;
+		}
+		refs_user_set_pcache((u64)fs.o.cache_mb << 20);
+	}
 
 	if (fs.o.offset) {
 		tool.offset = strtoull(fs.o.offset, &end, 0);
