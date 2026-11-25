@@ -56,7 +56,8 @@ fuse_umount() {
 fuse_check() {
 	local img=$1 man=$2 name=$3 tag=$4 m="$tmp/fuse-$3" log="$tmp/fuse-$3.log"
 	[[ -n "$FUSE_SKIP" ]] && return 0
-	if ! fuse_mount "$img" "$m" "$log" -o driveletter=D; then
+	# FUSE_OPTS: more mount options (spec 017: pfx=, pfx_pass_file=)
+	if ! fuse_mount "$img" "$m" "$log" -o "driveletter=D${FUSE_OPTS:+,$FUSE_OPTS}"; then
 		echo "$tag: FAIL refs-fuse mount of $name:"
 		sed 's/^/    /' "$log" | head -6
 		fuse_umount "$m" "$log"
@@ -64,6 +65,7 @@ fuse_check() {
 	fi
 	# the mount shows stream snapshots (spec 014): checked as such
 	python3 -I tests/lab/extract-check.py --driveletter D --snapshots \
+		--sockets shown \
 		"$man" "$m" >"$tmp/fc" 2>&1
 	local ok=$?
 	# spec 009: the stream folder and the xattrs

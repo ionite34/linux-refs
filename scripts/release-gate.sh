@@ -69,7 +69,7 @@ C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
 mkdir -p "$G"
 SEGMENTS=4
 HARNESSES=("fuzz_btree fuzz_ckpt fuzz_data" "fuzz_dev fuzz_ns fuzz_open"
-	   "fuzz_page fuzz_part fuzz_compress" "fuzz_supb fuzz_vbr fuzz_ea")
+	   "fuzz_page fuzz_part fuzz_compress" "fuzz_supb fuzz_vbr fuzz_ea fuzz_efs")
 
 report='' fail=0
 step() {	# step NAME COMMAND...: runs, logs, one report line

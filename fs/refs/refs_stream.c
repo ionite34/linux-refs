@@ -18,6 +18,7 @@
 #include "refs_le.h"
 #include "refs_stream.h"
 #include "refs_util.h"
+#include "refs_efs.h"
 
 /* Stream table summary (offsets from the root's area at value +0x28) */
 #define SUM_AREA		0x28	/* F-BTREE-025 */
@@ -36,6 +37,7 @@
 #define SUM37_FLAGS		0x28
 #define SUM_FLAG_ONE		0x1		/* always set (F-REC-057) */
 #define SUM_FLAG_SPARSE		0x80000000	/* F-REC-057 */
+#define SUM_FLAG_EFS		0x40000000	/* F-FEAT-039 */
 
 /* Stream-set elements (F-REC-056, F-FEAT-012, F-FEAT-013) */
 #define ELEM_NONE		8	/* "no parent" / header row key */
@@ -54,6 +56,8 @@
 #define EXT_F_TOMB		0x08	/* tombstone, F-FEAT-061 */
 #define EXT_F_NODATA		(EXT_F_HOLE | EXT_F_TOMB)
 #define EXT_F_CSUM		0x180	/* F-FEAT-003 */
+#define EXT_EFS_DATA		0x850	/* data of an EFS file (F-FEAT-039) */
+#define EFS_CHUNK		65536	/* bytes decrypted at a time */
 #define UNIT_4K			4096	/* F-FEAT-006 */
 #define UNIT_64K		16384	/* F-FEAT-007 */
 
@@ -103,6 +107,9 @@ struct refs_stream {
 	u8 *dbuf;		/* digests of the extent being read */
 	u8 *ubuf;		/* one checksum unit */
 	bool v1x;		/* ReFS 1.x: @cs is the 16 KiB block (spec 016) */
+	const struct refs_efs_ops *efs;	/* opened for decryption (spec 017) */
+	void *efs_key;		/* the file key from @efs->open */
+	u8 *ebuf;		/* EFS_CHUNK bytes of whole units */
 };
 
 static int st_bad(const struct refs_stream *s, const char *what)
@@ -327,6 +334,12 @@ static int read_summary(struct refs_stream *s, const struct refs_layer *l,
 	/* bit 0x1 is part of both forms (F-REC-080); others are unknown */
 	if (!(*flags & SUM_FLAG_ONE))
 		return st_bad(s, "summary flags without bit 0x1");
+	/* an encrypted file's table has 0x40000000 (F-FEAT-039) */
+	if (s->efs) {
+		if (!(*flags & SUM_FLAG_EFS) || s->simple)
+			return st_unsup(s, "summary of an encrypted file");
+		*flags &= ~SUM_FLAG_EFS;
+	}
 	if (*flags & ~(SUM_FLAG_ONE | SUM_FLAG_SPARSE))
 		return st_unsup(s, "summary flags");
 	return 0;
@@ -410,6 +423,12 @@ static int check_ext(void *ctx, const struct refs_row *row)
 	if (!(row->flags & REFS_ROW_FLAG_COMPACT))
 		return st_bad(s, "extent row not in the compact form");
 	get_ext(row, &e);
+	/* an encrypted file: every row 0x850, nothing else (F-FEAT-039) */
+	if (s->efs) {
+		if (e.flags != EXT_EFS_DATA)
+			return st_unsup(s, "extent flags of an encrypted file");
+		e.flags = 0x50;
+	}
 	switch (e.flags) {
 	case 0x40:		/* unwritten (F-REC-085) */
 	case 0x50:		/* data */
@@ -552,6 +571,9 @@ static int open_data(struct refs_stream *s, const struct refs_recval *rv)
 			return st_bad(s, "resident and non-resident data");
 		if (rv->rec.schema != REFS_SCHEMA_FILE_314)
 			return st_unsup(s, "resident data in this record");
+		/* never resident (F-FEAT-040) */
+		if (s->efs)
+			return st_unsup(s, "resident data of an encrypted file");
 		return check_sizes(s, &rv->rec);
 	}
 	ret = check_set(s);
@@ -647,41 +669,66 @@ static int open_named(struct refs_stream *s, const struct refs_recval *rv,
 	return ret;
 }
 
-/* A 0x100 attribute named "$EFS" (F-FEAT-042) */
 static int find_efs(void *ctx, const struct refs_attr *a)
 {
-	static const u8 efs[8] = { '$', 0, 'E', 0, 'F', 0, 'S', 0 };
 	bool *found = ctx;
 
-	if (a->type != REFS_ATTR_LOGGED || a->name_len != 4 ||
-	    memcmp(a->name, efs, sizeof(efs)))
+	if (!refs_efs_is_attr(a))
 		return 0;
 	*found = true;
 	return REFS_ITER_STOP;
 }
 
+/* With a decryptor: the file key of an encrypted file (spec 017 T003) */
+static int efs_key(struct refs_stream *s, const struct refs_recval *rv)
+{
+	struct refs_efs efs;
+	int ret;
+
+	ret = refs_efs_read_rec(s->vol, rv, &efs);
+	if (ret == -ENOENT) {
+		refs_err_ratelimited("record in table 0x%llx: encrypted without $EFS",
+				     (unsigned long long)rv->holder);
+		return -EOPNOTSUPP;
+	}
+	if (ret)
+		return ret;
+	ret = s->vol->efs->open(s->vol->efs, &efs, &s->efs_key);
+	refs_efs_free(&efs);
+	if (ret == -EACCES)
+		refs_err_ratelimited("record in table 0x%llx: EFS-encrypted, the key does not match",
+				     (unsigned long long)rv->holder);
+	if (ret)
+		return ret;
+	s->efs = s->vol->efs;
+	s->ebuf = refs_alloc(EFS_CHUNK);
+	return s->ebuf ? 0 : -ENOMEM;
+}
+
 /*
- * EFS: the extents hold ciphertext and the keys are not on the volume;
- * the data is refused before any read, also when empty (F-FEAT-040,
- * F-FEAT-041): attribute 0x4000 or a "$EFS" attribute. The stream marks
- * (summary flag 0x40000000, extent flag 0x800) are refused as unknown
- * forms too.
+ * EFS: the extents hold ciphertext and the keys are not on the volume
+ * (F-FEAT-040, F-FEAT-041): attribute 0x4000 or a "$EFS" attribute. Without
+ * a decryptor (always in the kernel) the data is refused before any read,
+ * also when empty; the stream marks (summary flag 0x40000000, extent flag
+ * 0x800) are refused as unknown forms too. With one (spec 017), the data
+ * stream of an encrypted file is opened for decryption; its other streams
+ * stay refused.
  */
-static int efs_check(struct refs_volume *vol, const struct refs_recval *rv)
+static int efs_check(struct refs_stream *s, const struct refs_recval *rv,
+		     enum refs_stream_kind kind)
 {
 	bool found = rv->rec.attributes_raw & REFS_ATTR_ENCRYPTED;
 	int ret = 0;
 
 	if (!found)
-		ret = refs_attr_iter(vol, rv, find_efs, &found);
-	if (ret)
+		ret = refs_attr_iter(s->vol, rv, find_efs, &found);
+	if (ret || !found)
 		return ret;
-	if (found) {
-		refs_err_ratelimited("record in table 0x%llx: EFS-encrypted, its data cannot be read",
-				     (unsigned long long)rv->holder);
-		return -EOPNOTSUPP;
-	}
-	return 0;
+	if (s->vol->efs && kind == REFS_S_DATA)
+		return efs_key(s, rv);
+	refs_err_ratelimited("record in table 0x%llx: EFS-encrypted, its data cannot be read",
+			     (unsigned long long)rv->holder);
+	return -EOPNOTSUPP;
 }
 
 /**
@@ -711,14 +758,16 @@ int refs_stream_open_rec(struct refs_volume *vol,
 	*out = NULL;
 	if (kind == REFS_S_DATA && rv->rec.is_dir)
 		return -EISDIR;
-	ret = efs_check(vol, rv);
-	if (ret)
-		return ret;
 	s = refs_zalloc(sizeof(*s));
 	if (!s)
 		return -ENOMEM;
 	s->vol = vol;
 	s->holder = rv->holder;
+	ret = efs_check(s, rv, kind);
+	if (ret) {
+		refs_stream_close(s);
+		return ret;
+	}
 	s->cs = vol->vbr.cluster_size;
 	/*
 	 * 1.x: extents in 16 KiB blocks, one CRC-64 per block whatever the
@@ -799,6 +848,12 @@ void refs_stream_close(struct refs_stream *s)
 	refs_free(s->res);
 	refs_free(s->dbuf);
 	refs_free(s->ubuf);
+	if (s->efs && s->efs_key)
+		s->efs->close(s->efs, s->efs_key);
+	/* it held plaintext */
+	if (s->ebuf)
+		memzero_explicit(s->ebuf, EFS_CHUNK);
+	refs_free(s->ebuf);
 	refs_free(s);
 }
 
@@ -991,37 +1046,18 @@ static int read_verified(struct refs_stream *s, const struct run *r, u64 pos,
 	return 0;
 }
 
-/**
- * refs_stream_read() - read a byte range of a stream
- * @s: the stream
- * @off: first byte
- * @buf: destination
- * @len: bytes wanted
- * @done: bytes stored in @buf (less than @len only at the end of the
- *	stream)
- *
- * Holes and unwritten extents read as zeros, nothing past the size is
- * returned (FR-023). On an error @done tells how many bytes before the
- * failing range are valid.
- *
- * Return: 0 or a negative errno.
+/*
+ * Bytes [@pos, @end) of a non-resident stream into @out. An encrypted
+ * file's data runs are decrypted in place: the caller keeps @pos and @end
+ * on unit boundaries, and runs start and end on cluster boundaries, so
+ * each piece is whole units (F-FEAT-045); holes stay zeros, never
+ * decrypted (F-FEAT-046).
  */
-int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
-		     u32 *done)
+static int read_range(struct refs_stream *s, u64 pos, u64 end, u8 *out,
+		      u32 *done)
 {
-	u8 *out = buf;
-	u64 pos = off, end;
 	int ret;
 
-	*done = 0;
-	if (off >= s->size || !len)
-		return 0;
-	end = off + min_u64(len, s->size - off);
-	if (s->resident) {
-		memcpy(out, s->res + off, end - off);
-		*done = end - off;
-		return 0;
-	}
 	while (pos < end) {
 		struct run r;
 		u64 n;
@@ -1049,11 +1085,82 @@ int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
 			if (ret)
 				return ret;
 		}
+		if (r.data && s->efs) {
+			if ((pos | n) % REFS_EFS_UNIT)
+				return st_bad(s, "encrypted run not in whole units");
+			ret = s->efs->decrypt(s->efs, s->efs_key, pos, out, n);
+			if (ret)
+				return ret;
+		}
 		out += n;
 		pos += n;
 		*done += n;
 	}
 	return 0;
+}
+
+/*
+ * An encrypted file (F-FEAT-045): whole units around [@off, @end) are
+ * read and decrypted EFS_CHUNK bytes at a time, then the wanted part
+ * copied. The last unit lies inside the file's last cluster.
+ */
+static int read_efs(struct refs_stream *s, u64 off, u64 end, u8 *out,
+		    u32 *done)
+{
+	u64 pos = off - off % REFS_EFS_UNIT;
+	u64 stop = (end + REFS_EFS_UNIT - 1) / REFS_EFS_UNIT * REFS_EFS_UNIT;
+
+	while (pos < stop) {
+		u64 n = min_u64(stop - pos, EFS_CHUNK), from, to;
+		u32 got = 0;
+		int ret;
+
+		ret = read_range(s, pos, pos + n, s->ebuf, &got);
+		if (ret)
+			return ret;
+		from = pos < off ? off - pos : 0;
+		to = min_u64(n, end - pos);
+		memcpy(out, s->ebuf + from, to - from);
+		out += to - from;
+		*done += to - from;
+		pos += n;
+	}
+	return 0;
+}
+
+/**
+ * refs_stream_read() - read a byte range of a stream
+ * @s: the stream
+ * @off: first byte
+ * @buf: destination
+ * @len: bytes wanted
+ * @done: bytes stored in @buf (less than @len only at the end of the
+ *	stream)
+ *
+ * Holes and unwritten extents read as zeros, nothing past the size is
+ * returned (FR-023). An encrypted file opened with a decryptor reads as
+ * its plaintext (spec 017). On an error @done tells how many bytes before
+ * the failing range are valid.
+ *
+ * Return: 0 or a negative errno.
+ */
+int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
+		     u32 *done)
+{
+	u64 end;
+
+	*done = 0;
+	if (off >= s->size || !len)
+		return 0;
+	end = off + min_u64(len, s->size - off);
+	if (s->resident) {
+		memcpy(buf, s->res + off, end - off);
+		*done = end - off;
+		return 0;
+	}
+	if (s->efs)
+		return read_efs(s, off, end, buf, done);
+	return read_range(s, off, end, buf, done);
 }
 
 /**

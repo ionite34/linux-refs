@@ -10,9 +10,15 @@
  * 1 a logical attribute key, 2 an attribute value (and the same bytes as a
  * reparse buffer, spec 006 T013). Record values also have their reparse
  * point and their extended attributes (spec 015 T006) read.
+ *
+ * The data volumes carry a fake decryptor (spec 017 T008): an encrypted
+ * file whose $EFS entry has a thumbprint starting with 0xA0 opens, and its
+ * units are "decrypted" by XOR, so the decryption paths of the stream
+ * layer are reached; other thumbprints get no key.
  */
 #include "fuzz_common.h"
 #include "refs_ea.h"
+#include "refs_efs.h"
 #include "refs_reparse.h"
 #include "refs_stream.h"
 
@@ -22,6 +28,44 @@ static struct {
 	struct refs_dev *dev;
 	struct refs_volume *vol;
 } dv[RB_NLAYOUTS];
+
+static int fake_open(const struct refs_efs_ops *ops, const struct refs_efs *efs,
+		     void **fkey)
+{
+	u32 i;
+
+	FUZZ_ASSERT(efs->n && efs->n <= REFS_EFS_MAX_ENTRIES);
+	for (i = 0; i < efs->n; i++)
+		if (efs->e[i].thumb[0] == 0xA0 &&
+		    efs->e[i].prot != REFS_EFS_PROT_UNSUP)
+			break;
+	if (i == efs->n)
+		return -EACCES;
+	*fkey = (void *)ops;
+	return 0;
+}
+
+static int fake_decrypt(const struct refs_efs_ops *ops, void *fkey, u64 off,
+			u8 *buf, u32 len)
+{
+	u32 i;
+
+	/* the stream layer hands out whole units only (F-FEAT-045) */
+	FUZZ_ASSERT(fkey == ops && !(off % REFS_EFS_UNIT) &&
+		    len && !(len % REFS_EFS_UNIT));
+	for (i = 0; i < len; i++)
+		buf[i] ^= (u8)(off + i);
+	return 0;
+}
+
+static void fake_close(const struct refs_efs_ops *ops, void *fkey)
+{
+	FUZZ_ASSERT(fkey == ops);
+}
+
+static const struct refs_efs_ops fake_efs = {
+	.open = fake_open, .decrypt = fake_decrypt, .close = fake_close,
+};
 
 /* One data volume per layout, built once (rb_data_volume()) */
 static struct refs_volume *data_vol(unsigned int l)
@@ -36,6 +80,7 @@ static struct refs_volume *data_vol(unsigned int l)
 	bp.clusters = RB_BIG_CLUSTERS;
 	FUZZ_ASSERT(!refs_memdev_create(img, rb_bytes(&bp), &dv[l].dev));
 	FUZZ_ASSERT(!refs_volume_open(dv[l].dev, NULL, &dv[l].vol));
+	dv[l].vol->efs = &fake_efs;
 	refs_free(img);
 	return dv[l].vol;
 }

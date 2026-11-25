@@ -159,6 +159,46 @@ int main(int argc, char **argv)
 		refs_free(rec);
 		return bad;
 	}
+	/* efs2, efs4: $EFS values for fuzz_efs seeds (spec 017 T010) */
+	if (!strcmp(mode, "efs2") || !strcmp(mode, "efs4")) {
+		static u8 val[RB_EFS_MAX], key[256], th[3][20], w[40], iv[24];
+		const struct rb_efs_ent e2[3] = {
+			{ th[0], key, 256, 0, false }, { th[1], key, 256, 0, false },
+			{ th[2], key, 256, 0, true },
+		};
+		const struct rb_efs_ent e4[2] = {
+			{ th[0], w, 40, 1, false }, { th[2], key, 256, 2, true },
+		};
+		u32 len, i;
+		FILE *f;
+		int bad;
+
+		for (i = 0; i < sizeof(key); i++)
+			key[i] = i;
+		for (i = 0; i < 20; i++)
+			th[0][i] = 0xA0 + i, th[1][i] = 0xB0 + i, th[2][i] = 0xC0 + i;
+		memset(w, 0x5A, sizeof(w));
+		memset(iv, 0x3C, sizeof(iv));
+		len = mode[3] == '2' ? rb_efs_value_v2(val, e2, 3) :
+			rb_efs_value_v4(val, 0x6610, w, iv, e4, 2);
+		f = fopen(argv[3], "wb");
+		bad = !f || fwrite(val, 1, len, f) != len;
+		if (f && fclose(f))
+			bad = 1;
+		return bad;
+	}
+	/* recefs: a seed record of an EFS-encrypted file (spec 017 T008) */
+	if (!strcmp(mode, "recefs")) {
+		u8 *rec = refs_zalloc(65536);
+		u32 len = rec ? rb_seed_efs_record(rec, bp) : 0;
+		FILE *f = len ? fopen(argv[3], "wb") : NULL;
+		int bad = !f || fwrite(rec, 1, len, f) != len;
+
+		if (f && fclose(f))
+			bad = 1;
+		refs_free(rec);
+		return bad;
+	}
 	/* reaN: a seed record with EAs, list in N rows (spec 015 T006) */
 	if (!strncmp(mode, "rea", 3) && mode[3] >= '1' && mode[3] <= '8' &&
 	    !mode[4]) {
@@ -205,6 +245,8 @@ usage:
 		"      with or without flag 0x80),\n"
 		"      rec0 to rec4 (a seed record value for fuzz_data),\n"
 		"      rea1 to rea8 (a seed record with EAs, the list in 1 to 8 rows),\n"
+		"      recefs (a seed record of an EFS-encrypted file),\n"
+		"      efs2, efs4 (EFS values: three entries, version 4),\n"
 		"      v11, v12 (ReFS 1.x volumes; LAYOUT not used) and the 1.x faults\n"
 		"      v12-badsupb, -badckpt, -badobj, -badcsum, -baddir, v11-unclean\n");
 	return 2;

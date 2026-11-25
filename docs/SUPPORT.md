@@ -1,6 +1,6 @@
-# What linux-refs 1.2 supports
+# What linux-refs 1.3 supports
 
-This is the exact list of what release 1.2.0 reads, what it refuses and
+This is the exact list of what release 1.3.0 reads, what it refuses and
 what it does not do. "Tested" means: on volumes made by Windows, every
 file compared byte for byte with what Windows recorded
 ([TESTING.md](TESTING.md)).
@@ -13,7 +13,7 @@ data it is not sure of.
 
 ## ReFS versions
 
-| ReFS version | Written by | 1.2.0 | Tested on |
+| ReFS version | Written by | 1.3.0 | Tested on |
 |---|---|---|---|
 | 1.1, 1.2 | Windows Server 2012, 2012 R2 | **Yes** (new in 1.2) | 64 KiB clusters (the only size Windows formats), base and feature volumes of both versions; 1.2 volumes used by Server 2016, 2019, 2022 and 2025 (they stay 1.2); a 1.1 volume Server 2025 wrote to (1.1 with 1.2 checkpoints and named streams); volumes not shut down cleanly (reported; renames of the last seconds can be missing) |
 | 3.1 | Windows Server 2016 | **Yes** (new in 1.1) | 4 KiB and 64 KiB clusters, base and feature volumes, and volumes captured before an upgrade, on 512- and 4096-byte sectors |
@@ -31,7 +31,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Volume layout
 
-| Item | 1.2.0 |
+| Item | 1.3.0 |
 |---|---|
 | Cluster size 4 KiB | Yes |
 | Cluster size 64 KiB | Yes |
@@ -45,7 +45,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Volume state
 
-| State | 1.2.0 |
+| State | 1.3.0 |
 |---|---|
 | Shut down cleanly | Yes |
 | Not shut down cleanly | Yes, read as of the last checkpoint: changes of about the last 30 seconds before the crash are not visible |
@@ -57,7 +57,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Disks and images
 
-| Item | 1.2.0 |
+| Item | 1.3.0 |
 |---|---|
 | A partition or whole disk (block device) | Yes |
 | Raw disk images | Yes |
@@ -84,19 +84,49 @@ Insider (preview) builds of Windows are not followed.
 | Hard links | Yes (`refs-extract` recreates them) | one inode | one inode |
 | Symbolic links and junctions | target shown; `refs-extract` makes symlinks | symlinks | symlinks |
 | Absolute link targets | rewritten for the drive given with `--driveletter` | rewritten for `driveletter=` | rewritten for `driveletter=` |
-| Other reparse points (sockets, cloud placeholders, other tags) | listed as plain files, with their tag in `refs-ls --json` | plain file or directory, raw data in `system.refs_reparse` | the same |
+| Windows AF_UNIX sockets (tag 0x80000023, from 1.3) | `refs-ls` shows them as sockets (`sock`, `"type":"socket"`); `refs-extract` skips them with a message | sockets (opening one fails with `ENXIO`), raw data in `system.refs_reparse` | the same |
+| Other reparse points (cloud tags, other tags) | listed as plain files, with their tag in `refs-ls --json` | plain file or directory, raw data in `system.refs_reparse` | the same |
+| Cloud placeholders (OneDrive-style files with data only in the cloud) | do not occur on ReFS: Windows does not make them there; a file with a cloud tag set by hand has all its data on the volume and reads normally | | |
+| Device files | none are shown yet; both drivers mount with `nodev` (from 1.3), so a volume can never open a device of the host | | |
 | Named streams (alternate data streams) | listed, read (`refs-cat --stream`), extracted (`refs-extract --streams`) | files in `.refs-streams`; up to 64 KiB also `user.*` xattrs | the same |
 | Stream snapshots | read (`refs-cat --snapshot`), extracted (`refs-extract --snapshots`) | files in `.refs-streams/<path>/:snapshots/` | the same |
 | Windows attributes (read-only, hidden, system, ...) | letters in `refs-ls -l` | `system.dos_attrib`, `system.ntfs_attrib`, `system.ntfs_attrib_be` | the same |
-| EFS-encrypted files | refused per file | refused per file | refused per file |
+| EFS-encrypted files | refused per file; from 1.3 decrypted with your key (`--pfx`), see below | refused per file; from 1.3 decrypted with your key (`-o pfx=`), see below | refused per file (the kernel never decrypts; names, sizes, times and attributes are still listed) |
 | Compressed files (LZ4, ZSTD) | Yes (liblz4, libzstd; each optional) | Yes (the same) | Yes (the kernel's decompressors) |
 | Extended attributes (ReFS 3.8 and later) | counted by `refs-ls -l`, listed by `refs-ls --json`; written as `user.refs_ea.<NAME>` by `refs-extract --xattrs` | `system.refs_ea.<NAME>` (read-only) | the same |
 | Owners, ACLs, security descriptors | No; `refs-extract --wsl` takes owner, group and mode from WSL's EAs | No; owner and modes from `uid=`, `gid=`, `umask=`, `fmask=`, `dmask=`, or with `-o wsl` from WSL's EAs | the same (`wsl`) |
 | File names Linux cannot show (`/` or NUL in the name; Windows does not create them, so only on damaged or crafted volumes) | not tested | hidden, logged | hidden, logged |
 
+## EFS-encrypted files (from 1.3)
+
+Windows Server 2025 (ReFS 3.11 and later) can hold EFS-encrypted files.
+From release 1.3 `refs-cat`, `refs-extract` and `refs-fuse` decrypt them
+with the user's own key, exported from Windows as a PKCS#12 (PFX) file.
+They only decrypt, never encrypt. This needs OpenSSL 3 at build time;
+without it the `--pfx` options do not exist. The kernel driver never
+decrypts: it keeps refusing these files and contains no cryptography.
+
+What is verified (volumes written by Windows Server 2025): EFS version 2
+metadata with one or more users (DDF entries) and a recovery agent (DRF
+entry); version 4 metadata, which Windows writes for a user with an ECC
+key, read through an RSA entry (in practice the recovery agent's); RSA
+keys, a file key of AES-256 (algorithm 0x6610) and data in AES-256-CBC per
+512-byte unit. Every user's and every recovery agent's key opens the files
+it was given for.
+
+Refused per file (the file is not readable, everything else still is):
+files that only an ECC key opens (a PFX holding an ECC key is not loaded at
+all: how Windows derives that key is not known), other algorithms (for
+example 3DES; Windows Server 2025 writes only AES-256), smart-card
+protected entries, metadata versions other than 2 and 4, and named streams
+of encrypted files.
+
+Without a key, or with a key that does not match the file, the file stays
+refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
+
 ## Access
 
-| Item | 1.2.0 |
+| Item | 1.3.0 |
 |---|---|
 | Reading | Yes |
 | Writing, deleting, renaming, changing anything | No: every mount is read-only, every change fails with `EROFS` |
@@ -105,7 +135,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Platforms
 
-| Item | 1.2.0 |
+| Item | 1.3.0 |
 |---|---|
 | Kernel driver | Linux 6.18 and later; tested on 6.18.64, 7.0.14 and 7.3.5 (built in and as a module, and under KASAN and UBSAN), built and partly tested on 6.18.0 |
 | FUSE driver | libfuse 3.10 or later; tested with 3.10.5 and 3.18.3 |

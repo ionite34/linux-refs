@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-FUSE 1 2026-11-24 "linux-refs 1.2.0" "User Commands"
+.TH REFS-FUSE 1 2026-11-25 "linux-refs 1.3.0" "User Commands"
 .nh
 .SH NAME
 refs-fuse \- mount a ReFS volume read-only with FUSE
@@ -193,6 +193,36 @@ instead of
 .B gid=
 and the masks; set-ID and sticky bits are not taken over.
 .TP
+.BI \-o " pfx=FILE"
+Decrypt EFS-encrypted files with the key in the PKCS#12 (PFX) file
+.IR FILE ,
+exported from Windows (for example with
+.BR "cipher /x" ).
+Only decrypting is supported.
+The password is asked on the terminal, without echo, unless
+.B pfx_pass_file=
+is given; it is never taken from an argument or the environment.
+The key is loaded once at mount and wiped at unmount.
+With
+.B pfx=
+the options
+.B allow_other
+and
+.B allow_root
+are refused, so the decrypted files stay private to the user who mounted.
+Present only when built with OpenSSL 3.
+Without a key, an encrypted file is refused; with a key that does not
+match, access is denied.
+A wrong password stops the mount.
+The key may be any user's or a recovery agent's RSA key; files shared
+with several users and files whose owner has an ECC key (through their
+recovery agent) are read. ECC keys themselves, other algorithms (such as
+3DES) and smart-card protected entries stay refused.
+.TP
+.BI \-o " pfx_pass_file=FILE"
+Read the PFX password from the first line of
+.IR FILE .
+.TP
 .B \-o ro
 Accepted; the mount is always read-only.
 .B rw
@@ -256,6 +286,7 @@ refs-fuse \-o driveletter=D vm-disk.vhd ~/refs
 ls \-la ~/refs
 cp \-a ~/refs/Users/Public/Documents /srv/restore/
 fusermount3 \-u ~/refs
+refs-fuse \-o pfx=key.pfx disk.img ~/refs
 .fi
 .SH SEE ALSO
 .BR refs-info (1),

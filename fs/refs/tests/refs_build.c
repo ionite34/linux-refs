@@ -2084,6 +2084,213 @@ out:
 	return len;
 }
 
+/* One version 2 entry (F-FEAT-043) at @p; returns its length */
+static u32 efs_entry_v2(u8 *p, const struct rb_efs_ent *e)
+{
+	const u32 cred = 0x14, tb = cred + 0x30, key = 0x80;
+
+	memset(p, 0, key + e->wrapped_len);
+	rb_put32(p, key + e->wrapped_len);
+	rb_put32(p + 0x04, cred);
+	rb_put32(p + 0x08, e->wrapped_len);
+	rb_put32(p + 0x0C, key);
+	rb_put32(p + cred, 0x30 + 0x28);
+	rb_put32(p + cred + 0x04, 0x14);
+	rb_put32(p + cred + 0x08, 3);
+	rb_put32(p + cred + 0x0C, 0x28);
+	rb_put32(p + cred + 0x10, 0x30);
+	rb_put32(p + tb, 0x14);
+	rb_put32(p + tb + 0x04, 20);
+	memcpy(p + tb + 0x14, e->thumb, 20);
+	memcpy(p + key, e->wrapped, e->wrapped_len);
+	return key + e->wrapped_len;
+}
+
+/*
+ * A version 2 $EFS value with @n entries (F-FEAT-043, F-FEAT-066): the DDF
+ * entries, then a DRF list when any entry has @drf. Returns its length.
+ */
+u32 rb_efs_value_v2(u8 *v, const struct rb_efs_ent *e, u32 n)
+{
+	u32 pos = 0x0C + 0x54, i, cnt, list, body;
+	int pass;
+
+	memset(v, 0, 0x0C + 0x54);
+	rb_put16(v + 0x08, 0x0C);
+	rb_put32(v + 0x0C + 0x08, 2);
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0, cnt = 0; i < n; i++)
+			cnt += e[i].drf == pass;
+		if (!cnt)
+			continue;
+		list = pos;
+		rb_put32(v + 0x0C + (pass ? 0x44 : 0x40), list - 0x0C);
+		rb_put32(v + list, cnt);
+		pos += 4;
+		for (i = 0; i < n; i++)
+			if (e[i].drf == pass)
+				pos += efs_entry_v2(v + pos, &e[i]);
+	}
+	body = pos - 0x0C;
+	rb_put32(v + 0x04, body);
+	rb_put32(v + 0x0C, body);
+	return pos;
+}
+
+/* A version 4 item header (F-FEAT-068) */
+static void efs_item(u8 *p, u16 size, u16 role, u16 type, u16 flags)
+{
+	rb_put16(p, size);
+	rb_put16(p + 2, role);
+	rb_put16(p + 4, type);
+	rb_put16(p + 6, flags);
+}
+
+/* A data item: u32 kind, then @len bytes; returns its size */
+static u32 efs_data(u8 *p, u16 role, u32 kind, const u8 *d, u32 len)
+{
+	efs_item(p, 8 + 4 + len, role, 1, 1);
+	rb_put32(p + 8, kind);
+	memcpy(p + 12, d, len);
+	return 8 + 4 + len;
+}
+
+/* One version 4 entry (type 3): thumbprint and wrapped key */
+static u32 efs_entry_v4(u8 *p, const struct rb_efs_ent *e)
+{
+	static const u8 point[72] = { 'E', 'C', 'K', '1', 32 };
+	u32 pos = 12, g;
+
+	rb_put16(p + 8, e->prot);
+	rb_put16(p + 10, e->prot == 2 ? 5 : 2);
+	efs_item(p + pos, 8, 0, 4, 3);		/* an empty group */
+	pos += 8;
+	pos += efs_data(p + pos, 1, 2, e->thumb, 20);
+	if (e->prot == 2) {
+		pos += efs_data(p + pos, 2, 3, e->wrapped, e->wrapped_len);
+	} else {				/* key agreement group */
+		g = pos;
+		pos += 10;
+		rb_put16(p + g + 8, 0);
+		pos += efs_data(p + pos, 8, 1, point, sizeof(point));
+		pos += efs_data(p + pos, 9, 1, point, sizeof(point));
+		pos += efs_data(p + pos, 7, 4, e->wrapped, e->wrapped_len);
+		efs_item(p + g, pos - g, 2, 5, 3);
+	}
+	efs_item(p, pos, 0, 3, 3);
+	return pos;
+}
+
+/*
+ * A version 4 $EFS value (F-FEAT-068): file key info with algorithm @alg
+ * and the wrapped file key (@wfek, 40 bytes) and IV (@wiv, 24 bytes), the
+ * DDF list, then a DRF list when any entry has @drf. Returns its length.
+ */
+u32 rb_efs_value_v4(u8 *v, u32 alg, const u8 *wfek, const u8 *wiv,
+		    const struct rb_efs_ent *e, u32 n)
+{
+	const u32 b = 0x0C;
+	u32 pos = b + 0x28, ki = pos, i, cnt, list, body;
+	int pass;
+
+	memset(v, 0, RB_EFS_MAX);
+	rb_put16(v + 0x08, b);
+	rb_put32(v + b + 0x08, 4);
+	pos += 12;
+	rb_put32(v + ki + 8, alg);
+	pos += efs_data(v + pos, 0xA, 4, wfek, 40);
+	pos += efs_data(v + pos, 0xB, 4, wiv, 24);
+	efs_item(v + ki, pos - ki, 0, 6, 3);
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0, cnt = 0; i < n; i++)
+			cnt += e[i].drf == pass;
+		if (!cnt)
+			continue;
+		list = pos;
+		rb_put32(v + b + (pass ? 0x24 : 0x20), list - b);
+		rb_put16(v + list + 4, cnt);
+		pos += 6;
+		for (i = 0; i < n; i++)
+			if (e[i].drf == pass)
+				pos += efs_entry_v4(v + pos, &e[i]);
+		rb_put32(v + list, pos - list);
+	}
+	body = pos - b;
+	rb_put32(v + 0x04, body);
+	rb_put32(v + b, body);
+	return pos;
+}
+
+/*
+ * A record value of an EFS-encrypted file for fuzz seeds (spec 017 T008),
+ * for the volume of rb_data_volume(): attribute 0x4020, a $EFS row
+ * (rb_efs_value(), thumbprint starting 0xA0, an invented 256-byte wrapped
+ * key), a sparse stream table with summary word 4, flags 0xC0000001 and
+ * two 0x850 extents with a hole between them (F-FEAT-039, F-FEAT-046). The
+ * 3.7 table form on every layout (EFS needs 3.11; 3.4 layouts refuse it).
+ * @out needs a page. Returns its length.
+ */
+u32 rb_seed_efs_record(u8 *out, const struct refs_bparams *bp)
+{
+	static const u64 lcns[4] = { 1, 2, 3, 4 };
+	static const char name[4] = { '$', 'E', 'F', 'S' };
+	u32 cs = bp->cluster_size, len = 0, tl, i;
+	u64 c4 = 4ULL * 2 * RB_CONT_CLUSTERS - RB_CONT4_START;
+	struct seedrec *r = refs_zalloc(sizeof(*r));
+	u8 *page = refs_zalloc(rb_page_size(bp));
+	u8 *tab = refs_zalloc(rb_page_size(bp));
+	u8 *efs = refs_zalloc(RB_EFS_VAL_LEN(256));
+	u8 hdr[40], k[80], thumb[20], key[256];
+	struct refs_record src = { .link_count = 1, .file_number = 2 };
+	struct rb_sum sum = { 3 * cs - 100, 3 * cs, 3 * cs - 100, 2 * cs,
+			      0xC0000001 };
+	struct rb_ext e[2] = {
+		{ 0, 1, c4 + 150, 0x850 }, { 2, 1, c4 + 152, 0x850 },
+	};
+	u16 kl;
+
+	if (!r || !page || !tab || !efs)
+		goto out;
+	memset(thumb, 0x11, sizeof(thumb));
+	thumb[0] = 0xA0;
+	for (i = 0; i < sizeof(key); i++)
+		key[i] = i * 13;
+	rb_efs_value(efs, thumb, key, sizeof(key));
+	memset(k, 0, sizeof(k));
+	rb_put16(k, 2);			/* F-FEAT-042 */
+	rb_put16(k + 2, 0x8000);
+	rb_put16(k + 4, 0x100);
+	rb_put16(k + 6, 0x05);
+	for (i = 0; i < 4; i++)
+		rb_put16(k + 8 + 2 * i, name[i]);
+	seed_row(r, k, 16, efs, RB_EFS_VAL_LEN(256));
+	tl = rb_stream_table(tab, bp, false, e, 2, &sum);
+	rb_put32(tab + REFS_IROOT_MIN_FIXED, 4);	/* F-REC-058 */
+	memset(hdr, 0, 40);
+	rb_put64(hdr, 0x1001);
+	rb_put64(hdr + 8, 1);
+	kl = sk_elem(k, 8, 8, 1);
+	seed_row(r, k, kl, hdr, 40);
+	kl = sk_elem(k, 0x1000, 8, 0);
+	seed_row(r, k, kl, tab, tl);
+	src.size = sum.size;
+	src.alloc_size = sum.bytes;
+	{
+		struct rb_iroot ir = { rb_rec_schema(bp, false), 0, r->n };
+
+		rb_page(page, bp, lcns, 0x701, 0, &ir, r->rows, r->n);
+		len = rb_record_from_root(out, page, bp, false, &src);
+	}
+	if (len)
+		rb_put32(out + REFS_REC_STDINFO_OFF + REFS_SI_ATTR_OFF, 0x4020);
+out:
+	refs_free(r);
+	refs_free(page);
+	refs_free(tab);
+	refs_free(efs);
+	return len;
+}
+
 /**
  * rb_ea_list() - an EA list (0xE0 value) and its EA information (0xD0
  * value), F-FEAT-054 to F-FEAT-056: 12-byte value headers, entries padded
@@ -2095,6 +2302,43 @@ out:
  *
  * Return: the length of @list.
  */
+/*
+ * A $EFS value (F-FEAT-043; spec 017): value header, body header (version
+ * 2, invented +0x10 bytes), the DDF list with one entry: credential block
+ * at 0x14 (SID area of 28 bytes, then the thumbprint block at 0x30 with
+ * the thumbprint at 0x14), the wrapped key at RB_EFS_ENT_KEY
+ */
+u32 rb_efs_value(u8 *v, const u8 *thumb, const u8 *wrapped, u32 wrapped_len)
+{
+	const u32 body = RB_EFS_BODY_LEN(wrapped_len), ent = 0x0C + 0x58;
+	const u32 cred = ent + 0x14, tb = cred + 0x30;
+	u32 i;
+
+	memset(v, 0, RB_EFS_VAL_LEN(wrapped_len));
+	rb_put32(v + 0x04, body);
+	rb_put16(v + 0x08, 0x0C);
+	rb_put32(v + 0x0C, body);
+	rb_put32(v + 0x0C + 0x08, 2);
+	for (i = 0; i < 16; i++)
+		v[0x0C + 0x10 + i] = 0x40 + i;
+	rb_put32(v + 0x0C + 0x40, 0x54);
+	rb_put32(v + 0x0C + 0x54, 1);
+	rb_put32(v + ent, RB_EFS_ENT_LEN(wrapped_len));
+	rb_put32(v + ent + 0x04, 0x14);
+	rb_put32(v + ent + 0x08, wrapped_len);
+	rb_put32(v + ent + 0x0C, RB_EFS_ENT_KEY);
+	rb_put32(v + cred, 0x30 + 0x28);
+	rb_put32(v + cred + 0x04, 0x14);
+	rb_put32(v + cred + 0x08, 3);
+	rb_put32(v + cred + 0x0C, 0x28);
+	rb_put32(v + cred + 0x10, 0x30);
+	rb_put32(v + tb, 0x14);
+	rb_put32(v + tb + 0x04, 20);
+	memcpy(v + tb + 0x14, thumb, 20);
+	memcpy(v + ent + RB_EFS_ENT_KEY, wrapped, wrapped_len);
+	return RB_EFS_VAL_LEN(wrapped_len);
+}
+
 u32 rb_ea_list(const struct rb_ea *in, u32 n, u8 *list, u8 *info)
 {
 	u32 pos = 12, packed = 0, need = 0, i;

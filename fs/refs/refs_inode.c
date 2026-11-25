@@ -187,9 +187,7 @@ u64 refs_ino_of(struct refs_sb_info *sbi, const struct refs_entry *e)
  */
 bool refs_entry_is_link(const struct refs_entry *e)
 {
-	u32 tag = e->rec.reparse_tag ? e->rec.reparse_tag : e->ref_reparse_tag;
-
-	return tag == REFS_TAG_SYMLINK || tag == REFS_TAG_JUNCTION;
+	return refs_entry_ftype(e) == REFS_FT_LINK;
 }
 
 /*
@@ -384,6 +382,12 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 		inode->i_fop = &refs_dir_fops;
 		set_nlink(inode, 1);	/* unknown: find takes no shortcuts */
 		ri->case_sensitive = r->flags_raw & REFS_NS_CASE_SENSITIVE;
+	} else if (refs_entry_ftype(e) == REFS_FT_SOCK) {
+		/* Windows' AF_UNIX socket (spec 018): no data, opens fail */
+		init_special_inode(inode, S_IFSOCK | (0666 & ~sbi->opts.fmask),
+				   0);
+		inode->i_op = &refs_file_iops;
+		set_nlink(inode, r->link_count ? r->link_count : 1);
 	} else {
 		inode->i_mode = S_IFREG | (0666 & ~sbi->opts.fmask);
 		inode->i_op = &refs_file_iops;

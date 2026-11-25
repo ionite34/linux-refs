@@ -291,6 +291,73 @@ sys.exit(c["failures"] != 0)' "$tmp/j"; then
 	fi
 done
 
+# EFS decryption (spec 017 T009; F-FEAT-043 to F-FEAT-047): an image with
+# test keys in its meta (EXP-078, invented data) read with the user's key
+# through refs-cat, refs-extract and refs-fuse equals the manifest, with
+# nothing refused; the recovery agent's key matches no file. Only when the
+# tools are built with OpenSSL.
+if "$B/refs-cat" --help 2>&1 | grep -q -- --pfx; then
+	for raw in "$cache"/efs/*.raw; do
+		meta="${raw%.raw}.meta.json"
+		name=$(basename "$raw" .raw)
+		# the key that opens the most files (tests/lab/efs-keys.json)
+		user=$(jq -r --arg n "$name" '.[$n] // {} | to_entries |
+			map(select(.value != null)) | max_by(.value) | .key // empty' \
+			tests/lab/efs-keys.json)
+		[[ -n "$user" ]] || continue
+		man="${raw%.raw}.manifest.json"
+		jq -r .test_keys.password "$meta" >"$tmp/pfxpass"
+		key=(--cat-arg=--pfx "--cat-arg=$cache/efs/$user"
+		     --cat-arg=--pfx-pass-file "--cat-arg=$tmp/pfxpass")
+		if ! python3 -I tests/lab/compression-check.py --refused 0 \
+			"${key[@]}" "$B/refs-cat" "$man" "$raw" >"$tmp/cc"; then
+			echo "itest: FAIL EFS decryption of $name:"
+			sed 's/^/    /' "$tmp/cc" | head -8
+			fails=$((fails + 1))
+		fi
+		# every test key of the image (tests/lab/efs-keys.json): the
+		# files it opens read equal, the others are refused (spec 017
+		# T010: users, recovery agents, version 4 files)
+		while read -r k want; do
+			if [[ $want == null ]]; then
+				if "$B/refs-cat" --pfx "$cache/efs/$k" \
+					--pfx-pass-file "$tmp/pfxpass" "$raw" / \
+					>/dev/null 2>&1; then
+					echo "itest: FAIL $name: key $k should not load"
+					fails=$((fails + 1))
+				fi
+				continue
+			fi
+			if ! python3 -I tests/lab/compression-check.py --refused 0 \
+				--any-denied --equal "$want" \
+				--cat-arg=--pfx "--cat-arg=$cache/efs/$k" \
+				--cat-arg=--pfx-pass-file "--cat-arg=$tmp/pfxpass" \
+				"$B/refs-cat" "$man" "$raw" >"$tmp/cc"; then
+				echo "itest: FAIL EFS key $k on $name:"
+				sed 's/^/    /' "$tmp/cc" | head -8
+				fails=$((fails + 1))
+			fi
+		done < <(jq -r --arg n "$name" '.[$n] // {} | to_entries[] |
+			"\(.key) \(.value)"' tests/lab/efs-keys.json)
+		x="$tmp/x-$name"
+		if ! "$B/refs-extract" --streams --driveletter D \
+			--pfx "$cache/efs/$user" --pfx-pass-file "$tmp/pfxpass" \
+			"$raw" / "$x" >"$tmp/xo" 2>"$tmp/err" ||
+			! python3 -I tests/lab/extract-check.py --driveletter D \
+				--streams "$man" "$x" >"$tmp/xc"; then
+			echo "itest: FAIL refs-extract --pfx of $name:"
+			sed 's/^/    /' "$tmp/xc" "$tmp/err" | head -12
+			fails=$((fails + 1))
+		fi
+		rm -rf "$x"
+		FUSE_OPTS="pfx=$cache/efs/$user,pfx_pass_file=$tmp/pfxpass" \
+			fuse_check "$raw" "$man" "$name-pfx" itest ||
+			fails=$((fails + 1))
+	done
+else
+	echo "itest: EFS decryption skipped (tools built without OpenSSL)"
+fi
+
 # reparse points other than links (cache/reparse, F-REC-090, spec 009
 # T011): extracted and mounted against the manifest; through the mount
 # every one has its raw buffer as system.refs_reparse

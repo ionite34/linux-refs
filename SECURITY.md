@@ -52,6 +52,27 @@ design, checks on every on-disk value, sanitizers, fault injection and
 fuzzing in user space and through the kernel driver, described in
 [docs/TESTING.md](docs/TESTING.md).
 
+## EFS keys and decrypted data
+
+From release 1.3 the tools and `refs-fuse` can decrypt EFS-encrypted files
+with a key you give them (a PFX file). The kernel driver never decrypts
+and contains no cryptography. How the key is handled:
+
+- the private key stays inside OpenSSL; file keys and buffers that held key
+  material are kept in OpenSSL's secure heap where the system allows it
+  and are wiped after use;
+- no key material, password or decrypted data is ever logged, only the file
+  and the reason;
+- the PFX password is never read from a command-line argument or an
+  environment variable: it comes from the terminal (without echo), a file
+  (`--pfx-pass-file`) or a file descriptor (`--pfx-pass-fd`);
+- decrypted data is written only where you ask: stdout, the extract
+  destination, or the private mount. With `-o pfx=`, `refs-fuse` refuses
+  `allow_other` and `allow_root`, and the key is wiped at unmount.
+
+Protect the PFX file and your extract destination yourself: anyone who
+can read them can read the decrypted data.
+
 ## Mounting volumes you do not trust
 
 Even with this testing, prefer the FUSE driver or the tools for volumes of

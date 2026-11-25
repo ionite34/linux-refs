@@ -39,7 +39,8 @@ static struct refs_tool tool = {
 		"  --snapshot NAME    the stream snapshot NAME\n"
 		"  --streams          list the named streams and snapshots\n"
 		"  --sha256           print the SHA-256 instead of the data; with\n"
-		"                     several PATHs one \"HASH  PATH\" line each\n",
+		"                     several PATHs one \"HASH  PATH\" line each\n"
+		REFS_TOOL_EFS_HELP,
 };
 
 /* --streams: one line per named stream or snapshot */
@@ -156,14 +157,25 @@ int main(int argc, char **argv)
 		{ "snapshot", required_argument, NULL, 'p' },
 		{ "streams", no_argument, NULL, 'l' },
 		{ "sha256", no_argument, NULL, 'h' },
+#ifdef REFS_HAVE_EFS
+		{ "pfx", required_argument, NULL, REFS_TOOL_OPT_PFX },
+		{ "pfx-pass-file", required_argument, NULL, REFS_TOOL_OPT_PFX_FILE },
+		{ "pfx-pass-fd", required_argument, NULL, REFS_TOOL_OPT_PFX_FD },
+#endif
 		{}
 	};
 	static struct job j = { .kind = REFS_S_DATA };
+	struct refs_tool_efs efs = { .pass_fd = -1 };
 	struct refs_dev *dev = NULL;
 	struct refs_volume *vol = NULL;
 	int opt, ret, i, status = 0;
 
 	while ((opt = refs_tool_getopt(&tool, argc, argv, "", lopts)) != -1) {
+		ret = refs_tool_efs_opt(&efs, opt, optarg);
+		if (ret < 0)
+			refs_tool_usage(&tool);
+		if (ret)
+			continue;
 		switch (opt) {
 		case 's':
 		case 'p':
@@ -198,6 +210,11 @@ int main(int argc, char **argv)
 	if (refs_tool_open(&tool, argv[optind], &dev))
 		return REFS_EXIT_START;
 	ret = refs_volume_open(dev, NULL, &vol);
+	if (!ret && refs_tool_efs_load(&efs, "refs-cat", vol)) {
+		refs_volume_close(vol);
+		refs_dev_put(dev);
+		return REFS_EXIT_START;
+	}
 	if (!ret)
 		ret = refs_ns_open(vol, &j.ns);
 	if (ret) {
@@ -219,5 +236,6 @@ int main(int argc, char **argv)
 	refs_ns_close(j.ns);
 	refs_volume_close(vol);
 	refs_dev_put(dev);
+	refs_tool_efs_free(&efs);
 	return status;
 }

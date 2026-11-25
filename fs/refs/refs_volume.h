@@ -11,6 +11,8 @@
 #include "refs_compress.h"
 #include "refs_cont.h"
 
+struct refs_efs_ops;
+
 /**
  * struct refs_open_opts - options for refs_volume_open()
  * @force_version: accept a 3.x version outside 3.4 to 3.14 (logged)
@@ -46,6 +48,8 @@ struct refs_open_opts {
  * @cz_allow: compressed forms the facts do not verify yet, read anyway
  *	(REFS_CZ_ALLOW_*; REFS_CZ_ALLOW_DEFAULT at open, tests turn more on)
  * @cz: compression state, loaded on first use (refs_compress.c)
+ * @efs: decryptor for EFS files (spec 017), set by userspace tools after
+ *	open; NULL (always in the kernel): encrypted files are refused
  */
 struct refs_volume {
 	struct refs_dev *dev;
@@ -60,6 +64,7 @@ struct refs_volume {
 	bool nocsum;
 	unsigned int cz_allow;
 	struct refs_cz *cz;
+	const struct refs_efs_ops *efs;
 };
 
 #define REFS_VOL_SIGN_ROOT10	0x1	/* global root 10 holds rows */

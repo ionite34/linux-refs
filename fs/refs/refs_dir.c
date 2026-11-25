@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 
 #include "refs_fs.h"
+#include "refs_reparse.h"
 #include "refs_le.h"
 #include "refs_name.h"
 
@@ -139,6 +140,21 @@ int refs_dirlist_add(struct refs_dirlist *l, const char *name, size_t len,
 	return 0;
 }
 
+/* The d_type of an entry (spec 018: sockets) */
+static unsigned char refs_dtype(const struct refs_entry *e)
+{
+	switch (refs_entry_ftype(e)) {
+	case REFS_FT_LINK:
+		return DT_LNK;
+	case REFS_FT_DIR:
+		return DT_DIR;
+	case REFS_FT_SOCK:
+		return DT_SOCK;
+	default:
+		return DT_REG;
+	}
+}
+
 static int refs_collect(void *ctx, const struct refs_entry *e)
 {
 	struct refs_dirlist *l = ctx;
@@ -151,8 +167,7 @@ static int refs_collect(void *ctx, const struct refs_entry *e)
 	if (!ino)
 		return -ENOMEM;
 	return refs_dirlist_add(l, l->buf, len, ino,
-				refs_entry_is_link(e) ? DT_LNK :
-				e->is_dir ? DT_DIR : DT_REG);
+				refs_dtype(e));
 }
 
 /**

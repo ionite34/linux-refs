@@ -383,12 +383,53 @@ static void read_records(struct kunit *test)
 	}
 }
 
+/*
+ * The Linux file type from the tag alone (spec 018 T001): links, Windows'
+ * AF_UNIX socket on a file (not on a directory), other tags and none; the
+ * tag of the record wins over the name reference's
+ */
+static void entry_ftypes(struct kunit *test)
+{
+	static const struct {
+		u32 rec_tag, ref_tag;
+		bool dir;
+		enum refs_ftype want;
+	} c[] = {
+		{ REFS_TAG_SYMLINK, 0, false, REFS_FT_LINK },
+		{ REFS_TAG_SYMLINK, 0, true, REFS_FT_LINK },
+		{ REFS_TAG_JUNCTION, 0, true, REFS_FT_LINK },
+		{ 0, REFS_TAG_JUNCTION, true, REFS_FT_LINK },
+		{ REFS_TAG_AF_UNIX, 0, false, REFS_FT_SOCK },
+		{ 0, REFS_TAG_AF_UNIX, false, REFS_FT_SOCK },
+		{ REFS_TAG_AF_UNIX, 0, true, REFS_FT_DIR },
+		{ 0x9000001A, 0, false, REFS_FT_REG },	/* cloud: as 1.0 */
+		{ 0x0000ABCD, 0, true, REFS_FT_DIR },
+		{ 0, 0, false, REFS_FT_REG },
+		{ 0, 0, true, REFS_FT_DIR },
+		{ 0x9000001A, REFS_TAG_AF_UNIX, false, REFS_FT_REG },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		struct refs_entry e = {};
+
+		e.rec.reparse_tag = c[i].rec_tag;
+		e.ref_reparse_tag = c[i].ref_tag;
+		e.is_dir = c[i].dir;
+		KUNIT_EXPECT_EQ_MSG(test, refs_entry_ftype(&e), c[i].want,
+				    "case %u", i);
+		KUNIT_EXPECT_EQ(test, refs_entry_tag(&e),
+				c[i].rec_tag ? c[i].rec_tag : c[i].ref_tag);
+	}
+}
+
 static struct kunit_case refs_reparse_test_cases[] = {
 	KUNIT_CASE(parse_links),
 	KUNIT_CASE(parse_other_tags),
 	KUNIT_CASE(parse_refusals),
 	KUNIT_CASE(link_targets),
 	KUNIT_CASE(read_records),
+	KUNIT_CASE(entry_ftypes),
 	{}
 };
 

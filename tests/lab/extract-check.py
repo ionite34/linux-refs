@@ -53,6 +53,9 @@ def want_target(path, sub, relative, drive):
     return sub
 
 
+AF_UNIX = 0x80000023   # F-REC-088, F-REC-090
+
+
 def normalize(entries):
     """Type "reparse" (reparse points other than links) as file or dir"""
     for e in entries:
@@ -60,6 +63,9 @@ def normalize(entries):
             kind = e.get("reparse_kind") or \
                 ("dir" if "directory" in (e.get("attributes") or []) else "file")
             e["type"] = "dir" if kind == "dir" else "file"
+            # Windows' AF_UNIX sockets are Linux sockets (spec 018)
+            if kind != "dir" and int(str(e.get("reparse_tag") or 0), 0) == AF_UNIX:
+                e["type"] = "socket"
             e["raw_reparse"] = e.get("reparse_buffer")
     return entries
 
@@ -67,6 +73,9 @@ def normalize(entries):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--driveletter")
+    # spec 018: refs-extract skips sockets; a mount shows them
+    ap.add_argument("--sockets", choices=("skipped", "shown"),
+                    default="skipped")
     ap.add_argument("--streams", action="store_true")
     ap.add_argument("--snapshots", action="store_true")
     ap.add_argument("--eas")
@@ -86,12 +95,20 @@ def main():
 
     for e in entries:
         p = os.path.join(a.dest, e["path"])
+        if e["type"] == "socket" and a.sockets == "skipped":
+            if os.path.lexists(p):
+                diff("socket", e["path"], "extracted, should be skipped")
+            continue
         try:
             st = os.lstat(p)
         except OSError as err:
             diff("missing", e["path"], err.strerror)
             continue
         t = e["type"]
+        if t == "socket":
+            if not stat.S_ISSOCK(st.st_mode):
+                diff("type", e["path"], "not a socket")
+            continue
         if t in ("symlink", "junction"):
             if not stat.S_ISLNK(st.st_mode):
                 diff("type", e["path"], "not a symlink")

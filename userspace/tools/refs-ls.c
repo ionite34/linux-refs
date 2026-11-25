@@ -172,6 +172,16 @@ static int count_stream(void *ctx, const struct refs_stream_ent *se)
 	return 0;
 }
 
+/* "dir", "file", or "sock" for Windows' AF_UNIX sockets (spec 018) */
+static const char *kind_word(const struct refs_entry *e, bool in_json)
+{
+	if (e->is_dir)
+		return "dir";
+	if (!e->rec_err && refs_entry_ftype(e) == REFS_FT_SOCK)
+		return in_json ? "socket" : "sock";
+	return "file";
+}
+
 static void get_details(const char *path, const struct refs_entry *e,
 			struct details *d)
 {
@@ -287,7 +297,7 @@ static void print_entry(const char *path, const char *name,
 		json_str(name);
 		printf(",\"type\":\"%s\",\"file_number\":%" PRIu64
 		       ",\"dir_id\":%" PRIu64 ",\"error\":%d",
-		       e->is_dir ? "dir" : "file", e->file_number, e->dir_id,
+		       kind_word(e, true), e->file_number, e->dir_id,
 		       e->rec_err);
 		if (!e->rec_err) {
 			printf(",\"size\":%" PRIu64, r->size);
@@ -334,7 +344,7 @@ static void print_entry(const char *path, const char *name,
 	filetime(r->t.change, t[2], sizeof(t[2]));
 	filetime(r->t.access, t[3], sizeof(t[3]));
 	printf("%-4s %12" PRIu64 " %s %-6s %c links=%u id=%016" PRIx64
-	       "%016" PRIx64, e->is_dir ? "dir" : "file", r->size, t[1], at,
+	       "%016" PRIx64, kind_word(e, false), r->size, t[1], at,
 	       d.nstreams || d.nsnaps ? 's' : '-', r->link_count, e->dir_id,
 	       e->file_number);
 	if ((r->reparse_tag || e->ref_reparse_tag) && !d.link)

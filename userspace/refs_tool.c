@@ -4,6 +4,7 @@
  * tools (spec 006 FR-011, FR-040, plan "Common options"). Userspace only.
  */
 #include <inttypes.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,6 +15,10 @@
 #include "refs_user.h"
 #include "refs_util.h"
 #include "refs_utf.h"
+#include "refs_volume.h"
+#ifdef REFS_HAVE_EFS
+#include "refs_efs_key.h"
+#endif
 
 static const char common_help[] =
 	"  --offset BYTES     the volume starts at this byte offset (wins over\n"
@@ -368,4 +373,80 @@ int refs_tool_open(const struct refs_tool *t, const char *image,
 	}
 	free(d);
 	return ret;
+}
+
+/**
+ * refs_tool_efs_opt() - take one of the EFS options (spec 017 T006)
+ * @e: the options so far (zeroed, @pass_fd -1, before the first call)
+ * @opt: the option code from getopt
+ * @arg: its argument
+ *
+ * Return: 1 when @opt was an EFS option, 0 when not, -1 for a bad value.
+ */
+int refs_tool_efs_opt(struct refs_tool_efs *e, int opt, const char *arg)
+{
+	char *end;
+	long fd;
+
+	switch (opt) {
+	case REFS_TOOL_OPT_PFX:
+		e->pfx = arg;
+		return 1;
+	case REFS_TOOL_OPT_PFX_FILE:
+		e->pass_file = arg;
+		return 1;
+	case REFS_TOOL_OPT_PFX_FD:
+		errno = 0;
+		fd = strtol(arg, &end, 10);
+		if (errno || *end || end == arg || fd < 0 || fd > INT_MAX)
+			return -1;
+		e->pass_fd = fd;
+		return 1;
+	}
+	return 0;
+}
+
+/**
+ * refs_tool_efs_load() - load the key of --pfx and give it to the volume
+ * @e: the options
+ * @name: the tool's name, for messages
+ * @vol: the open volume; its @efs is set
+ *
+ * Return: 0 (also without --pfx), or a negative errno after a message.
+ */
+int refs_tool_efs_load(struct refs_tool_efs *e, const char *name,
+		       struct refs_volume *vol)
+{
+#ifdef REFS_HAVE_EFS
+	struct refs_efs_pass pass = { .file = e->pass_file, .fd = e->pass_fd };
+	char err[512];
+	int ret;
+
+	if (!e->pfx) {
+		if (e->pass_file || e->pass_fd >= 0) {
+			fprintf(stderr, "%s: a PFX password without --pfx\n", name);
+			return -EINVAL;
+		}
+		return 0;
+	}
+	ret = refs_efs_key_load(e->pfx, &pass, &e->key, err, sizeof(err));
+	if (ret) {
+		fprintf(stderr, "%s: %s\n", name, err);
+		return ret;
+	}
+	vol->efs = refs_efs_key_ops(e->key);
+#endif
+	return 0;
+}
+
+/**
+ * refs_tool_efs_free() - release the key, after the volume is closed
+ * @e: the options
+ */
+void refs_tool_efs_free(struct refs_tool_efs *e)
+{
+#ifdef REFS_HAVE_EFS
+	refs_efs_key_free(e->key);
+	e->key = NULL;
+#endif
 }

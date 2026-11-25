@@ -14,6 +14,15 @@
 #define REFS_TAG_SYMLINK	0xA000000CU	/* F-REC-087 */
 #define REFS_TAG_JUNCTION	0xA0000003U	/* F-REC-087 */
 #define REFS_TAG_MICROSOFT	0x80000000U	/* bit 31: Microsoft tag */
+#define REFS_TAG_AF_UNIX	0x80000023U	/* F-REC-088, F-REC-090 */
+
+/* The Linux file type of an entry (spec 018) */
+enum refs_ftype {
+	REFS_FT_REG,
+	REFS_FT_DIR,
+	REFS_FT_LINK,	/* symlink or junction (F-REC-087) */
+	REFS_FT_SOCK,	/* Windows' AF_UNIX socket (F-REC-088, F-REC-090) */
+};
 
 /**
  * struct refs_reparse - a parsed reparse buffer
@@ -50,6 +59,8 @@ int refs_reparse_read_rec(struct refs_volume *vol,
 int refs_reparse_read(struct refs_ns *ns, const struct refs_entry *e,
 		      struct refs_reparse *r);
 void refs_reparse_free(struct refs_reparse *r);
+u32 refs_entry_tag(const struct refs_entry *e);
+enum refs_ftype refs_entry_ftype(const struct refs_entry *e);
 int refs_reparse_target(const struct refs_reparse *r, u16 drive, u32 depth,
 			u8 *out, u32 max_units, u32 *units);
 

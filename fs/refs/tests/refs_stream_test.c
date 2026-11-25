@@ -6,6 +6,7 @@
  */
 #include <kunit/test.h>
 
+#include "../refs_efs.h"
 #include "../refs_le.h"
 #include "../refs_map.h"
 #include "../refs_stream.h"
@@ -957,9 +958,9 @@ static void stream_compressed_refusals(struct kunit *test)
  * A 0x100 attribute row named @name (4 ASCII characters): the composite
  * key of F-FEAT-042, or the simple form for 3.4 schemas
  */
-static void logged_row(struct drec *r, bool simple, const char *name)
+static void logged_val(struct drec *r, bool simple, const char *name,
+		       u8 *val, u32 vlen)
 {
-	static u8 val[16];
 	u8 k[16];
 	u16 n, i;
 
@@ -976,7 +977,14 @@ static void logged_row(struct drec *r, bool simple, const char *name)
 	}
 	for (i = 0; i < 4; i++)
 		rb_put16(k + n + 2 * i, name[i]);
-	drow(r, k, n + 8, val, sizeof(val));
+	drow(r, k, n + 8, val, vlen);
+}
+
+static void logged_row(struct drec *r, bool simple, const char *name)
+{
+	static u8 val[16];
+
+	logged_val(r, simple, name, val, sizeof(val));
 }
 
 /*
@@ -1059,6 +1067,288 @@ static void stream_efs(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, try_efs(test, d, &s2, 4, 0x20, NULL),
 				-EOPNOTSUPP);
 		dvol_close(d);
+	}
+}
+
+/*
+ * A fake decryptor (spec 017 T003): opens an entry whose thumbprint starts
+ * with 0xA0 and "decrypts" by XOR with a byte of the file offset, so wrong
+ * offsets, partial units and decrypted holes all show
+ */
+#define EFS_THUMB0	0xA0
+
+static u8 efs_mask(u64 off)
+{
+	return 0x5A ^ (off >> 9) ^ (off * 3);
+}
+
+static int fake_open(const struct refs_efs_ops *ops, const struct refs_efs *efs,
+		     void **fkey)
+{
+	int *opened = ops->priv;
+
+	if (efs->e[0].thumb[0] != EFS_THUMB0)
+		return -EACCES;
+	(*opened)++;
+	*fkey = opened;
+	return 0;
+}
+
+static int fake_decrypt(const struct refs_efs_ops *ops, void *fkey, u64 off,
+			u8 *buf, u32 len)
+{
+	u32 i;
+
+	if (off % REFS_EFS_UNIT || len % REFS_EFS_UNIT)
+		return -EINVAL;
+	for (i = 0; i < len; i++)
+		buf[i] ^= efs_mask(off + i);
+	return 0;
+}
+
+static void fake_close(const struct refs_efs_ops *ops, void *fkey)
+{
+	int *opened = fkey;
+
+	(*opened)--;
+}
+
+/* An encrypted file: attribute 0x4020, a $EFS row, its stream table */
+struct efs_file {
+	const struct rb_ext *e;
+	u32 n;
+	struct rb_sum sum;
+	u8 thumb0;
+	bool no_efs_row;
+	bool no_flag;	/* without the summary flag 0x40000000 */
+};
+
+static int efs_open(struct kunit *test, struct dvol *d,
+		    const struct efs_file *ef, enum refs_stream_kind kind,
+		    struct refs_stream **s)
+{
+	struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	u8 *val = kunit_kzalloc(test, RB_EFS_VAL_LEN(256), GFP_KERNEL);
+	struct rb_sum sum = ef->sum;
+	u8 thumb[REFS_EFS_THUMB_LEN], key[256];
+	u32 tlen;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, val);
+	memset(thumb, 0x11, sizeof(thumb));
+	thumb[0] = ef->thumb0;
+	memset(key, 0x22, sizeof(key));
+	rb_efs_value(val, thumb, key, sizeof(key));
+	if (!ef->no_flag)
+		sum.flags |= 0x40000000;
+	f->table = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f->table);
+	tlen = rb_stream_table(f->table, &d->bp, false, ef->e, ef->n, &sum);
+	KUNIT_ASSERT_NE(test, tlen, 0);
+	rb_put32(f->table + REFS_IROOT_MIN_FIXED, 4);	/* F-REC-058 */
+	if (!ef->no_efs_row)
+		logged_val(&f->r, false, "$EFS", val, RB_EFS_VAL_LEN(256));
+	data_rows(&f->r, false, f->table, tlen, f->hdr, 1);
+	/* a sparse file's standard information counts the bytes in use */
+	make_rec(test, &d->bp, &f->r, sum.size,
+		 (sum.flags & 0x80000000) ? sum.bytes : sum.alloc,
+		 rb_rec_schema(&d->bp, false), &f->rv);
+	rb_put32(f->rv.val + REFS_REC_STDINFO_OFF + REFS_SI_ATTR_OFF, 0x4020);
+	KUNIT_ASSERT_EQ(test, refs_record_parse(f->rv.val, f->rv.len,
+						REFS_REC_FILE, &f->rv.rec), 0);
+	return refs_stream_open_rec(d->vol, &f->rv, kind,
+				    kind == REFS_S_DATA ? NULL : (const u8 *)"x\0",
+				    kind == REFS_S_DATA ? 0 : 1, s);
+}
+
+/* The plaintext byte at @off: the pattern decrypted, holes zero */
+static u8 efs_expect(const struct refs_bparams *bp, const struct efs_file *ef,
+		     u64 off)
+{
+	u64 vcn = off / bp->cluster_size;
+	u32 i;
+
+	for (i = 0; i < ef->n; i++)
+		if (vcn >= ef->e[i].vcn && vcn - ef->e[i].vcn < ef->e[i].count)
+			return expect(bp, ef->e, ef->n, off) ^ efs_mask(off);
+	return 0;
+}
+
+/*
+ * With a decryptor (spec 017 T003; F-FEAT-039, F-FEAT-045, F-FEAT-046):
+ * an encrypted file reads as its plaintext, whole units at the right
+ * offsets, holes as zeros; the forms outside the facts and the other
+ * streams stay refused; without a decryptor nothing changes
+ */
+static void stream_efs_decrypt(struct kunit *test)
+{
+	static const unsigned int layouts[] = { 2, 5 };	/* 3.14 */
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(layouts); i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		int opened = 0;
+		const struct refs_efs_ops ops = {
+			.open = fake_open, .decrypt = fake_decrypt,
+			.close = fake_close, .priv = &opened,
+		};
+		u32 cs, k, done, bad = 0;
+		struct rb_ext e[2], plain[1];
+		struct efs_file ef;
+		struct refs_stream *s = NULL;
+		u8 *buf;
+		u64 size, off;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, layouts[i], 0), 0);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		cs = d->bp.cluster_size;
+		buf = kunit_kzalloc(test, 3 * cs, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		/* sparse: cluster 0, a hole at 1, cluster 2 partly used */
+		e[0] = (struct rb_ext){ 0, 1, C4(130), 0x850 };
+		e[1] = (struct rb_ext){ 2, 1, C4(132), 0x850 };
+		size = 2 * (u64)cs + 513;
+		ef = (struct efs_file){ e, 2,
+			{ size, 3 * cs, size, 2 * cs, 0x80000001 }, EFS_THUMB0,
+			false, false };
+
+		/* without a decryptor: refused as before */
+		KUNIT_EXPECT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA, &s),
+				-EOPNOTSUPP);
+		d->vol->efs = &ops;
+		KUNIT_ASSERT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA, &s), 0);
+		KUNIT_EXPECT_EQ(test, opened, 1);
+		/* odd pieces across units, clusters and the hole */
+		for (off = 0; off < size; off += 777) {
+			KUNIT_ASSERT_EQ(test, refs_stream_read(s, off, buf, 777,
+							       &done), 0);
+			for (k = 0; k < done; k++)
+				if (buf[k] != efs_expect(&d->bp, &ef, off + k))
+					bad++;
+		}
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, 0, buf, 3 * cs, &done),
+				0);
+		KUNIT_EXPECT_EQ(test, (u64)done, size);
+		for (k = 0; k < done; k++)
+			if (buf[k] != efs_expect(&d->bp, &ef, k))
+				bad++;
+		KUNIT_EXPECT_EQ(test, bad, 0);
+		KUNIT_EXPECT_EQ(test, buf[cs + 5], 0);	/* the hole */
+		refs_stream_close(s);
+		KUNIT_EXPECT_EQ(test, opened, 0);	/* key released */
+
+		/* no entry for this key */
+		ef.thumb0 = 0xB0;
+		KUNIT_EXPECT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA, &s),
+				-EACCES);
+		ef.thumb0 = EFS_THUMB0;
+		/* a named stream of an encrypted file stays refused */
+		KUNIT_EXPECT_EQ(test, efs_open(test, d, &ef, REFS_S_NAMED, &s),
+				-EOPNOTSUPP);
+		/* attribute 0x4000 without $EFS */
+		ef.no_efs_row = true;
+		KUNIT_EXPECT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA, &s),
+				-EOPNOTSUPP);
+		ef.no_efs_row = false;
+		/* without the summary flag 0x40000000 */
+		ef.no_flag = true;
+		KUNIT_EXPECT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA, &s),
+				-EOPNOTSUPP);
+		ef.no_flag = false;
+		/* a row without 0x800 in an encrypted file */
+		plain[0] = (struct rb_ext){ 0, 1, C4(130), 0x50 };
+		ef.e = plain;
+		ef.n = 1;
+		ef.sum = (struct rb_sum){ cs, cs, cs, cs, 0x1 };
+		KUNIT_EXPECT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA, &s),
+				-EOPNOTSUPP);
+		/* an empty encrypted file: opens, reads nothing */
+		ef.n = 0;
+		ef.sum = (struct rb_sum){ 0, 0, 0, 0, 0x1 };
+		KUNIT_ASSERT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA, &s), 0);
+		KUNIT_EXPECT_EQ(test, refs_stream_read(s, 0, buf, 10, &done), 0);
+		KUNIT_EXPECT_EQ(test, done, 0);
+		refs_stream_close(s);
+		KUNIT_EXPECT_EQ(test, opened, 0);
+		d->vol->efs = NULL;
+		dvol_close(d);
+	}
+}
+
+/*
+ * The EFS seed record of the fuzz corpus (spec 017 T008): on the 3.7 and
+ * 3.14 layouts it opens with the fake decryptor and reads as the pattern
+ * decrypted, the hole as zeros; without a decryptor it is refused; the
+ * 3.4 and 3.1 layouts refuse it either way
+ */
+static void stream_efs_seed(struct kunit *test)
+{
+	unsigned int l;
+
+	for (l = 0; l < RB_NLAYOUTS; l++) {
+		struct refs_bparams bp = rb_layouts[l];
+		u8 *img = rb_data_volume(&bp);
+		u8 *out = kunit_kzalloc(test, rb_page_size(&bp), GFP_KERNEL);
+		u8 *buf = kunit_kzalloc(test, 3 * bp.cluster_size, GFP_KERNEL);
+		bool efs_ok = bp.minor == 7 || bp.minor == 14;
+		int opened = 0;
+		const struct refs_efs_ops ops = {
+			.open = fake_open, .decrypt = fake_decrypt,
+			.close = fake_close, .priv = &opened,
+		};
+		struct refs_recval rv = { .val = out, .holder = HOLDER };
+		struct refs_volume *vol = NULL;
+		struct refs_dev *dev = NULL;
+		struct refs_stream *s = NULL;
+		u32 cs = bp.cluster_size, done, k, bad = 0;
+		u64 c4 = 4ULL * 2 * RB_CONT_CLUSTERS - RB_CONT4_START;
+		struct rb_ext e[2] = {
+			{ 0, 1, c4 + 150, 0x50 }, { 2, 1, c4 + 152, 0x50 },
+		};
+
+		KUNIT_ASSERT_NOT_NULL(test, img);
+		KUNIT_ASSERT_NOT_NULL(test, out);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		rv.len = rb_seed_efs_record(out, &bp);
+		KUNIT_ASSERT_NE(test, rv.len, 0);
+		KUNIT_ASSERT_EQ(test, refs_record_parse(out, rv.len, REFS_REC_FILE,
+							&rv.rec), 0);
+		bp.clusters = RB_BIG_CLUSTERS;
+		KUNIT_ASSERT_EQ(test, refs_memdev_create(img, rb_bytes(&bp), &dev),
+				0);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+		KUNIT_EXPECT_EQ(test, refs_stream_open_rec(vol, &rv, REFS_S_DATA,
+							   NULL, 0, &s),
+				-EOPNOTSUPP);
+		vol->efs = &ops;
+		if (!efs_ok) {
+			KUNIT_EXPECT_NE(test, refs_stream_open_rec(vol, &rv,
+								   REFS_S_DATA,
+								   NULL, 0, &s),
+					0);
+		} else {
+			KUNIT_ASSERT_EQ(test, refs_stream_open_rec(vol, &rv,
+								   REFS_S_DATA,
+								   NULL, 0, &s),
+					0);
+			KUNIT_ASSERT_EQ(test, refs_stream_read(s, 0, buf, 3 * cs,
+							       &done), 0);
+			KUNIT_EXPECT_EQ(test, done, 3 * cs - 100);
+			for (k = 0; k < done; k++) {
+				u8 want = k / cs == 1 ? 0 :
+					  expect(&bp, e, 2, k) ^ efs_mask(k);
+
+				if (buf[k] != want)
+					bad++;
+			}
+			KUNIT_EXPECT_EQ(test, bad, 0);
+			refs_stream_close(s);
+		}
+		KUNIT_EXPECT_EQ(test, opened, 0);
+		refs_volume_close(vol);
+		refs_dev_put(dev);
+		refs_free(img);
 	}
 }
 
@@ -1900,6 +2190,8 @@ static struct kunit_case refs_stream_test_cases[] = {
 	KUNIT_CASE(stream_compressed_forms),
 	KUNIT_CASE(stream_compressed_option),
 	KUNIT_CASE(stream_efs),
+	KUNIT_CASE(stream_efs_decrypt),
+	KUNIT_CASE(stream_efs_seed),
 	KUNIT_CASE(stream_checksums),
 	KUNIT_CASE(stream_set_refusals),
 	KUNIT_CASE(stream_snapshots),

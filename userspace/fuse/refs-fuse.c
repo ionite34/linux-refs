@@ -90,6 +90,9 @@ struct options {
 	char *offset;
 	unsigned int partition;
 	int rw;
+	char *pfx;		/* -o pfx=FILE (spec 017 T007) */
+	char *pfx_pass_file;
+	int allow_other;	/* allow_other or allow_root was given */
 };
 
 static struct {
@@ -98,6 +101,7 @@ static struct {
 	struct refs_volume *vol;
 	struct refs_ns *ns;
 	struct options o;
+	struct refs_tool_efs efs;	/* -o pfx= */
 	u16 drive;
 	enum refs_map_mode mode;	/* streams= */
 	const char *sdir;		/* the stream folder's name */
@@ -232,14 +236,18 @@ static void node_drop(struct node *n)
 
 static u32 tag_of(const struct refs_entry *e)
 {
-	return e->rec.reparse_tag ? e->rec.reparse_tag : e->ref_reparse_tag;
+	return refs_entry_tag(e);
 }
 
 static bool entry_is_link(const struct refs_entry *e)
 {
-	u32 t = tag_of(e);
+	return refs_entry_ftype(e) == REFS_FT_LINK;
+}
 
-	return t == REFS_TAG_SYMLINK || t == REFS_TAG_JUNCTION;
+/* Windows' AF_UNIX sockets are Linux sockets (spec 018, F-REC-088) */
+static bool is_sock(const struct node *n)
+{
+	return n->kind == NK_REAL && refs_entry_ftype(&n->e) == REFS_FT_SOCK;
 }
 
 /* Symlinks and junctions are Linux symlinks (FR-013, F-REC-087) */
@@ -316,6 +324,9 @@ static void node_stat(struct node *n, struct stat *st)
 	} else if (n->e.is_dir) {
 		st->st_mode = S_IFDIR | (0777 & ~fs.o.dmask);
 		st->st_nlink = 1;	/* unknown: find takes no shortcuts */
+	} else if (is_sock(n)) {
+		st->st_mode = S_IFSOCK | (0666 & ~fs.o.fmask);
+		st->st_nlink = r->link_count ? r->link_count : 1;
 	} else {
 		st->st_mode = S_IFREG | (0666 & ~fs.o.fmask);
 		st->st_nlink = r->link_count ? r->link_count : 1;
@@ -345,6 +356,8 @@ static int fuse_err(int ret)
 	case -ENOMEM:
 	case -ENAMETOOLONG:
 	case -EIO:
+	case -EACCES:	/* an EFS key that does not match (spec 017) */
+	case -ENXIO:	/* opening a socket (spec 018) */
 		break;
 	default:
 		pos = EIO;
@@ -1046,6 +1059,8 @@ static void op_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 				       n->slen, &h->s);
 	else if (n->kind != NK_REAL || n->e.is_dir)
 		ret = -EISDIR;
+	else if (is_sock(n))	/* as Linux answers for a socket */
+		ret = -ENXIO;
 	else
 		ret = refs_stream_open(fs.ns, &n->e, REFS_S_DATA, NULL, 0, &h->s);
 	if (!ret) {
@@ -1489,7 +1504,7 @@ static const struct fuse_lowlevel_ops ops = {
 
 /* ---------- options and main ---------- */
 
-enum { KEY_RW, KEY_HELP, KEY_VERSION };
+enum { KEY_RW, KEY_HELP, KEY_VERSION, KEY_ALLOW };
 
 #define OPT(t, f) { t, offsetof(struct options, f), 1 }
 
@@ -1511,6 +1526,12 @@ static const struct fuse_opt opt_spec[] = {
 	OPT("driveletter=%s", driveletter),
 	OPT("offset=%s", offset),
 	OPT("partition=%u", partition),
+#ifdef REFS_HAVE_EFS
+	OPT("pfx=%s", pfx),
+	OPT("pfx_pass_file=%s", pfx_pass_file),
+#endif
+	FUSE_OPT_KEY("allow_other", KEY_ALLOW),
+	FUSE_OPT_KEY("allow_root", KEY_ALLOW),
 	FUSE_OPT_KEY("rw", KEY_RW),
 	FUSE_OPT_KEY("--help", KEY_HELP),
 	FUSE_OPT_KEY("-h", KEY_HELP),
@@ -1541,6 +1562,12 @@ static const char help[] =
 	"  -o wsl               owner, group and permissions from WSL's metadata\n"
 	"  -o cache_mb=N        cache of verified metadata pages, in MiB\n"
 	"                       (default 64; 0 turns it off)\n"
+#ifdef REFS_HAVE_EFS
+	"  -o pfx=FILE          decrypt EFS-encrypted files with the key in FILE\n"
+	"                       (PKCS#12; the password is asked on the terminal);\n"
+	"                       the mount stays private (no allow_other)\n"
+	"  -o pfx_pass_file=F   read the PFX password from the first line of F\n"
+#endif
 
 	"  -f                   stay in the foreground\n"
 	"  -d                   FUSE debug output (implies -f)\n"
@@ -1558,6 +1585,9 @@ static int opt_proc(void *data, const char *arg, int key,
 	case KEY_RW:
 		fprintf(stderr, "refs-fuse: the mount is always read-only (rw refused)\n");
 		exit(REFS_EXIT_START);
+	case KEY_ALLOW:
+		fs.o.allow_other = 1;
+		return 1;	/* passed on to libfuse */
 	case KEY_HELP:
 		printf("%s%s", usage, help);
 		exit(REFS_EXIT_OK);
@@ -1600,7 +1630,7 @@ static int add_mount_opts(struct fuse_args *args)
 		esc[k++] = image[i];
 	}
 	esc[k] = 0;
-	if (asprintf(&opt, "-oro,default_permissions,subtype=refs-fuse,fsname=%s",
+	if (asprintf(&opt, "-oro,nodev,default_permissions,subtype=refs-fuse,fsname=%s",
 		     esc) < 0) {
 		free(esc);
 		return -1;
@@ -1645,6 +1675,13 @@ static int open_volume(void)
 	if (ret)
 		return ret;
 	ret = refs_volume_open(fs.dev, &oo, &fs.vol);
+	/* the key is loaded once here and wiped at unmount (spec 017 T007) */
+	if (!ret) {
+		fs.efs.pfx = fs.o.pfx;
+		fs.efs.pass_file = fs.o.pfx_pass_file;
+		if (refs_tool_efs_load(&fs.efs, "refs-fuse", fs.vol))
+			return -EINVAL;
+	}
 	if (!ret)
 		ret = refs_ns_open(fs.vol, &fs.ns);
 	if (!ret)
@@ -1730,6 +1767,14 @@ int main(int argc, char **argv)
 			return REFS_EXIT_START;
 		}
 	}
+	/* decrypted data stays private to the user (clarification 3) */
+	if (fs.o.pfx && fs.o.allow_other) {
+		fprintf(stderr, "refs-fuse: %s: %s\n",
+			"pfx= cannot be combined with allow_other or allow_root",
+			"decrypted files stay private to you");
+		return REFS_EXIT_START;
+	}
+	fs.efs.pass_fd = -1;
 	fs.sdir = fs.o.streamdir ? fs.o.streamdir : REFS_MAP_STREAM_DIR;
 	if (!refs_map_name_ok(fs.sdir, strlen(fs.sdir)) ||
 	    !strcmp(fs.sdir, REFS_MAP_OWN)) {
@@ -1774,5 +1819,6 @@ out:
 	refs_ns_close(fs.ns);
 	refs_volume_close(fs.vol);
 	refs_dev_put(fs.dev);
+	refs_tool_efs_free(&fs.efs);
 	return ret;
 }

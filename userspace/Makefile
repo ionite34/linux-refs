@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 1.2.0
+VERSION ?= 1.3.0
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -20,6 +20,11 @@ CODEC_CFLAGS := $(if $(LZ4_OK),-DREFS_HAVE_LZ4 $(shell pkg-config --cflags liblz
 		$(if $(ZSTD_OK),-DREFS_HAVE_ZSTD $(shell pkg-config --cflags libzstd))
 CODEC_LIBS   := $(if $(LZ4_OK),$(shell pkg-config --libs liblz4)) \
 		$(if $(ZSTD_OK),$(shell pkg-config --libs libzstd))
+# EFS decryption (spec 017): libcrypto (OpenSSL 3), optional; without it
+# the tools build without --pfx. REFS_NO_EFS=1 builds without it.
+EFS_OK     := $(if $(REFS_NO_EFS),,$(shell pkg-config --atleast-version=3.0 libcrypto 2>/dev/null && echo y))
+CODEC_CFLAGS += $(if $(EFS_OK),-DREFS_HAVE_EFS -Iefs $(shell pkg-config --cflags libcrypto))
+CODEC_LIBS   += $(if $(EFS_OK),$(shell pkg-config --libs libcrypto))
 ALLCFLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_VERSION='"$(VERSION)"' $(WARN) \
 	     -I$(CORE) -I. $(CODEC_CFLAGS) $(CFLAGS)
 
@@ -29,8 +34,10 @@ CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
 	    $(CORE)/refs_obj.c $(CORE)/refs_volume.c $(CORE)/refs_record.c \
 	    $(CORE)/refs_upcase.c $(CORE)/refs_ns.c $(CORE)/refs_attr.c \
 	    $(CORE)/refs_stream.c $(CORE)/refs_reparse.c $(CORE)/refs_name.c \
-	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_ea.c
-LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c
+	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_ea.c \
+	    $(CORE)/refs_efs.c
+LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c \
+	    $(if $(EFS_OK),efs/refs_efs_key.c)
 TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_util_test.c $(CORE)/tests/refs_crc_test.c \
 	    $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_ref_test.c \
@@ -43,14 +50,15 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_ns_test.c $(CORE)/tests/refs_attr_test.c \
 	    $(CORE)/tests/refs_stream_test.c $(CORE)/tests/refs_reparse_test.c \
 	    $(CORE)/tests/refs_name_test.c $(CORE)/tests/refs_map_test.c \
-	    $(CORE)/tests/refs_ea_test.c \
+	    $(CORE)/tests/refs_ea_test.c $(CORE)/tests/refs_efs_test.c \
 	    $(CORE)/tests/refs_v1x_test.c \
-	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_lab_test.c
+	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_lab_test.c \
+	    $(if $(EFS_OK),tests/refs_efs_key_test.c)
 
 LIB_OBJ  := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(LIB_SRC)))
 TEST_OBJ := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(TEST_SRC)))
 
-vpath %.c $(CORE) $(CORE)/tests . tests
+vpath %.c $(CORE) $(CORE)/tests . tests efs
 
 .PHONY: lib test tools fuzz fuzz-build fuzz-cov clean
 lib: $(B)/librefs.a
@@ -134,7 +142,7 @@ FUZZFLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_FUZZING -g -O1 -I$(CORE) -I. $(CODE
 	     -I../fuzz -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_TIME ?= 10
 FUZZERS := fuzz_dev fuzz_vbr fuzz_supb fuzz_ckpt fuzz_page fuzz_btree fuzz_open fuzz_ns fuzz_data \
-	   fuzz_part fuzz_compress fuzz_ea
+	   fuzz_part fuzz_compress fuzz_ea fuzz_efs
 FUZZ_EXTRA := $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_overlay.c
 
 $(B)/fuzz_%: ../fuzz/fuzz_%.c $(LIB_SRC) $(FUZZ_EXTRA) $(wildcard $(CORE)/*.h) \

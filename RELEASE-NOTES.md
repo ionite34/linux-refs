@@ -1,3 +1,45 @@
+# linux-refs 1.3.0 release notes
+
+Release date: 2026-11-25. Release gate: passed on commit
+4d7103a (2026-11-25), without exceptions. The complete list of what is supported is
+[docs/SUPPORT.md](docs/SUPPORT.md).
+
+1.3 is the first long-term-support series: security problems found in it
+are fixed in 1.3.x releases ([SECURITY.md](SECURITY.md)).
+
+## New in 1.3.0
+
+- **EFS decryption.** EFS-encrypted files (Windows Server 2025 and ReFS
+  3.11 and later can hold them) can now be decrypted by `refs-cat`,
+  `refs-extract` and `refs-fuse` with your own key, exported from Windows
+  as a PFX file: `--pfx FILE` with `--pfx-pass-file FILE` or
+  `--pfx-pass-fd N` (otherwise the password is asked on the terminal
+  without echo), and `-o pfx=FILE` with `-o pfx_pass_file=FILE` for
+  `refs-fuse`. Decrypting only, never encrypting. The password is never
+  taken from an argument or the environment; with `pfx=` the options
+  `allow_other` and `allow_root` are refused. The kernel driver never
+  decrypts: it keeps refusing EFS-encrypted files and contains no
+  cryptography. Any user's or recovery agent's RSA key opens the files it
+  was given for: files shared with several users, files with a recovery
+  agent, and files whose owner has an ECC key (EFS version 4 metadata,
+  through their recovery agent). Verified on volumes written by Windows
+  Server 2025: version 2 and 4 metadata, RSA keys, AES-256 file keys,
+  AES-256-CBC per 512-byte unit. Refused per file: ECC keys themselves (a
+  PFX with an ECC key is not loaded), other algorithms (for example 3DES,
+  which Windows Server 2025 does not write), smart-card protected entries,
+  other metadata versions, and named streams of encrypted files. OpenSSL 3 is an optional build dependency; without it the
+  tools build without the `--pfx` options (`make -C userspace
+  REFS_NO_EFS=1`).
+- **Windows AF_UNIX sockets** (reparse tag 0x80000023) are shown as
+  sockets in both drivers (opening one fails with `ENXIO`, as for any
+  socket) and by `refs-ls` (`sock`, `"type":"socket"`); `refs-extract`
+  skips them with a message. Their raw data stays in
+  `system.refs_reparse`.
+- **`nodev`:** both drivers always mount without device files, so a
+  volume can never open a device of the host.
+
+---
+
 # linux-refs 1.2.0 release notes
 
 Release date: 2026-11-24. Release gate: passed on commit

@@ -26,6 +26,9 @@ XATTR_MAX = 65536
 LINKS = ("symlink", "junction")
 
 
+AF_UNIX = 0x80000023   # F-REC-088, F-REC-090
+
+
 def normalize(entries):
     """Type "reparse" (reparse points other than links) as file or dir"""
     for e in entries:
@@ -33,6 +36,9 @@ def normalize(entries):
             kind = e.get("reparse_kind") or \
                 ("dir" if "directory" in (e.get("attributes") or []) else "file")
             e["type"] = "dir" if kind == "dir" else "file"
+            # Windows' AF_UNIX sockets are Linux sockets (spec 018)
+            if kind != "dir" and int(str(e.get("reparse_tag") or 0), 0) == AF_UNIX:
+                e["type"] = "socket"
             e["raw_reparse"] = e.get("reparse_buffer")
     return entries
 

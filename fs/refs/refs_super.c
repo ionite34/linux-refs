@@ -207,6 +207,8 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi->ra_buf = kvmalloc(REFS_RA_BUF, GFP_KERNEL);
 	sb->s_fs_info = sbi;
 	sb->s_flags |= SB_RDONLY | SB_NOATIME;
+	/* no device node of a volume ever opens a host device (spec 018) */
+	sb->s_iflags |= SB_I_NODEV;
 	sb->s_magic = REFS_SUPER_MAGIC;
 	sb->s_op = &refs_sops;
 	set_default_d_op(sb, &refs_dentry_ops);

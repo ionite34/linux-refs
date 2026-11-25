@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-LS 1 2026-11-24 "linux-refs 1.2.0" "User Commands"
+.TH REFS-LS 1 2026-11-25 "linux-refs 1.3.0" "User Commands"
 .nh
 .SH NAME
 refs-ls \- list directories of a ReFS volume
@@ -38,9 +38,11 @@ never writes to
 Long format, one line per entry:
 .RS
 .IP \(bu 2
-.B file
+.BR file ,
+.B dir
 or
-.BR dir ,
+.B sock
+(a Windows AF_UNIX socket),
 the size in bytes and the last-write time (UTC);
 .IP \(bu 2
 the Windows attributes as letters:
@@ -100,7 +102,9 @@ List subdirectories too, depth first; each line shows the path.
 Junctions and directory symlinks are not followed.
 .TP
 .B \-\-json
-A JSON array with one object per entry: path, name, type, file number,
+A JSON array with one object per entry: path, name, type
+.RB ( file ", " dir " or " socket ),
+file number,
 directory ID, size, allocated size, attributes (also as
 .BR attributes_text ),
 link count, reparse tag, the four times as Windows FILETIME values,

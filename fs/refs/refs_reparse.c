@@ -291,3 +291,39 @@ void refs_reparse_free(struct refs_reparse *r)
 	refs_free(r->buf);
 	memset(r, 0, sizeof(*r));
 }
+
+/**
+ * refs_entry_tag() - the reparse tag of an entry
+ * @e: the entry
+ *
+ * Return: the tag of its record's standard information (+0x54), else of
+ * its name reference (+0x44, F-REC-077), else 0.
+ */
+u32 refs_entry_tag(const struct refs_entry *e)
+{
+	return e->rec.reparse_tag ? e->rec.reparse_tag : e->ref_reparse_tag;
+}
+
+/**
+ * refs_entry_ftype() - the Linux file type of an entry (spec 018)
+ * @e: the entry
+ *
+ * From the tag alone, without reading the reparse buffer: symlinks and
+ * junctions are links (F-REC-087); a file with Windows' AF_UNIX tag is a
+ * socket (F-REC-088, F-REC-090: no data, a 24-byte buffer); every other
+ * tag leaves the entry a plain file or directory, as in 1.0.
+ *
+ * Return: the type.
+ */
+enum refs_ftype refs_entry_ftype(const struct refs_entry *e)
+{
+	u32 tag = refs_entry_tag(e);
+
+	if (tag == REFS_TAG_SYMLINK || tag == REFS_TAG_JUNCTION)
+		return REFS_FT_LINK;
+	if (e->is_dir)
+		return REFS_FT_DIR;
+	if (tag == REFS_TAG_AF_UNIX)
+		return REFS_FT_SOCK;
+	return REFS_FT_REG;
+}

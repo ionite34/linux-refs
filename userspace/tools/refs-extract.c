@@ -79,7 +79,8 @@ static struct refs_tool tool = {
 		"  --force            replace existing files in DEST\n"
 		"  --keep-partial     keep what was read of a failing file as\n"
 		"                     NAME.partial instead of removing it\n"
-		"  --json             print the summary as a JSON object\n",
+		"  --json             print the summary as a JSON object\n"
+		REFS_TOOL_EFS_HELP,
 };
 
 struct hardlink {
@@ -92,6 +93,7 @@ struct counts {
 	u64 files, dirs, links, hardlinks, streams, bytes, failed, escaped;
 	u64 eas;
 	u64 snapshots;
+	u64 sockets;	/* skipped (spec 018, clarification 3) */
 };
 
 struct ctx {
@@ -665,6 +667,13 @@ static void extract_entry(struct ctx *c, int dirfd, const char *name,
 		       e->rec_err);
 		return;
 	}
+	/* a socket cannot be recreated: skipped with a message (spec 018) */
+	if (refs_entry_ftype(e) == REFS_FT_SOCK) {
+		fprintf(stderr, "refs-extract: %s: an AF_UNIX socket, skipped\n",
+			path);
+		c->n.sockets++;
+		return;
+	}
 	if (tag) {
 		ret = make_link(c, dirfd, name, path, e);
 		if (ret <= 0) {
@@ -849,6 +858,8 @@ static void summary(const struct ctx *c)
 			printf(",\"eas\":%" PRIu64, n->eas);
 		if (c->snapshots)
 			printf(",\"snapshots\":%" PRIu64, n->snapshots);
+		if (n->sockets)
+			printf(",\"sockets_skipped\":%" PRIu64, n->sockets);
 		printf("}\n");
 		return;
 	}
@@ -857,6 +868,8 @@ static void summary(const struct ctx *c)
 	       n->files, n->dirs, n->links, n->hardlinks, n->streams);
 	if (c->snapshots)
 		printf("%" PRIu64 " snapshots, ", n->snapshots);
+	if (n->sockets)
+		printf("%" PRIu64 " sockets skipped, ", n->sockets);
 	printf("%" PRIu64 " bytes; %" PRIu64 " not copied%s\n", n->bytes,
 	       n->failed, n->escaped ? ", some names escaped" : "");
 }
@@ -872,11 +885,17 @@ int main(int argc, char **argv)
 		{ "xattrs", no_argument, NULL, 'x' },
 		{ "wsl", no_argument, NULL, 'w' },
 		{ "snapshots", no_argument, NULL, 'S' },
+#ifdef REFS_HAVE_EFS
+		{ "pfx", required_argument, NULL, REFS_TOOL_OPT_PFX },
+		{ "pfx-pass-file", required_argument, NULL, REFS_TOOL_OPT_PFX_FILE },
+		{ "pfx-pass-fd", required_argument, NULL, REFS_TOOL_OPT_PFX_FD },
+#endif
 		{}
 	};
 	static u8 stored[2 * REFS_NS_NAME_MAX];
 	static char path[PATH_MAX_BYTES], name[NAME_BYTES];
 	struct ctx c = { .destfd = -1 };
+	struct refs_tool_efs efs = { .pass_fd = -1 };
 	struct refs_dev *dev = NULL;
 	struct refs_volume *vol = NULL;
 	struct refs_entry e;
@@ -884,6 +903,11 @@ int main(int argc, char **argv)
 	int opt, ret, fd;
 
 	while ((opt = refs_tool_getopt(&tool, argc, argv, "", lopts)) != -1) {
+		ret = refs_tool_efs_opt(&efs, opt, optarg);
+		if (ret < 0)
+			refs_tool_usage(&tool);
+		if (ret)
+			continue;
 		switch (opt) {
 		case 's':
 			c.streams = true;
@@ -936,6 +960,11 @@ int main(int argc, char **argv)
 	if (refs_tool_open(&tool, argv[optind], &dev))
 		return REFS_EXIT_START;
 	ret = refs_volume_open(dev, NULL, &vol);
+	if (!ret && refs_tool_efs_load(&efs, "refs-extract", vol)) {
+		refs_volume_close(vol);
+		refs_dev_put(dev);
+		return REFS_EXIT_START;
+	}
 	if (!ret)
 		ret = refs_ns_open(vol, &c.ns);
 	if (ret) {
@@ -964,6 +993,7 @@ int main(int argc, char **argv)
 	refs_ns_close(c.ns);
 	refs_volume_close(vol);
 	refs_dev_put(dev);
+	refs_tool_efs_free(&efs);
 	close(c.destfd);
 	free(c.buf);
 	free(c.visited);

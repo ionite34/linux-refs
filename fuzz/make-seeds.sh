@@ -9,11 +9,14 @@ B=userspace/build
 out=fuzz/corpus
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+"$B/rb-write" 0 efs2 "$tmp/efs2"		# spec 017 T010
+"$B/rb-write" 0 efs4 "$tmp/efs4"
 for l in 0 1 2 3 4 5 6 7; do		# 6, 7: 3.1 (spec 011)
 	"$B/rb-write" "$l" ok "$tmp/v$l.img"
 	for k in 0 1 2 3 4; do			# fuzz_data seed records
 		"$B/rb-write" "$l" "rec$k" "$tmp/rec$l-$k"
 	done
+	"$B/rb-write" "$l" recefs "$tmp/recefs$l"	# EFS (spec 017 T008)
 	for p in 1 3; do			# with EAs (spec 015 T006)
 		"$B/rb-write" "$l" "rea$p" "$tmp/rea$l-$p"
 	done
@@ -107,6 +110,10 @@ for l in range(NL):
     for k in range(5):
         put("fuzz_data", "rec%d-%d" % (l, k),
             bytes([l]) + open(os.path.join(tmp, "rec%d-%d" % (l, k)), "rb").read())
+# records of an EFS-encrypted file (spec 017 T008)
+for l in range(NL):
+    put("fuzz_data", "recefs-%d" % l,
+        bytes([l]) + open(os.path.join(tmp, "recefs%d" % l), "rb").read())
 # records with EAs, the list in 1 and 3 rows (spec 015 T006)
 for l in range(NL):
     for p in (1, 3):
@@ -170,6 +177,29 @@ put("fuzz_ea", "wsl", ea_values([(b"$LXUID", 0, struct.pack("<I", 1000)),
 put("fuzz_ea", "need", ea_values([(b"USER.A", 0x80, b"x"), (b"USER.B", 0, b"")]))
 put("fuzz_ea", "big", ea_values([(b"USER.BIG", 0, bytes(range(256)) * 16)]))
 put("fuzz_ea", "longname", ea_values([(b"N" * 241, 0, b"v")]))
+
+# fuzz_efs (spec 017 T002): a whole $EFS value in the layout of
+# F-FEAT-043 (invented thumbprint and key), and forms it refuses
+def efs_value(nddf=1, drf=0, keylen=0x100, ctype=3, thumblen=20):
+    tb = struct.pack("<IIIII", 0x14, thumblen, 0, 0, 0) + bytes(range(0xA0, 0xA0 + thumblen))
+    cred = struct.pack("<IIIII", 0x30 + len(tb), 0x14, ctype, len(tb), 0x30) + bytes(28) + tb
+    ent = struct.pack("<IIIII", 0x14 + len(cred) + keylen, 0x14, keylen, 0x14 + len(cred), 0)
+    ent += cred + bytes(i & 0xFF for i in range(keylen))
+    lst = struct.pack("<I", nddf) + ent * max(nddf, 1)
+    body = bytearray(0x54) + lst
+    struct.pack_into("<IIII", body, 0, len(body), 0, 2, 0)
+    body[0x10:0x20] = bytes(range(0x40, 0x50))
+    struct.pack_into("<II", body, 0x40, 0x54, drf)
+    return struct.pack("<IIH2x", 0, len(body), 12) + bytes(body)
+
+
+put("fuzz_efs", "one-ddf", efs_value())
+put("fuzz_efs", "rsa4096", efs_value(keylen=0x200))
+put("fuzz_efs", "drf", efs_value(drf=0x54))
+put("fuzz_efs", "cred-type", efs_value(ctype=2))
+put("fuzz_efs", "v2-three", open(os.path.join(tmp, "efs2"), "rb").read())
+put("fuzz_efs", "v4", open(os.path.join(tmp, "efs4"), "rb").read())
+put("fuzz_efs", "fek", struct.pack("<IIII", 32, 32, 0x6610, 0) + bytes(range(32)))
 
 # fuzz_dev: offset, length, bytes
 put("fuzz_dev", "small", struct.pack("<QQ", 4, 8) + bytes(range(32)))

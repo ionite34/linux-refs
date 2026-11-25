@@ -410,3 +410,43 @@ commit 0f112c9, 2026-11-24, with one accepted known issue, below):
   with Windows' content, through both drivers and `refs-extract
   --snapshots`; the extended attribute volumes show every EA as an xattr.
   A twelfth fuzz harness, `fuzz_ea`, drives the EA parser.
+
+## 13. New in 1.3
+
+What release 1.3 added to the tests, and its release gate (passed on
+commit 4d7103a, 2026-11-25, without exceptions):
+
+- **The release gate.** `checks` (25 of 25: quality, unit and image
+  tests, the facts check, every test kernel built, the lab passes on
+  6.18, 6.18.64, 7.0.14 and 7.3.5 built in and as modules and under
+  KASAN, and the benchmark against 1.2.0's stored numbers: nothing slower)
+  and the four fuzzing segments with the budget of 1.1 and 1.2 (15 minutes
+  per harness, 20,000 mutated volumes per kernel campaign). The thirteen
+  userspace harnesses ran 6.98 billion inputs (`fuzz_efs` alone 1.47
+  billion); the kernel campaigns tried 27,730 volumes each (7,730 corpus
+  volumes and 20,000 mutated ones), 14,023 of them mounted and read in
+  full on the KASAN kernel and 16,978 on the fuzz kernel. No finding.
+- **EFS decryption.** Three lab volumes made by Windows Server 2025 with
+  their test keys (made for the lab, invented data): one user; users,
+  a recovery agent, ECC user keys (metadata version 4); two users and a
+  recovery agent. `make itest` reads each with every one of its keys
+  through `refs-cat`, `refs-extract` and `refs-fuse`: every file a key
+  opens equals the Windows manifest, every other one is refused (never
+  read wrong), and an ECC key is refused at start. A unit suite makes its
+  own RSA keys and certificates and encrypts test data the way Windows
+  does (both metadata versions, recovery agents, damaged and wrong keys);
+  the stream layer is tested with a fake decryptor that would show any
+  wrong offset, partial unit or decrypted hole. A thirteenth fuzz harness,
+  `fuzz_efs`, drives the `$EFS` parser and the key block checks, and
+  `fuzz_data` reads encrypted builder records through a fake decryptor.
+  An independent review of the key handling found no memory-safety or
+  wrong-data problem; its smaller findings (a limit of about 60 open
+  encrypted files in `refs-fuse`, wiping, a dump guard) were fixed. Builds
+  without OpenSSL pass the unit tests and have no `--pfx` options.
+- **Windows sockets.** The AF_UNIX sockets of two lab volumes show as
+  sockets through both drivers (opening one fails with `ENXIO`) and are
+  skipped by `refs-extract`; both drivers mount with `nodev`.
+- **The 1.2 known issue.** Six alternating runs of 1.1 and 1.2 measured
+  the cold-`stat` difference at about 4 % (a cold tree walk about 7 %),
+  below the gate's limit; it came with the ReFS 1.x code and has no
+  single costly step (release notes of 1.2.0).

@@ -43,6 +43,48 @@ struct refs_tool {
 	bool list;
 };
 
+/**
+ * struct refs_tool_efs - EFS decryption options of a tool (spec 017 T006)
+ * @pfx: --pfx FILE, the user's key (PKCS#12), or NULL
+ * @pass_file: --pfx-pass-file FILE, or NULL
+ * @pass_fd: --pfx-pass-fd N, or -1
+ * @key: the loaded key
+ *
+ * The options exist only when built with OpenSSL (REFS_HAVE_EFS); the
+ * password never comes from an argument or the environment.
+ */
+struct refs_tool_efs {
+	const char *pfx;
+	const char *pass_file;
+	int pass_fd;
+	struct refs_efs_key *key;
+};
+
+#define REFS_TOOL_OPT_PFX	0x200
+#define REFS_TOOL_OPT_PFX_FILE	0x201
+#define REFS_TOOL_OPT_PFX_FD	0x202
+
+/*
+ * The options themselves are listed in each tool's option table, inside
+ * #ifdef REFS_HAVE_EFS (a macro for table entries is not checkpatch-clean)
+ */
+#ifdef REFS_HAVE_EFS
+#define REFS_TOOL_EFS_HELP \
+	"  --pfx FILE         decrypt EFS-encrypted files with the key in FILE\n" \
+	"                     (PKCS#12); the password is asked on the terminal\n" \
+	"  --pfx-pass-file F  read the PFX password from the first line of F\n" \
+	"  --pfx-pass-fd N    read the PFX password from descriptor N\n"
+#else
+#define REFS_TOOL_EFS_HELP ""
+#endif
+
+struct refs_volume;
+
+int refs_tool_efs_opt(struct refs_tool_efs *e, int opt, const char *arg);
+int refs_tool_efs_load(struct refs_tool_efs *e, const char *name,
+		       struct refs_volume *vol);
+void refs_tool_efs_free(struct refs_tool_efs *e);
+
 int refs_tool_getopt(struct refs_tool *t, int argc, char **argv,
 		     const char *shortopts, const struct option *lopts);
 __noreturn void refs_tool_usage(const struct refs_tool *t);

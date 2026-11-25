@@ -85,9 +85,11 @@ root, which mirrors the directory tree: a file's streams are in
 too. Streams up to 64 KiB are also
 xattrs `user.<stream>`. The Windows attributes are `system.dos_attrib`,
 `system.ntfs_attrib` and `system.ntfs_attrib_be`, as ntfs3 offers them
-(not listed by `listxattr`); a reparse point other than a link (an AF_UNIX
-socket, a cloud placeholder, a third-party tag) shows as a plain file or
-directory with its raw data in `system.refs_reparse`. Options:
+(not listed by `listxattr`); a Windows AF_UNIX socket shows as a socket
+(new in 1.3; opening it fails with `ENXIO`, as for any socket), and any
+other reparse point (a cloud placeholder, a third-party tag) as a plain
+file or directory; both keep their raw data in `system.refs_reparse`.
+Both drivers always mount with `nodev`. Options:
 `streams=folder|xattr|none` (default `folder`: the folder and the xattrs),
 `streamdir=NAME` (another folder name; the folder is also hidden when the
 volume has a real top-level entry of that name), and `nocsum` (recovery:
@@ -145,6 +147,55 @@ metadata blocks instead of containers. A 1.x volume that was not shut
 down cleanly (the machine lost power or the disk was pulled) is read as
 of its newest checkpoint with a warning: data that was flushed is there,
 but renames of its last few seconds can be missing.
+
+## EFS-encrypted files
+
+Windows Server 2025 (ReFS 3.11 and later) can hold EFS-encrypted files.
+Without a key they are refused per file, as before (the message says the
+file "uses a form this reader does not support"), and their names, sizes,
+times and attributes are still listed. With your own key, exported from
+Windows as a PKCS#12 (`.pfx`) file, `refs-cat`, `refs-extract` and
+`refs-fuse` decrypt them (new in 1.3). They only decrypt, never encrypt.
+The kernel driver never decrypts and keeps refusing these files.
+
+Export the key on Windows in one of two ways:
+
+- `certmgr.msc`, then Personal > Certificates, select the EFS certificate,
+  All Tasks > Export, choose "Yes, export the private key" and the PFX
+  format, and set a password;
+- or run `cipher /x` in a command prompt: it exports the current EFS
+  certificate and key to a `.pfx` file.
+
+Then:
+
+```
+refs-cat --pfx ~/efs-key.pfx disk.img /Users/data/report.txt > report.txt
+refs-extract --pfx key.pfx --pfx-pass-file pass.txt disk.img / /mnt/restore
+refs-fuse -o pfx=key.pfx disk.img /mnt/refs
+```
+
+Options of `refs-cat` and `refs-extract`:
+
+- `--pfx FILE`: the PFX file with your key.
+- `--pfx-pass-file FILE`: read the password from the first line of FILE.
+- `--pfx-pass-fd N`: read the password from file descriptor N.
+
+Without the two password options the password is asked on the terminal,
+without echo. It is never taken from a command-line argument or an
+environment variable. Options of `refs-fuse`: `-o pfx=FILE` and
+`-o pfx_pass_file=FILE`. With `pfx=`, the options `allow_other` and
+`allow_root` are refused, so the decrypted files stay private to the user
+who mounted. The key is loaded once at mount and wiped at unmount.
+
+A wrong password stops the tool at the start with "wrong password, or a
+PFX this build cannot read". A key that does not match a file gives
+"permission denied" for that file (the log line says "the key does not
+match"). A file in a form that is not supported (see
+[SUPPORT.md](SUPPORT.md)) stays refused; the rest of the volume stays
+readable.
+
+This needs OpenSSL 3 at build time (see [INSTALL.md](../INSTALL.md));
+without it the tools and `refs-fuse` have no `--pfx` options.
 
 ## Images and partitions
 

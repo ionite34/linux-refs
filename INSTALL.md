@@ -31,11 +31,11 @@ Commands starting with `$` run as your normal user, commands starting with
 
 ## Step 1: get the source
 
-Download the release archive `linux-refs-1.2.0.tar.gz` from the releases
+Download the release archive `linux-refs-1.3.0.tar.gz` from the releases
 page and unpack it, or clone the repository at the release tag:
 
 ```
-$ git clone --branch v1.2.0 https://github.com/nvaert1986/linux-refs.git
+$ git clone --branch v1.3.0 https://github.com/nvaert1986/linux-refs.git
 $ cd linux-refs
 ```
 
@@ -50,6 +50,14 @@ For the tools and the FUSE driver:
 | openSUSE | `# zypper install gcc make pkg-config fuse3-devel fuse3 liblz4-devel libzstd-devel` |
 | Arch Linux | `# pacman -S --needed base-devel fuse3 lz4 zstd` |
 | Gentoo | `# emerge --ask --noreplace sys-fs/fuse:3 virtual/pkgconfig app-arch/lz4 app-arch/zstd` |
+
+For EFS decryption (release 1.3) the tools and `refs-fuse` also use
+OpenSSL 3 (libcrypto), found with `pkg-config`. It is optional: without it
+they build without the `--pfx` options and nothing else changes (also
+`make -C userspace REFS_NO_EFS=1`). The packages are `libssl-dev` (build)
+and `libssl3` (run) on Debian and Ubuntu, `openssl-devel` on Fedora,
+`openssl` on Arch Linux and `dev-libs/openssl` on Gentoo. The kernel
+driver contains no cryptography and needs none of this.
 
 Leave out the FUSE packages if you do not want `refs-fuse`: the tools build
 without them. The LZ4 and ZSTD libraries are for compressed files (ReFS

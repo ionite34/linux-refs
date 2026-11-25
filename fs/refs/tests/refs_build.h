@@ -147,6 +147,37 @@ struct rb_ea {
 #define RB_EA_INFO_LEN	20	/* 0xD0 value: header + 8 bytes */
 u32 rb_ea_list(const struct rb_ea *in, u32 n, u8 *list, u8 *info);
 u32 rb_seed_ea_record(u8 *out, const struct refs_bparams *bp, u32 parts);
+
+/*
+ * A $EFS value in the layout of F-FEAT-043 (spec 017): one DDF entry for
+ * @thumb (20 bytes) with @wrapped as its wrapped key; RB_EFS_VAL_LEN(n)
+ * bytes for a key of n bytes
+ */
+#define RB_EFS_ENT_KEY		0x80	/* the wrapped key in the entry */
+#define RB_EFS_ENT_LEN(n)	(RB_EFS_ENT_KEY + (n))
+#define RB_EFS_BODY_LEN(n)	(0x58 + RB_EFS_ENT_LEN(n))
+#define RB_EFS_VAL_LEN(n)	(0x0C + RB_EFS_BODY_LEN(n))
+u32 rb_efs_value(u8 *v, const u8 *thumb, const u8 *wrapped, u32 wrapped_len);
+u32 rb_seed_efs_record(u8 *out, const struct refs_bparams *bp);
+
+/*
+ * A $EFS entry for rb_efs_value_v2() and rb_efs_value_v4(): @thumb (20
+ * bytes), @wrapped (@wrapped_len bytes; for version 4 with @prot 2 the
+ * RSA-wrapped master key, with another @prot an invented 40-byte key
+ * agreement value), in the DRF list when @drf
+ */
+struct rb_efs_ent {
+	const u8 *thumb;
+	const u8 *wrapped;
+	u32 wrapped_len;
+	u16 prot;
+	bool drf;
+};
+
+#define RB_EFS_MAX	4096	/* room for any value the builders make */
+u32 rb_efs_value_v2(u8 *v, const struct rb_efs_ent *e, u32 n);
+u32 rb_efs_value_v4(u8 *v, u32 alg, const u8 *wfek, const u8 *wiv,
+		    const struct rb_efs_ent *e, u32 n);
 int rb_stream_table_ml(u8 *vol, const struct refs_bparams *bp, bool form34,
 		       const struct rb_ext *e, u32 n, const struct rb_sum *sum,
 		       u64 table_id, u64 first_lcn, u64 limit_lcn, u64 vdelta,

@@ -1,0 +1,8 @@
+{
+  "_comment": "spec 017: per EFS lab image and test key, how many files of the manifest read equal through refs-cat --pfx (encrypted files the key opens plus every plain file); every other file must be refused, never read wrong. A key listed as null cannot be loaded (an ECC key: F-FEAT-068) and must stop the tool at start.",
+  "exp078_after": {"exp078_user.pfx": 21, "exp078_dra.pfx": 10},
+  "exp115_after": {"exp115_dra.pfx": 20, "exp115_user1.pfx": 16,
+                   "exp115_user2.pfx": 4, "exp115_userecc.pfx": null},
+  "exp119_after": {"exp119_dra.pfx": 8, "exp119_user1.pfx": 8,
+                   "exp119_user2.pfx": 8}
+}

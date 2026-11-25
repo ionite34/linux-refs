@@ -49,6 +49,8 @@ typedef int64_t s64;
 #define __noreturn __attribute__((noreturn))
 #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+/* the kernel's wipe that the compiler may not drop (glibc 2.25 and later) */
+#define memzero_explicit(p, n) explicit_bzero(p, n)
 
 #endif /* __KERNEL__ */
 
