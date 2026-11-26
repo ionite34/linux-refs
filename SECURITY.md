@@ -13,16 +13,19 @@ first, then the problem is described in the release notes.
 
 ## Supported releases
 
-Releases before 1.3 get no separate fix releases: a security problem found
-in them is fixed in the next release, so please use the newest one. From
-1.3.0 on, the 1.3 series receives security fixes (1.3.x); it is planned
-as the long-term-support series. The newest release (1.4.x) gets them too.
+The 1.4 series is the long-term-support series: it receives security
+fixes (1.4.x). 1.4 has the same driver, FUSE driver and tools as 1.3, so
+1.3 users move to 1.4.x for fixes. The long-term support is planned to move
+on to 1.5 once that is released, the completed read-only version, while
+the work on 2.0 goes on. Older releases get no separate fix releases: a
+security problem found in them is fixed in the supported series, so please
+use it.
 
 | Release | Security fixes |
 |---|---|
-| 1.4.x | yes, from 1.4.0 (the newest release) |
-| 1.3.x | yes, from 1.3.0 (planned long-term support) |
-| 1.2.x | no: fixed in the next release |
+| 1.4.x | yes, from 1.4.0 (long-term support) |
+| 1.3.x | no: fixed in 1.4.x (the same code) |
+| 1.2.x | no |
 | 1.1.x | no |
 | 1.0.x | no |
 

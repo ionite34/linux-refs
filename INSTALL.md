@@ -52,7 +52,7 @@ For the tools and the FUSE driver:
 | Gentoo | `# emerge --ask --noreplace sys-fs/fuse:3 virtual/pkgconfig app-arch/lz4 app-arch/zstd` |
 
 For EFS decryption (release 1.3) the tools and `refs-fuse` also use
-OpenSSL 3 (libcrypto), found with `pkg-config`. It is optional: without it
+OpenSSL 3 or 4 (libcrypto), found with `pkg-config`. It is optional: without it
 they build without the `--pfx` options and nothing else changes (also
 `make -C userspace REFS_NO_EFS=1`). The packages are `libssl-dev` (build)
 and `libssl3` (run) on Debian and Ubuntu, `openssl-devel` on Fedora,

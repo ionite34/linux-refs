@@ -13,8 +13,8 @@ files off them, without Windows. It comes as:
 
 All three share the same core code, so they see a volume the same way.
 
-**Status:** release 1.4.0: ReFS on Storage Spaces. 1.3 stays the
-long-term-support series (security fixes for 1.3.x,
+**Status:** release 1.4.0: ReFS on Storage Spaces. 1.4 is the
+long-term-support series (security fixes for 1.4.x,
 [SECURITY.md](SECURITY.md)). Release gate: passed
 ([docs/TESTING.md](docs/TESTING.md), section 14).
 
@@ -109,9 +109,8 @@ linux-refs was written with the assistance of Claude AI (Anthropic).
 Released: 1.0 (ReFS 3.4 to 3.14), 1.1 (ReFS 3.1, compressed files,
 faster metadata reads), 1.2 (ReFS 1.x, stream snapshots as files,
 extended attributes), 1.3 (EFS decryption with your own key in the
-tools and FUSE, Windows sockets; the long-term-support series) and 1.4
-(ReFS on Storage Spaces through the separate project
-linux-storage-spaces).
+tools and FUSE, Windows sockets) and 1.4 (ReFS on Storage Spaces through
+the separate project linux-storage-spaces; the long-term-support series).
 
 - **1.5:** forensics (the volume as of its older checkpoint, deleted
   files recovered where intact, timelines from the redo log and the

@@ -5,8 +5,10 @@ Release date: 2026-11-26. Release gate: passed on commit 1537cea
 4d7103a), as the code is unchanged. The complete list of
 what is supported is [docs/SUPPORT.md](docs/SUPPORT.md).
 
-1.3 stays the long-term-support series ([SECURITY.md](SECURITY.md)); 1.4
-adds ReFS on Storage Spaces.
+1.4 is the long-term-support series ([SECURITY.md](SECURITY.md)): it has
+the same driver, FUSE driver and tools as 1.3 and adds ReFS on Storage
+Spaces. (Changed 2026-11-26: at its release this said 1.3 stays the
+long-term-support series; security fixes are made in 1.4.x instead.)
 
 ## New in 1.4.0
 
@@ -39,7 +41,9 @@ Release date: 2026-11-25. Release gate: passed on commit
 [docs/SUPPORT.md](docs/SUPPORT.md).
 
 1.3 is the first long-term-support series: security problems found in it
-are fixed in 1.3.x releases ([SECURITY.md](SECURITY.md)).
+are fixed in 1.3.x releases ([SECURITY.md](SECURITY.md)). (Changed
+2026-11-26: the long-term support moved to 1.4, which has the same code;
+fixes are made in 1.4.x.)
 
 ## New in 1.3.0
 
