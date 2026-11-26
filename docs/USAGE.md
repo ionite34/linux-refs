@@ -16,6 +16,9 @@ without root:
 | `refs-ls` | Lists directories, with `-l` attributes, link targets and named streams, `-R`, `--json` |
 | `refs-cat` | Writes a file, named stream or snapshot to stdout, or its SHA-256 |
 | `refs-extract` | Copies files or whole trees out of a volume: data, holes, times, hard links, links, named streams |
+| `refs-recover` | Finds deleted files in the old copies of directory pages and copies them out, each with a status (new in 1.5) |
+| `refs-log` | Lists what the redo log records after the newest checkpoint: the last changes before a crash or power loss (new in 1.5) |
+| `refs-usn` | Lists the change journal (USN journal), where it is on: every change to every file, oldest first (new in 1.5) |
 
 ```
 refs-info disk.vhd
@@ -64,7 +67,7 @@ TREE` adds `fs/refs` to a kernel tree; `CONFIG_REFS_FS`). Every mount is
 read-only: a `rw` mount or a remount to `rw` is refused, and nothing is
 ever written to the device. Options: `uid=`, `gid=`, `umask=`, `fmask=`,
 `dmask=` (owner and modes), `driveletter=X` (absolute link targets on that
-drive point into the mount), `force_version` (try a 3.x version outside 3.4
+drive point into the mount), `force_version` (try a 3.x version outside 3.1
 to 3.14; logged), `streams=`, `streamdir=` and `nocsum` (below), and
 `cache_mb=N` (the cache of verified metadata pages, 64 MiB by default, 0
 for none). What `ls`, `cp`, `rsync`, `tar` and `find` see is the
@@ -73,7 +76,8 @@ with the creation time as the birth time (`statx`), hard links as one
 inode, symlinks and junctions, sparse files with `SEEK_DATA`/`SEEK_HOLE`.
 A file that cannot be read correctly fails with `EIO` or `EOPNOTSUPP` for
 that file only, with a rate-limited kernel log line naming it. For an
-image file, use a loop device (`losetup -rP`) or `qemu-nbd --read-only`.
+image file, use a loop device (`losetup -rP`) or, for VHDX, VHD and qcow2,
+`qemu-nbd --read-only` (the tools and `refs-fuse` read those directly).
 
 ## Streams and Windows attributes
 
@@ -199,20 +203,51 @@ without it the tools and `refs-fuse` have no `--pfx` options.
 
 ## Images and partitions
 
-All tools take the same `IMAGE`: a partition (block device or image), a raw
-disk image, a whole disk, or a fixed VHD, with a GPT or MBR partition
-table and 512- or 4096-byte sectors. The ReFS partition is found by itself
-(by its boot record, never by the partition type); with none or several the
-tool stops and lists them. `--partitions` lists the partitions, `--partition
-N` picks one, `--offset BYTES` gives the start by hand. `--cache-mb N` (and
-`-o cache_mb=N` for `refs-fuse`) sets the cache of verified metadata pages,
-64 MiB by default, 0 for none; a page is reused only for the same location
-and the same expected checksum. VHDX, qcow2 and
-dynamic VHD images are exposed read-only first:
+All tools take the same `IMAGE`: a partition (block device or image), a whole
+disk, or a disk image, with a GPT or MBR partition table and 512- or
+4096-byte sectors. The ReFS partition is found by itself (by its boot
+record, never by the partition type); with none or several the tool stops
+and lists them. `--partitions` lists the partitions, `--partition N` picks
+one, `--offset BYTES` gives the start by hand. `--cache-mb N` (and `-o
+cache_mb=N` for `refs-fuse`) sets the cache of verified metadata pages, 64
+MiB by default, 0 for none; a page is reused only for the same location and
+the same expected checksum.
+
+Disk images are read directly by the tools and `refs-fuse`, as a normal
+user (new in 1.5), recognised by their contents:
+
+| Container | What is read |
+|---|---|
+| Raw | the file as it is |
+| VHD | fixed, dynamic and differencing (Virtual PC, Hyper-V, Azure) |
+| VHDX | fixed, dynamic and differencing (Hyper-V checkpoints, `.avhdx`); a log left by a VM that was not shut down cleanly is applied in memory |
+| qcow2 | versions 2 and 3 (QEMU/KVM, Proxmox): zero clusters, compressed clusters (deflate, zstd), subclusters, backing files |
+
+A differencing image is read with its parents: each is looked for where the
+image says (relative to the image's folder), then by its file name next to
+the image, and its identity is checked (VHDX, VHD). `--parent FILE` names
+it by hand (repeat it for further levels; `-o parent=FILE` for
+`refs-fuse`). `--raw` reads a file as it is (`-o raw`). Images, parents
+and backing files are only ever opened read-only. Refused, with a message:
+encrypted qcow2 images, qcow2 images with an external data file, and
+anything outside the formats' documents. `refs-info --partitions` shows the
+container first:
+
+```
+$ refs-info --partitions server.qcow2
+server.qcow2: qcow2 image, virtual disk 2147483648 bytes, clusters 65536 bytes
+server.qcow2: GPT, 512-byte sectors
+  NR           START           SIZE  TYPE                                  CONTENT
+  1            17408       16759808  E3C9E316-0B5C-4DB8-817D-F92DF00215AE  not ReFS  Microsoft reserved partition
+  2         16777216     2130640896  EBD0A0A2-B9E5-4433-87C0-68B6B72699C7  ReFS 3.4  Basic data partition
+```
+
+Other formats (VMDK, VDI), and any image for the kernel driver, are exposed
+as a block device first, read-only:
 
 ```
 modprobe nbd
-qemu-nbd --read-only --connect=/dev/nbd0 disk.vhdx
+qemu-nbd --read-only --connect=/dev/nbd0 disk.vmdk
 refs-ls -l /dev/nbd0
 qemu-nbd --disconnect /dev/nbd0
 ```
@@ -220,6 +255,98 @@ qemu-nbd --disconnect /dev/nbd0
 All tools take `--help` and `--version` and exit with 0 (done), 1 (something
 was not found, read or copied; reported on stderr) or 2 (cannot start).
 Nothing is ever written to `IMAGE`.
+
+## Volumes that were not shut down cleanly
+
+A volume that was in use when its machine lost power, crashed or was
+copied while mounted is read as of its newest checkpoint: the changes of
+about the last 30 seconds are not visible. `refs-info` says which it is
+(`Shut down cleanly: no`, and `clean_shutdown` in `--json`; from 1.5 for
+ReFS 3.x too). Two ways to look further: the older checkpoint (below) and,
+for deleted files, `refs-recover`. `refs-log` (new in 1.5, ReFS 3.4, 3.7
+and 3.14) lists what the volume's redo log recorded after the newest
+checkpoint, oldest first: files and folders created, deleted, renamed or
+moved, new sizes and times, data allocated; each with its log position,
+the operation and the table it changes (object IDs, names, keys). It lists,
+it does not apply: the tools still show the volume as of its checkpoint.
+`--all` also lists the older entries the checkpoint already holds.
+
+```
+refs-log disk.vhdx
++ 0x01000003bb  allocate range             object 0x705 / name "n165.bin" / key ...
++ 0x01000003bc  set root payload           object 0x705 / name "n165.bin"  size 6048, written 2026-11-20T13:24:12Z
+```
+
+## The older checkpoint
+
+A ReFS volume keeps two checkpoints, and the tools read the newest. With
+`--checkpoint older` (`-o checkpoint=older` for `refs-fuse`) they read the
+volume as of the older one, the state Windows recorded one step before
+(new in 1.5, ReFS 3.1 to 3.4, 3.7 and 3.14). On a volume that was shut down cleanly both
+show the same files. On one that was cut off while being written to, the
+older checkpoint can show files as they were some seconds earlier, and
+files created, renamed or deleted in between differently; each file it
+shows is complete, as Windows had confirmed it. Both checkpoints must be
+intact, otherwise the tool stops; `refs-info` names the copy in use and
+both clocks:
+
+```
+refs-info --checkpoint older disk.vhdx | grep -A2 Checkpoint
+refs-extract --checkpoint older disk.vhdx /Data /srv/earlier
+```
+
+## Deleted files (refs-recover)
+
+ReFS never overwrites its metadata in place: a changed directory page is
+written somewhere new and the old copy stays on the disk until the space
+is needed again. A deleted file's name, record and data clusters often
+survive in those copies, and its data until other files take the
+clusters. `refs-recover` (new in 1.5, ReFS 3.4, 3.7 and 3.14) reads every
+cluster of the volume, keeps the pages that pass the normal checks, and
+takes from old directory pages every file that is no longer in the
+current tree:
+
+```
+refs-recover disk.vhdx                    # list: status, size, path
+refs-recover disk.vhdx /srv/recovered     # copy, with refs-recover.json
+```
+
+Each file gets a status. **complete**: every byte read and its integrity
+checksums matched. **unverified**: every byte read, but the file has no
+checksums (the default on ReFS), so nothing proves the clusters still hold
+its data. **partial**: some clusters are used by other data now (zeros in
+the copy). **overwritten**: nothing of the data is left (listed, not
+copied). **unreadable**: its record cannot be read. Clusters that a live
+file or any metadata page uses now are never read as a deleted file's
+data. Folders whose names did not survive appear as `lost+found/dir-ID`;
+a folder renamed shortly before the delete can show its earlier name.
+Work on an image of the disk, made as soon as possible: every write to the
+volume can take the clusters a deleted file still holds.
+
+## The change journal (refs-usn)
+
+When the change journal of a volume is on (backup, search and other
+applications turn it on; `fsutil usn createjournal` does too), Windows
+records every change to every file in it: creates, deletes, renames, data
+and attribute changes, each with a time. Deleted files stay in it until
+the journal is full. `refs-usn` (new in 1.5) lists it oldest first, as
+`fsutil usn readjournal` would: the USN, the time (UTC), the reasons, the
+name and the path of its folder (a folder deleted since as the journal
+last named it). A file
+has several records per change (each reason is added as it happens; a
+record with `close` when the last handle closes). `--json` gives every
+field, the file and parent IDs as Windows prints them.
+
+```
+refs-usn disk.vhdx
+       176 2026-11-26T12:15:37Z  file_create                        docs/d000.txt
+       368 2026-11-26T12:15:37Z  data_extend|file_create|close      docs/d000.txt
+```
+
+A volume without a journal says so. Where the records are, also once
+the journal has wrapped (its oldest records overwritten), comes from the
+checkpoint of a cleanly shut down volume; on one that was not, the
+records are listed from the start as long as they continue the journal.
 
 ## ReFS on Storage Spaces
 

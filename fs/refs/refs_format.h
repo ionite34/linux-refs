@@ -43,10 +43,11 @@
 #define REFS_VBR_SPC_64K		128	/* F-VBR-009 */
 #define REFS_VBR_SECTOR_4KN		4096	/* F-VBR-008: 3.14 only */
 #define REFS_VBR_SPC_4KN		1	/* F-VBR-009: 4 KiB clusters */
-#define REFS_VBR_SPC_4KN_64K		16	/* F-VBR-009: 64 KiB, 3.1 only */
-#define REFS_MINOR_4KN			14	/* F-VBR-008 (EXP-022) */
+#define REFS_VBR_SPC_4KN_64K		16	/* F-VBR-009: 64 KiB (F-VBR-035) */
 #define REFS_MAJOR			3	/* F-VBR-010 */
 #define REFS_MINOR_31			1	/* F-V31-003, spec 011 FR-001 */
+#define REFS_MINOR_32			2	/* F-V32-003, spec 022 */
+#define REFS_MINOR_33			3	/* F-V32-003, spec 022 */
 #define REFS_MINOR_MIN			4	/* F-VBR-011, spec 003 FR-012 */
 #define REFS_MINOR_MAX			14	/* F-VBR-011, spec 003 FR-012 */
 
@@ -145,6 +146,7 @@
 #define REFS_CKPT_REF_SIZE_OFF		0x5C	/* F-CKPT-007, u32 */
 #define REFS_CKPT_CLOCK_OFF		0x60	/* F-CKPT-008, u64 */
 #define REFS_CKPT_FLAGS_OFF		0x78	/* F-CKPT-011, u32 */
+#define REFS_CKPT_LOG_LSN_OFF		0x70	/* F-CKPT-010, F-LOG-007, u64 */
 #define REFS_CKPT_PAYLOAD_OFF		0x88	/* F-CKPT-013, u32 */
 #define REFS_CKPT_PAYLOAD_LEN		0x8C	/* F-CKPT-014, u32 */
 #define REFS_CKPT_ROOT_COUNT_OFF	0x90	/* F-CKPT-015, u32 */

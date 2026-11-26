@@ -94,8 +94,8 @@ while read -r vhd off ver cs dataset tsv; do
 import json, sys
 j = json.load(open(sys.argv[1]))
 ver, cs, dataset = sys.argv[2], int(sys.argv[3]), sys.argv[4]
-# F-OBJ-001 (3.1 not given there yet: its count is not checked)
-base = {"3.4": 71, "3.7": 72, "3.14": 74}
+# F-OBJ-001
+base = {"3.1": 71, "3.2": 71, "3.3": 71, "3.4": 71, "3.7": 72, "3.14": 74}
 ok = (j["version"] == ver and j["cluster_size"] == cs and
       j["sectors"] == 4063232 and j["containers"] == 31 and
       j["check"]["failures"] == 0 and j["check"]["warnings"] == 0 and
@@ -145,17 +145,20 @@ for vhd in "$cache"/refs-3.14/features_c4k_*.vhd "$cache"/refs-3.7/features_c64k
 done
 
 # spec 005 T018: volumes upgraded in place (cache/upgrade; cache/upgrade31
-# from 3.1, F-V31-013), and the 3.14
+# from 3.1, F-V31-013; cache/upgrade32 from 3.2 and 3.3, F-V32-010,
+# spec 022), and the 3.14
 # volume with 4096-byte sectors (cache/4kn, F-VBR-008): raw partitions,
 # the offset in each meta.json; no failures, the whole tree and every file
 # and stream equal to the manifest
-for raw in "$cache"/upgrade/*.raw "$cache"/upgrade31/*.raw "$cache"/4kn/*.raw; do
+for raw in "$cache"/upgrade/*.raw "$cache"/upgrade31/*.raw \
+	"$cache"/upgrade32/*.raw "$cache"/4kn/*.raw; do
 	[[ -f "$raw" ]] || continue
 	name=$(basename "$raw" .raw)
 	off=$(jq -r .partition_offset "${raw%.raw}.meta.json")
 	# the plain 3.1 volumes of upgrade31 ("before") read from 1.1 on
-	# (spec 011 T007); their container size is the 3.1 default
-	if [[ $(jq -r .refs_version "${raw%.raw}.meta.json") == 3.1 ]] &&
+	# (spec 011 T007), 3.2 of upgrade32 from 1.5 (spec 022); their
+	# container size is the 3.1 default
+	if [[ $(jq -r .refs_version "${raw%.raw}.meta.json") == 3.[12] ]] &&
 		! "$B/refs-info" --json "$raw" | grep -q '"container_size_default":true'; then
 		echo "itest: FAIL $name: no 3.1 container size default"
 		fails=$((fails + 1))
@@ -186,6 +189,34 @@ sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
 	extract_ok "$raw" "${raw%.raw}.manifest.json" "$name"
 	fuse_check "$raw" "${raw%.raw}.manifest.json" "$name" itest ||
 		fails=$((fails + 1))
+done
+
+# 3.5 on 4096-byte sectors (cache/4kn35, EXP-157, F-VBR-036): at 3.5
+# Windows cannot open files written before the upgrade (F-V3X-014), so the
+# manifest is the one written before it; a reader returns their data. The
+# file written after the upgrade is in expected.json
+for raw in "$cache"/4kn35/*.raw; do
+	[[ -f "$raw" ]] || continue
+	name=$(basename "$raw" .raw)
+	if ! "$B/refs-info" --check --json "$raw" >"$tmp/j" 2>"$tmp/err" ||
+		! python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1]))["check"]
+sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
+		echo "itest: FAIL refs-info --check on image $name"
+		fails=$((fails + 1))
+	fi
+	if ! python3 -I tests/lab/refs-cat-check.py "$B/refs-cat" \
+		"${raw%.raw}.manifest.json" "$raw" 0 --all >"$tmp/rc"; then
+		echo "itest: FAIL old files of $name:"
+		sed 's/^/    /' "$tmp/rc" | head -6
+		fails=$((fails + 1))
+	fi
+	while read -r path want; do
+		got=$("$B/refs-cat" --sha256 "$raw" "/$path" 2>/dev/null)
+		[[ ${got%% *} == "$want" ]] ||
+			{ echo "itest: FAIL $name: /$path"; fails=$((fails + 1)); }
+	done < <(jq -r '.new_files[] | "\(.path) \(.sha256)"' \
+		"${raw%.raw}.expected.json")
 done
 
 # ReFS 1.1 and 1.2 (spec 016 T011): the Server 2012 and 2012 R2 lab VHDs
@@ -457,6 +488,95 @@ sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
 		"${raw%.raw}.expected.json" >"$tmp/uc"; then
 		echo "itest: FAIL unclean image $name:"
 		sed 's/^/    /' "$tmp/uc" | head -6
+		fails=$((fails + 1))
+	fi
+	# release 1.5 F1 (F-CKPT-049, 3.4 to 3.14): the older checkpoint,
+	# clean, every path one confirmed state, none later than the newest
+	case $(jq -r .refs_version "${raw%.raw}.meta.json") in
+	3.[4-9] | 3.1[0-4]) ;;
+	*) continue ;;
+	esac
+	if ! "$B/refs-info" --check --checkpoint older "$raw" >"$tmp/ck" \
+		2>&1 || ! grep -q '0 failures, 0 warnings' "$tmp/ck"; then
+		echo "itest: FAIL refs-info --check --checkpoint older on $name"
+		fails=$((fails + 1))
+	fi
+	if ! python3 -I tests/lab/unclean-check.py --older "$B/refs-cat" \
+		"$raw" "${raw%.raw}.expected.json" >"$tmp/uc"; then
+		echo "itest: FAIL older checkpoint of unclean image $name:"
+		sed 's/^/    /' "$tmp/uc" | head -6
+		fails=$((fails + 1))
+	fi
+	# release 1.5 F3 (spec 026, F-LOG-007): the redo log names every file
+	# changed after the checkpoint (3.4, 3.7, 3.14)
+	case $(jq -r .refs_version "${raw%.raw}.meta.json") in
+	3.4 | 3.7 | 3.14)
+		if ! python3 -I tests/lab/log-check.py "$B/refs-log" "$raw" \
+			"${raw%.raw}.expected.json" >"$tmp/lc"; then
+			echo "itest: FAIL redo log of unclean image $name:"
+			sed 's/^/    /' "$tmp/lc" | head -6
+			fails=$((fails + 1))
+		fi ;;
+	esac
+done
+
+# release 1.5: the unclean captures after Windows replayed their redo log
+# (cache/replayed, EXP-146 to EXP-151; the R1 oracles of spec 026): clean
+# volumes made by Windows, read like any other
+for raw in "$cache"/replayed/*.replayed.raw; do
+	[[ -f $raw ]] || continue
+	name=$(basename "$raw" .raw)
+	man=${raw%.raw}.manifest.json
+	if ! "$B/refs-info" --check "$raw" 2>&1 | grep -q '0 failures, 0 warnings' ||
+		! "$B/refs-ls" -R --json "$raw" >"$tmp/ls.json" 2>"$tmp/err" ||
+		! python3 -I tests/lab/manifest-check.py "$man" "$tmp/ls.json" \
+			>"$tmp/mc" ||
+		! python3 -I tests/lab/refs-cat-check.py "$B/refs-cat" "$man" \
+			"$raw" auto --all >"$tmp/rc"; then
+		echo "itest: FAIL replayed image $name:"
+		sed 's/^/    /' "$tmp/mc" "$tmp/rc" | head -6
+		fails=$((fails + 1))
+	fi
+done
+
+# release 1.5 F2 (spec 025): refs-recover on the stepped captures of
+# cache/forensics (EXP-140 to EXP-145, F-FOR-005, F-FOR-006): never wrong
+# data called complete or unverified, every deleted file with a row found
+for raw in "$cache"/forensics/*.raw; do
+	[[ -f $raw ]] || continue
+	name=$(basename "$raw" .raw)
+	if ! python3 -I tests/lab/recover-check.py "$B/refs-recover" "$raw" \
+		"${raw%.raw}.expected.json" >"$tmp/rc"; then
+		echo "itest: FAIL refs-recover on $name:"
+		sed 's/^/    /' "$tmp/rc" | head -6
+		fails=$((fails + 1))
+	fi
+done
+
+# release 1.5 F4 (spec 027, F-USN-001 to F-USN-006): the change journal
+# of cache/usn (EXP-152 3.4, EXP-153 3.7, EXP-154/155 3.14 4K/64K, EXP-156
+# wrapped) equals Windows' fsutil usn readjournal, record by record
+if compgen -G "$cache/usn/*.usn.csv" >/dev/null; then
+	if ! python3 -I tests/lab/usn-check.py --tool "$B/refs-usn" \
+		"$cache/usn" >"$tmp/uc"; then
+		echo "itest: FAIL change journal (usn-check):"
+		grep -v '^ok' "$tmp/uc" | sed 's/^/    /' | head -8
+		fails=$((fails + 1))
+	fi
+fi
+
+# release 1.5 F1: on a cleanly shut down volume the older checkpoint holds
+# the same files (F-CKPT-049): the base images of 3.4, 3.7 and 3.14
+for vhd in "$cache"/refs-3.4/base_*.vhd "$cache"/refs-3.7/base_*.vhd \
+	"$cache"/refs-3.14/base_*.vhd; do
+	[[ -f $vhd ]] || continue
+	name=$(basename "$vhd" .vhd)
+	if ! "$B/refs-ls" -R --json --checkpoint older "$vhd" >"$tmp/ls.json" \
+		2>"$tmp/err" ||
+		! python3 -I tests/lab/manifest-check.py "${vhd%.vhd}.manifest.json" \
+			"$tmp/ls.json" >"$tmp/mc"; then
+		echo "itest: FAIL older checkpoint tree of $name:"
+		sed 's/^/    /' "$tmp/mc" "$tmp/err" | head -6
 		fails=$((fails + 1))
 	fi
 done

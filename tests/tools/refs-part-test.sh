@@ -68,7 +68,9 @@ expect 0 '^  2 +2097152 +1048576 .*not ReFS  part2$' \
 	"$B/refs-info" --partitions "$tmp/gpt.img"
 expect 0 'GPT, 4096-byte sectors' "$B/refs-cat" --partitions "$tmp/gpt4k.img"
 expect 0 '^  2 .*0x07 .*ReFS 3\.14' "$B/refs-ls" --partitions "$tmp/mbr.img"
-expect 0 'backup GPT \(primary damaged\), fixed VHD' \
+expect 0 'backup GPT \(primary damaged\)' \
+	"$B/refs-ls" --partitions "$tmp/vhd.img"
+expect 0 'fixed VHD image, virtual disk' \
 	"$B/refs-ls" --partitions "$tmp/vhd.img"
 expect 0 'no partition table.*' "$B/refs-ls" --partitions "$tmp/v.img"
 expect 0 '^  1 +0 +1048576 +- +ReFS 3\.14' "$B/refs-ls" --partitions "$tmp/v.img"
@@ -95,7 +97,8 @@ expect 0 '^Readme.txt$' "$B/refs-ls" --partition 2 --offset 0x100000 \
 	"$tmp/gpt.img"
 expect 2 'offset 99999999 is outside the image' \
 	"$B/refs-ls" --offset 99999999 "$tmp/gpt.img"
-expect 2 'qemu-nbd --read-only' "$B/refs-ls" "$tmp/dyn.img"
+# a dynamic VHD footer without its header (spec 021: opened, refused)
+expect 2 'damaged dynamic VHD header' "$B/refs-ls" "$tmp/dyn.img"
 expect 2 'not a file or block device' "$B/refs-ls" "$tmp"
 expect 2 'cannot open: No such file' "$B/refs-ls" "$tmp/missing.img"
 

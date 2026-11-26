@@ -18,7 +18,7 @@ data it is not sure of.
 | 1.1, 1.2 | Windows Server 2012, 2012 R2 | **Yes** (new in 1.2) | 64 KiB clusters (the only size Windows formats), base and feature volumes of both versions; 1.2 volumes used by Server 2016, 2019, 2022 and 2025 (they stay 1.2); a 1.1 volume Server 2025 wrote to (1.1 with 1.2 checkpoints and named streams); volumes not shut down cleanly (reported; renames of the last seconds can be missing) |
 | 3.1 | Windows Server 2016 | **Yes** (new in 1.1) | 4 KiB and 64 KiB clusters, base and feature volumes, and volumes captured before an upgrade, on 512- and 4096-byte sectors |
 | 3.1 upgraded by newer Windows | a Server 2016 volume attached to Server 2019, 2022, 2025 or Windows 10 22H2 (raised to 3.4, 3.7 or 3.14) | **Yes** | volumes captured before, during and after each upgrade |
-| 3.2, 3.3 | Windows 10 1703, 1709 | **No**, volume refused (`force_version` lets you try, logged) | no volume of these versions could be made |
+| 3.2, 3.3 | Windows 10 1703, 1709 | **Yes** (new in 1.5) | 4 KiB and 64 KiB clusters, base and feature volumes made by Windows 10 1703 and 1709 from their original media |
 | 3.4 | Windows Server 2019 | **Yes** | 4 KiB and 64 KiB clusters, base and feature volumes |
 | 3.4 | Windows 10 22H2 | **Yes**, read as 3.4 | not in the release tests (the format was checked on two such volumes) |
 | 3.5, 3.6, 3.8 to 3.13 | intermediate Windows builds | **Yes** | one volume per version, made by a capped in-place upgrade |
@@ -37,7 +37,7 @@ Insider (preview) builds of Windows are not followed.
 | Cluster size 64 KiB | Yes |
 | Other cluster sizes | No, volume refused |
 | 512-byte sectors | Yes, every supported version |
-| 4096-byte sectors | Yes on 3.14 with 4 KiB clusters and on 3.1 with 4 KiB and 64 KiB clusters; refused otherwise |
+| 4096-byte sectors | Yes on every version 3.1 to 3.14: formatted there on 3.1, 3.2, 3.3, 3.4, 3.7 and 3.14 with 4 KiB and 64 KiB clusters, and the intermediate versions 3.5, 3.6 and 3.8 to 3.13 reached by an upgrade there (3.2 to 3.13 and 64 KiB on 3.14 new in 1.5) |
 | Volume size | any; the largest tested is 10 GiB |
 | Containers with one range | Yes |
 | Containers with more than one range | No, refused per file |
@@ -49,6 +49,7 @@ Insider (preview) builds of Windows are not followed.
 |---|---|
 | Shut down cleanly | Yes |
 | Not shut down cleanly | Yes, read as of the last checkpoint: changes of about the last 30 seconds before the crash are not visible |
+| The older checkpoint | **Yes** (new in 1.5), in the tools and `refs-fuse` with `--checkpoint older` (`-o checkpoint=older`): the state one checkpoint before the newest, on ReFS 3.1 to 3.4, 3.7 and 3.14; tested on the base volumes (same files) and on six volumes cut off while writing (every file one state the writer confirmed) |
 | Upgraded in place by Windows, also with an upgrade still pending | Yes |
 | Damaged metadata with a good second copy | Yes, the second copy is used |
 | Damaged metadata without a good copy | Refused (the volume, or the part of the tree it holds) |
@@ -63,7 +64,7 @@ Insider (preview) builds of Windows are not followed.
 | Raw disk images | Yes |
 | Fixed VHD files | Yes |
 | GPT and MBR partition tables | Yes; the ReFS partition is found by its boot record |
-| VHDX, qcow2, dynamic VHD | Through `qemu-nbd --read-only` |
+| VHDX, VHD, qcow2 | **Yes** (new in 1.5), read directly by the tools and `refs-fuse`: VHDX fixed, dynamic and differencing (log replayed in memory), VHD dynamic and differencing, qcow2 versions 2 and 3 (compressed clusters, subclusters, backing files); every lab disk converted by `qemu-img` reads byte for byte as the raw disk. The kernel driver reads them through `qemu-nbd --read-only`. Refused: encrypted qcow2, external data files |
 | Storage Spaces (pools, mirror, parity) | **Yes** (new in 1.4), through the separate project linux-storage-spaces 1.0: its `sspaces-export` (nbd) or its `dm-sspaces` device-mapper target assembles the virtual disk, linux-refs reads it like any disk (see [USAGE](USAGE.md#refs-on-storage-spaces)). Tested on 36 lab spaces made by Windows (Server 2016 to 2025, Windows 10 and 11; simple, mirror, single and dual parity; degraded, replaced and returning members) through every tool, `refs-fuse` and the kernel driver |
 | BitLocker | No; unlock first, for example with dislocker |
 
@@ -123,6 +124,16 @@ of encrypted files.
 
 Without a key, or with a key that does not match the file, the file stays
 refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
+
+## Forensics (from 1.5)
+
+| Item | 1.5 |
+|---|---|
+| The older checkpoint | See "Volume state" |
+| Deleted files (`refs-recover`) | **Yes** on ReFS 3.4, 3.7 and 3.14, 4 KiB and 64 KiB clusters: found in the old copies of directory pages; status complete only with matching integrity checksums, otherwise unverified, partial or overwritten. Tested on 18 lab captures taken after deletes, new writes and filling to 95 %: every file whose row survived was found, and no copy said complete or unverified held wrong bytes |
+| The redo log as a timeline (`refs-log`) | **Yes** on ReFS 3.4, 3.7 and 3.14: the records after the newest checkpoint (creates, deletes, renames, sizes, times, allocation), listed, not applied. On six volumes cut off while being written to, every file the writer had changed after the checkpoint is named (one rename at the very moment of the cut excepted) |
+| The change journal (USN, `refs-usn`) | **Yes** on ReFS 3.4, 3.7 and 3.14, 4 KiB and 64 KiB clusters, also after the journal wraps: every record of Windows' own `fsutil usn readjournal` on 23 lab captures (up to 319,472 records each, two of them after one and two wraps) equal field by field, and every live file's path right |
+| Reading with the redo log applied | No (backlog): the tools read as of the newest checkpoint; `refs-log` lists the later changes |
 
 ## Access
 

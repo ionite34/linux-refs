@@ -45,11 +45,11 @@ For the tools and the FUSE driver:
 
 | Distribution | Command |
 |---|---|
-| Debian, Ubuntu | `# apt install build-essential pkg-config libfuse3-dev fuse3 liblz4-dev libzstd-dev` |
-| Fedora | `# dnf install gcc make pkgconf-pkg-config fuse3-devel fuse3 lz4-devel libzstd-devel` |
-| openSUSE | `# zypper install gcc make pkg-config fuse3-devel fuse3 liblz4-devel libzstd-devel` |
-| Arch Linux | `# pacman -S --needed base-devel fuse3 lz4 zstd` |
-| Gentoo | `# emerge --ask --noreplace sys-fs/fuse:3 virtual/pkgconfig app-arch/lz4 app-arch/zstd` |
+| Debian, Ubuntu | `# apt install build-essential pkg-config libfuse3-dev fuse3 liblz4-dev libzstd-dev zlib1g-dev` |
+| Fedora | `# dnf install gcc make pkgconf-pkg-config fuse3-devel fuse3 lz4-devel libzstd-devel zlib-devel` |
+| openSUSE | `# zypper install gcc make pkg-config fuse3-devel fuse3 liblz4-devel libzstd-devel zlib-devel` |
+| Arch Linux | `# pacman -S --needed base-devel fuse3 lz4 zstd zlib` |
+| Gentoo | `# emerge --ask --noreplace sys-fs/fuse:3 virtual/pkgconfig app-arch/lz4 app-arch/zstd sys-libs/zlib` |
 
 For EFS decryption (release 1.3) the tools and `refs-fuse` also use
 OpenSSL 3 or 4 (libcrypto), found with `pkg-config`. It is optional: without it
@@ -58,6 +58,12 @@ they build without the `--pfx` options and nothing else changes (also
 and `libssl3` (run) on Debian and Ubuntu, `openssl-devel` on Fedora,
 `openssl` on Arch Linux and `dev-libs/openssl` on Gentoo. The kernel
 driver contains no cryptography and needs none of this.
+
+zlib (release 1.5) is for qcow2 images with deflate-compressed clusters,
+which the tools and `refs-fuse` open directly. It is optional: without it
+such clusters fail with a message naming zlib, and every other image reads
+(also `make -C userspace REFS_NO_ZLIB=1`); qcow2 images compressed with
+zstd use the ZSTD library below.
 
 Leave out the FUSE packages if you do not want `refs-fuse`: the tools build
 without them. The LZ4 and ZSTD libraries are for compressed files (ReFS

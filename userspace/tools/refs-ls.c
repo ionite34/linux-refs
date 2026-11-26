@@ -489,7 +489,8 @@ int main(int argc, char **argv)
 
 	if (refs_tool_open(&tool, argv[optind], &dev))
 		return REFS_EXIT_START;
-	ret = refs_volume_open(dev, NULL, &vol);
+	ret = refs_volume_open(dev, &(struct refs_open_opts){
+			       .older_ckpt = tool.older_ckpt }, &vol);
 	if (!ret)
 		ret = refs_ns_open(vol, &ns);
 	gns = ns;

@@ -6,6 +6,9 @@
 #   - kernel-doc warnings on every C source and header
 #   - an SPDX-License-Identifier in every source, header, script and Makefile
 #   - sparse on the kernel module, when sparse is installed (make C=2)
+#   - the tools and refs-fuse built once with link-time optimisation
+#     (-O2 -flto=auto, as Arch packages and LTO users build them): gcc
+#     sees across files there and warns where a normal build does not
 # KDIR selects the kernel tree whose scripts are used.
 #
 # Exit status: 0 all checks pass, 1 a check failed.
@@ -37,8 +40,8 @@ echo "== checkpatch --strict (${#csrc[@]} files)"
 #                            LLVMFuzzerTestOneInput: CAMELCASE
 #   userspace/tools/*.c,     print u64 with the C99 <inttypes.h> macros
 #   userspace/refs_tool.c    PRIu64/PRIx64/PRIu32: CAMELCASE
-#   userspace/refs_codec.c   libzstd's API names (ZSTD_createDCtx, ...):
-#                            CAMELCASE
+#   userspace/refs_codec.c,  libzstd's API names (ZSTD_createDCtx, ...),
+#   userspace/refs_qcow2.c   and zlib's (inflateInit2, ...): CAMELCASE
 #   userspace/tests/refs_efs_key_test.c  OpenSSL's API names
 #                            (X509_get_serialNumber, ...): CAMELCASE
 run_checkpatch() {
@@ -53,7 +56,8 @@ for f in "${csrc[@]}"; do
 	userspace/kunit/test.h)
 		cp_out+=$(run_checkpatch --ignore MACRO_ARG_PRECEDENCE -f "$f") ;;
 	fuzz/*.c | userspace/tools/*.c | userspace/refs_tool.c | \
-	userspace/refs_codec.c | userspace/tests/refs_efs_key_test.c)
+	userspace/refs_codec.c | userspace/refs_qcow2.c | \
+	userspace/tests/refs_efs_key_test.c)
 		cp_out+=$(run_checkpatch --ignore CAMELCASE -f "$f") ;;
 	*)
 		cp_out+=$(run_checkpatch -f "$f") ;;
@@ -124,6 +128,18 @@ if command -v sparse >/dev/null; then
 	fi
 else
 	echo "skipped (emerge dev-util/sparse to enable)"
+fi
+
+echo "== LTO build"
+# 1.5.0: the Arch package build (LTO by default) failed on a warning a
+# normal build never shows; build directory userspace/build/lto (ignored)
+lto_out=$(make -s -C userspace -j"$(nproc)" B=build/lto CFLAGS="-O2 -flto=auto" \
+	LDFLAGS="-flto=auto" tools 2>&1 | grep -E 'warning|error' || true)
+if [[ -n "$lto_out" ]]; then
+	echo "$lto_out" | head -20
+	fail=1
+else
+	echo "clean ($(gcc -dumpfullversion 2>/dev/null || echo cc), -O2 -flto=auto)"
 fi
 
 ((fail)) && echo "RESULT: FAILED" || echo "RESULT: OK"

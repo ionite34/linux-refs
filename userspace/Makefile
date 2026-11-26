@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 1.4.0
+VERSION ?= 1.5.0
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -25,6 +25,11 @@ CODEC_LIBS   := $(if $(LZ4_OK),$(shell pkg-config --libs liblz4)) \
 EFS_OK     := $(if $(REFS_NO_EFS),,$(shell pkg-config --atleast-version=3.0 libcrypto 2>/dev/null && echo y))
 CODEC_CFLAGS += $(if $(EFS_OK),-DREFS_HAVE_EFS -Iefs $(shell pkg-config --cflags libcrypto))
 CODEC_LIBS   += $(if $(EFS_OK),$(shell pkg-config --libs libcrypto))
+# Compressed qcow2 clusters (spec 021): zlib for deflate, optional;
+# REFS_NO_ZLIB=1 builds without it (such clusters are then refused).
+ZLIB_OK := $(if $(REFS_NO_ZLIB),,$(shell pkg-config --exists zlib 2>/dev/null && echo y))
+CODEC_CFLAGS += $(if $(ZLIB_OK),-DREFS_HAVE_ZLIB $(shell pkg-config --cflags zlib))
+CODEC_LIBS   += $(if $(ZLIB_OK),$(shell pkg-config --libs zlib)) -lpthread
 ALLCFLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_VERSION='"$(VERSION)"' $(WARN) \
 	     -I$(CORE) -I. $(CODEC_CFLAGS) $(CFLAGS)
 
@@ -37,6 +42,7 @@ CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
 	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_ea.c \
 	    $(CORE)/refs_efs.c
 LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c \
+	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c \
 	    $(if $(EFS_OK),efs/refs_efs_key.c)
 TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_util_test.c $(CORE)/tests/refs_crc_test.c \
@@ -52,7 +58,8 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_name_test.c $(CORE)/tests/refs_map_test.c \
 	    $(CORE)/tests/refs_ea_test.c $(CORE)/tests/refs_efs_test.c \
 	    $(CORE)/tests/refs_v1x_test.c \
-	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_lab_test.c \
+	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_img_test.c tests/refs_lab_test.c \
+	    tests/refs_recover_test.c tests/refs_usn_test.c \
 	    $(if $(EFS_OK),tests/refs_efs_key_test.c)
 
 LIB_OBJ  := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(LIB_SRC)))
@@ -68,7 +75,10 @@ FUSE_OK     := $(shell pkg-config --atleast-version=3.10 fuse3 2>/dev/null && ec
 FUSE_CFLAGS := $(shell pkg-config --cflags fuse3 2>/dev/null)
 FUSE_LIBS   := $(shell pkg-config --libs fuse3 2>/dev/null)
 
-tools: $(B)/refs-info $(B)/refs-ls $(B)/refs-cat $(B)/refs-extract $(B)/rb-write \
+tools: $(B)/refs-info $(B)/refs-ls $(B)/refs-cat $(B)/refs-extract $(B)/refs-recover \
+	$(B)/refs-log $(B)/refs-usn \
+	$(B)/rb-write \
+	$(B)/rb-imgcat \
 	$(B)/fuzz-image \
 	$(if $(FUSE_OK),$(B)/refs-fuse,fuse-missing)
 
@@ -91,6 +101,18 @@ $(B)/refs-ls: tools/refs-ls.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_user.h
 $(B)/refs-cat: tools/refs-cat.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_user.h \
 		refs_utf.h refs_sha256.h
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tools/refs-cat.c $(B)/librefs.a $(CODEC_LIBS)
+
+$(B)/refs-usn: tools/refs-usn.c $(B)/librefs.a $(wildcard $(CORE)/*.h) \
+		refs_user.h refs_usn.h
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tools/refs-usn.c $(B)/librefs.a $(CODEC_LIBS)
+
+$(B)/refs-log: tools/refs-log.c $(B)/librefs.a $(wildcard $(CORE)/*.h) \
+		refs_user.h refs_log.h
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tools/refs-log.c $(B)/librefs.a $(CODEC_LIBS)
+
+$(B)/refs-recover: tools/refs-recover.c $(B)/librefs.a $(wildcard $(CORE)/*.h) \
+		refs_user.h refs_recover.h
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tools/refs-recover.c $(B)/librefs.a $(CODEC_LIBS)
 
 $(B)/refs-extract: tools/refs-extract.c $(B)/librefs.a $(wildcard $(CORE)/*.h) \
 		refs_user.h refs_utf.h refs_tool.h
@@ -117,6 +139,9 @@ $(B)/fuzz-image: tests/fuzz-image.c $(CORE)/tests/refs_build.c $(CORE)/tests/ref
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tests/fuzz-image.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c \
 		$(B)/librefs.a $(CODEC_LIBS)
 # test helper: writes builder volumes to files for the tool tests
+$(B)/rb-imgcat: tests/rb-imgcat.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_img.h
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tests/rb-imgcat.c $(B)/librefs.a $(CODEC_LIBS)
+
 $(B)/rb-write: tests/rb-write.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(B)/librefs.a \
 		$(wildcard $(CORE)/tests/*.h)
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tests/rb-write.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c \
@@ -141,7 +166,7 @@ test: $(B)/refs-kunit
 FUZZFLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_FUZZING -g -O1 -I$(CORE) -I. $(CODEC_CFLAGS) \
 	     -I../fuzz -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_TIME ?= 10
-FUZZERS := fuzz_dev fuzz_vbr fuzz_supb fuzz_ckpt fuzz_page fuzz_btree fuzz_open fuzz_ns fuzz_data \
+FUZZERS := fuzz_img fuzz_recover fuzz_log fuzz_usn fuzz_dev fuzz_vbr fuzz_supb fuzz_ckpt fuzz_page fuzz_btree fuzz_open fuzz_ns fuzz_data \
 	   fuzz_part fuzz_compress fuzz_ea fuzz_efs
 FUZZ_EXTRA := $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_overlay.c
 

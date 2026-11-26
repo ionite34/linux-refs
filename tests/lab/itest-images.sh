@@ -14,7 +14,8 @@ cache="${1:-$HOME/Projects/linux-refs-images/cache}"
 [[ -d "$cache" ]] || { echo "itest-images: no cache at $cache" >&2; exit 1; }
 # Only the supported versions' folders: other folders of the cache (upgrade
 # captures, 4Kn volumes, ReFS 3.1 images) have their own test passes.
-find "$cache"/refs-3.1 "$cache"/refs-3.4 "$cache"/refs-3.7 "$cache"/refs-3.14 -maxdepth 1 \
+find "$cache"/refs-3.1 "$cache"/refs-3.2/ "$cache"/refs-3.3/ "$cache"/refs-3.4 \
+	"$cache"/refs-3.7 "$cache"/refs-3.14 -maxdepth 1 \
 	-name '*.meta.json' 2>/dev/null | sort | while read -r meta; do
 	vhd="${meta%.meta.json}.vhd"
 	[[ -f "$vhd" ]] || continue

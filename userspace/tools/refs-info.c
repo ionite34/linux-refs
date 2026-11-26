@@ -287,9 +287,10 @@ static void run_check(struct refs_volume *vol, struct check *c)
 
 /*
  * After an in-place upgrade Windows does not update the backup VBR: it
- * keeps the old version and flag 0x80 ("upgrade pending") with its own
- * valid checksum (F-VBR-026, F-VBR-030, F-VBR-031). True when @b differs
- * from the primary @a exactly that way and nowhere else.
+ * keeps the old version, with flag 0x80 ("upgrade pending") (F-VBR-026,
+ * F-VBR-030, F-VBR-031) or, when the volume reached the new version at its
+ * first mount, without it (F-VBR-036), and its own valid checksum. True
+ * when @b differs from the primary @a exactly that way and nowhere else.
  */
 static bool backup_of_upgrade(const u8 *a, const u8 *b, u16 len)
 {
@@ -301,7 +302,7 @@ static bool backup_of_upgrade(const u8 *a, const u8 *b, u16 len)
 	    refs_vbr_checksum(b, len) != refs_le16(b + REFS_VBR_CSUM_OFF) ||
 	    b[REFS_VBR_MAJOR_OFF] != a[REFS_VBR_MAJOR_OFF] ||
 	    b[REFS_VBR_MINOR_OFF] >= a[REFS_VBR_MINOR_OFF] ||
-	    !(fb & 0x80) || (fb & ~0x80U) != (fa & ~0x80U))
+	    (fb & ~0x80U) != (fa & ~0x80U))
 		return false;
 	for (i = 0; i < REFS_VBR_SECTOR_SIZE; i++) {
 		bool known = (i >= REFS_VBR_CSUM_OFF && i < REFS_VBR_CSUM_OFF + 2) ||
@@ -373,10 +374,10 @@ static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 		printf("  Other copy:         invalid\n");
 	printf("  Version:            %u.%u (format %u.%u)\n", ck->major,
 	       ck->minor, ck->fmt_major, ck->fmt_minor);
-	if (v->v1x)
-		printf("  Shut down cleanly:  %s\n", ck->unclean ? "no" : "yes");
-	else
+	if (!v->v1x)
 		printf("  Flags:              0x%08x\n", ck->flags);
+	/* F-V1X-028; 3.x: F-CKPT-048 (as of the checkpoint in use) */
+	printf("  Shut down cleanly:  %s\n", ck->unclean ? "no" : "yes");
 	printf("  Reference size:     0x%x\n", ck->ref_size);
 	printf("Global tables\n");
 	printf("  Root  Table  Address  %s%s\n", v->v1x ? "Block" : "LCN",
@@ -468,8 +469,7 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 	jstr("format_version", "%u.%u", ck->fmt_major, ck->fmt_minor);
 	jnum("flags", ck->flags);
 	jnum("ref_size", ck->ref_size);
-	if (v->v1x)
-		jbool("clean_shutdown", !ck->unclean);
+	jbool("clean_shutdown", !ck->unclean);
 	jclose('}');
 	jopen("roots", '[');
 	for (i = 0; i < (int)ck->nroots; i++) {
@@ -524,7 +524,7 @@ static struct refs_tool tool = {
 		"checkpoints, tables. Read-only.\n\n"
 		"  --check            walk every table and report damage (exit 1)\n"
 		"  --json             machine-readable output\n"
-		"  --force-version    accept a 3.x version outside 3.4 to 3.14\n",
+		"  --force-version    accept a 3.x version outside 3.1 to 3.14\n",
 };
 
 int main(int argc, char **argv)
@@ -562,6 +562,7 @@ int main(int argc, char **argv)
 
 	if (refs_tool_open(&tool, argv[optind], &dev))
 		return REFS_EXIT_START;
+	opts.older_ckpt = tool.older_ckpt;
 	ret = refs_volume_open(dev, &opts, &vol);
 	if (ret) {
 		fprintf(stderr, "refs-info: %s: %s (%d)\n", argv[optind],

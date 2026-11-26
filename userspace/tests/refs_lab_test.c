@@ -122,9 +122,11 @@ static int add_obj(void *ctx, const struct refs_object *o)
 }
 
 /* F-OBJ-001: 71, 72, 74 rows; 0 (not checked) for 3.1, not given there */
+/* F-OBJ-001: base images of 3.1 to 3.4, 3.7 and 3.14; 0 = no fact */
 static unsigned int base_objects(unsigned int minor)
 {
-	return minor == 1 ? 0 : minor == 4 ? 71 : minor == 7 ? 72 : 74;
+	return minor >= 1 && minor <= 4 ? 71 : minor == 7 ? 72 :
+	       minor == 14 ? 74 : 0;
 }
 
 /* Open, identity and values against the metadata and the facts */
@@ -1002,7 +1004,7 @@ static void lab_damage_integrity(struct kunit *test)
 	static u8 path[16400], nb[2 * REFS_NS_NAME_MAX];
 	char *line = malloc(33000);
 	u8 *good = malloc(2 * 16384), *buf = malloc(2 * 16384);
-	int i, tested = 0;
+	int i, tested = 0, features = 0;
 
 	need_images(test);
 	KUNIT_ASSERT_NOT_NULL(test, line);
@@ -1081,8 +1083,13 @@ static void lab_damage_integrity(struct kunit *test)
 		refs_volume_close(vol);
 		refs_dev_put(dev);
 	}
-	/* the features images of 3.1 (spec 011), 3.4, 3.7, 3.14, both sizes */
-	KUNIT_EXPECT_EQ(test, tested, 8);
+	/* every features image in the list (3.1 to 3.4, 3.7, 3.14, both
+	 * cluster sizes in the full cache: 12)
+	 */
+	for (i = 0; i < nimages; i++)
+		features += !strcmp(images[i].dataset, "features");
+	KUNIT_EXPECT_GT(test, tested, 0);
+	KUNIT_EXPECT_EQ(test, tested, features);
 	free(line);
 	free(good);
 	free(buf);

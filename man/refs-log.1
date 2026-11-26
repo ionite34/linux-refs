@@ -1,0 +1,77 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH REFS-LOG 1 2026-11-27 "linux-refs 1.5.0" "User Commands"
+.nh
+.SH NAME
+refs-log \- list the redo log of a ReFS volume as a timeline
+.SH SYNOPSIS
+.B refs-log
+.RB [ \-\-offset
+.IR BYTES " | " \fB\-\-partition\fP " " N ]
+.RB [ \-\-all ]
+.RB [ \-\-json ]
+.I IMAGE
+.br
+.B refs-log \-\-partitions
+.I IMAGE
+.SH DESCRIPTION
+ReFS writes every change of its metadata to a redo log before the next
+checkpoint, so that Windows can redo the changes after a crash or a power
+loss.
+A reader that uses the newest checkpoint, as every linux-refs tool and
+driver does, does not see the changes of about the last 30 seconds before
+such an event.
+.B refs-log
+(ReFS 3.4, 3.7 and 3.14) lists what the log records after the newest
+checkpoint, oldest first: files and folders created, deleted, renamed or
+moved, changes of sizes and times, allocation of data.
+Each line gives the log position (LSN) of the entry, the operation, the
+table it changes (as object IDs, names and keys from the object table
+down) and, where the record carries it, the new name of a rename or the
+new size and write time.
+Records that name no table work on the table of the last
+.B open table
+record, shown in brackets.
+The records are listed, never applied: the volume as the tools show it
+does not change.
+File contents are not in the log.
+Nothing is written to
+.IR IMAGE .
+.PP
+On a volume that was shut down cleanly the list after the checkpoint is
+usually empty.
+.SH OPTIONS
+.TP
+.B \-\-all
+Also list the older entries that the checkpoint already holds, as far
+back as the log still has them; those lines are not marked with
+.BR + .
+.TP
+.B \-\-json
+One JSON object per record: lsn, after_checkpoint, batch, record, op,
+operation, path, detail.
+.TP
+.BR \-\-offset ", " \-\-partition ", " \-\-partitions ", " \-\-raw ", " \-\-parent ", " \-\-checkpoint
+As in
+.BR refs-info (1).
+.TP
+.BR \-\-help ", " \-\-version
+Show the usage or the version and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+The log was listed (also when it holds nothing after the checkpoint).
+.TP
+.B 1
+The listing stopped on an error.
+.TP
+.B 2
+The volume or its log could not be opened (a version other than 3.4, 3.7
+or 3.14, no log information, a bad argument).
+.SH EXAMPLES
+.nf
+refs-log disk.vhdx
+refs-log \-\-all \-\-json disk.raw > log.json
+.fi
+.SH SEE ALSO
+.BR refs-info (1),
+.BR refs-recover (1)

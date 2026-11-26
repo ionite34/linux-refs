@@ -34,10 +34,12 @@ for l in 0 1 2 3 4 5 6 7; do	# 6, 7: 3.1 (spec 011)
 	expect "$l" bad-objtab 1 1 1
 	expect "$l" bad-supb 0 0 1
 	expect "$l" ns 0 0 0
-	# a backup VBR left behind by an in-place upgrade is no warning
-	# (F-VBR-026, F-VBR-031); one without flag 0x80 still is
+	# a backup VBR left behind by an in-place upgrade is no warning, with
+	# flag 0x80 (F-VBR-026, F-VBR-031) or without it (F-VBR-036); one of a
+	# newer version than the volume is
 	expect "$l" vbr-upgraded 0 0 0
-	expect "$l" vbr-older 0 0 1
+	expect "$l" vbr-older 0 0 0
+	expect "$l" vbr-newer 0 0 1
 	# JSON output is valid and carries the same values
 	"$B/rb-write" "$l" ok "$tmp/v.img"
 	"$B/refs-info" --check --json "$tmp/v.img" >"$tmp/j" &&

@@ -82,12 +82,32 @@ static int parse_v1x(struct refs_vbr *v, u32 spc, u64 dev_size)
 	return 0;
 }
 
-/* 3.1 (Server 2016, spec 011, F-V31-011) and 3.4 to 3.14; not 3.2, 3.3 */
+/*
+ * 3.1 (Server 2016, spec 011, F-V31-011), 3.2 and 3.3 (Windows 10 1703 and
+ * 1709, spec 022, F-V32-009) and 3.4 to 3.14
+ */
 static bool version_supported(u8 major, u8 minor)
 {
 	return major == REFS_MAJOR &&
-	       (minor == REFS_MINOR_31 ||
-		(minor >= REFS_MINOR_MIN && minor <= REFS_MINOR_MAX));
+	       (minor >= REFS_MINOR_31 && minor <= REFS_MINOR_MAX);
+}
+
+/*
+ * versions seen on 4096-byte sectors: every supported 3.x version, 3.1 to
+ * 3.4, 3.7 and 3.14 formatted there (F-V31-015, F-VBR-035), 3.5, 3.6 and
+ * 3.8 to 3.13 reached by an upgrade there (F-VBR-036)
+ */
+static bool sector_4kn_seen(u8 major, u8 minor)
+{
+	return major == REFS_MAJOR &&
+	       minor >= REFS_MINOR_31 && minor <= REFS_MINOR_MAX;
+}
+
+/* 3.1 and 3.2 have the 3.1 forms: container size 0 means 64 MiB (F-V32-009) */
+static bool v31_forms(u8 major, u8 minor)
+{
+	return major == REFS_MAJOR &&
+	       (minor == REFS_MINOR_31 || minor == REFS_MINOR_32);
 }
 
 /**
@@ -95,7 +115,7 @@ static bool version_supported(u8 major, u8 minor)
  * @sector: the first sector of the volume
  * @len: bytes in @sector (at least REFS_VBR_SECTOR_SIZE)
  * @dev_size: size of the device in bytes
- * @force_version: accept a major 3 version outside 3.4 to 3.14 (logged)
+ * @force_version: accept a major 3 version outside 3.1 to 3.14 (logged)
  * @v: result
  *
  * Nothing is logged for a device that is not ReFS at all (wrong name or
@@ -143,22 +163,19 @@ int refs_vbr_parse(const u8 *sector, size_t len, u64 dev_size,
 
 	/*
 	 * FR-011: only the verified geometry (F-VBR-008, F-VBR-009): 512-byte
-	 * sectors with 8 or 128 sectors per cluster; 4096-byte sectors with
-	 * one sector per cluster on 3.14 (EXP-022) and with 1 or 16 on 3.1
-	 * (EXP-089, EXP-090, F-V31-015); D on 3.4 and 3.7, so refused there,
-	 * as 64 KiB clusters on 4096-byte sectors of 3.14 (never seen)
+	 * sectors with 8 or 128 sectors per cluster; 4096-byte sectors with 1
+	 * or 16 sectors per cluster (4 KiB, 64 KiB clusters) on the native
+	 * versions seen: 3.1 (F-V31-015), 3.2, 3.3, 3.4, 3.7 and 3.14
+	 * (F-VBR-035, spec 024). The intermediate versions on 4096-byte
+	 * sectors are D only (F-V3X-004): refused.
 	 */
 	if (v->sector_size == REFS_VBR_SECTOR_4KN) {
-		bool v31 = v->major == REFS_MAJOR && v->minor == REFS_MINOR_31;
-
-		if (!v31 && (v->major != REFS_MAJOR ||
-			     v->minor < REFS_MINOR_4KN)) {
+		if (!sector_4kn_seen(v->major, v->minor)) {
 			refs_err("4096-byte sectors on ReFS %u.%u not supported",
 				 v->major, v->minor);
 			return -EOPNOTSUPP;
 		}
-		if (spc != REFS_VBR_SPC_4KN &&
-		    !(v31 && spc == REFS_VBR_SPC_4KN_64K)) {
+		if (spc != REFS_VBR_SPC_4KN && spc != REFS_VBR_SPC_4KN_64K) {
 			refs_err("%u sectors per cluster not supported with 4096-byte sectors",
 				 spc);
 			return -EOPNOTSUPP;
@@ -190,12 +207,11 @@ int refs_vbr_parse(const u8 *sector, size_t len, u64 dev_size,
 	 */
 
 	/*
-	 * FR-013: container size from the VBR (F-VBR-016). 3.1 stores 0 and
-	 * means 64 MiB (F-V31-004, spec 011 FR-002); a 0 on any other version
-	 * stays refused (spec 011 clarification 1).
+	 * FR-013: container size from the VBR (F-VBR-016). 3.1 and 3.2 store 0
+	 * and mean 64 MiB (F-V31-004, spec 011 FR-002; F-V32-003, spec 022);
+	 * a 0 on any other version stays refused (spec 011 clarification 1).
 	 */
-	if (!v->container_size && v->major == REFS_MAJOR &&
-	    v->minor == REFS_MINOR_31) {
+	if (!v->container_size && v31_forms(v->major, v->minor)) {
 		v->container_size = REFS_CONT_SIZE_31;
 		v->cont_size_default = true;
 	}

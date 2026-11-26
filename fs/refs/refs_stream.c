@@ -559,7 +559,8 @@ static int check_set(struct refs_stream *s)
 	return 0;
 }
 
-static int open_data(struct refs_stream *s, const struct refs_recval *rv)
+static int open_data(struct refs_stream *s, const struct refs_recval *rv,
+		     bool journal)
 {
 	int ret;
 
@@ -579,7 +580,7 @@ static int open_data(struct refs_stream *s, const struct refs_recval *rv)
 	ret = check_set(s);
 	if (!ret)
 		ret = finish_set(s, ELEM_LIVE);
-	return ret ? ret : check_sizes(s, &rv->rec);
+	return ret || journal ? ret : check_sizes(s, &rv->rec);
 }
 
 /* The 0xB0 row of a named stream or snapshot (FR-040 to FR-043) */
@@ -756,7 +757,7 @@ int refs_stream_open_rec(struct refs_volume *vol,
 	int ret;
 
 	*out = NULL;
-	if (kind == REFS_S_DATA && rv->rec.is_dir)
+	if ((kind == REFS_S_DATA || kind == REFS_S_JOURNAL) && rv->rec.is_dir)
 		return -EISDIR;
 	s = refs_zalloc(sizeof(*s));
 	if (!s)
@@ -789,7 +790,8 @@ int refs_stream_open_rec(struct refs_volume *vol,
 		s->dsize = s->cs == 4096 ? 4 : 8;
 	}
 	s->simple = refs_attr_simple_keys(rv->rec.schema);
-	ret = kind == REFS_S_DATA ? open_data(s, rv) :
+	ret = kind == REFS_S_DATA || kind == REFS_S_JOURNAL ?
+	      open_data(s, rv, kind == REFS_S_JOURNAL) :
 	      open_named(s, rv, kind == REFS_S_SNAPSHOT, name, name_len);
 	if (!ret && s->checksummed) {
 		s->dbuf = refs_zalloc(U16_MAX);
@@ -1195,6 +1197,60 @@ int refs_stream_map(struct refs_stream *s, u64 off, u64 *start, u64 *len,
 		return ret;
 	*len = run_bytes(s, &r, off, s->size);
 	*mapped = r.data;
+	return 0;
+}
+
+/**
+ * refs_stream_map_lcn() - like refs_stream_map(), with the run's place on
+ *	the disk (release 1.5 F2: telling reused clusters)
+ * @s: the stream
+ * @off: the offset, below the size
+ * @len: bytes from @off in one piece: the run, cut where the clusters stop
+ *	being contiguous on the disk
+ * @mapped: whether those bytes are written data
+ * @lcn: the real LCN of the cluster holding @off; U64_MAX when the data
+ *	is not in plain clusters (resident in the record, a compressed
+ *	container, or ReFS 1.x) or not mapped
+ * @csum: the run's data carries checksums that a read verifies (false
+ *	for resident data and for runs without checksums)
+ *
+ * Return: 0, -ENXIO at or past the size, or a negative errno.
+ */
+int refs_stream_map_lcn(struct refs_stream *s, u64 off, u64 *len,
+			bool *mapped, u64 *lcn, bool *csum)
+{
+	u64 bytes, clusters, first, got;
+	struct run r;
+	u32 ci;
+	int ret;
+
+	*lcn = U64_MAX;
+	*csum = false;
+	if (off >= s->size)
+		return -ENXIO;
+	if (s->resident) {
+		*len = s->size - off;
+		*mapped = true;
+		return 0;
+	}
+	ret = find_run(s, off / s->cs, &r);
+	if (ret)
+		return ret;
+	bytes = run_bytes(s, &r, off, s->size);
+	*len = bytes;
+	*mapped = r.data;
+	*csum = r.data && r.csum && !s->vol->nocsum;
+	if (!r.data || s->v1x)
+		return 0;
+	clusters = (off % s->cs + bytes + s->cs - 1) / s->cs;
+	ret = refs_vlcn_map(&s->vol->cmap, r.lcn, clusters, &first, &got, &ci);
+	if (ret == REFS_XLAT_COMPRESSED)
+		return 0;
+	if (ret)
+		return ret;
+	if (got < clusters)
+		*len = got * s->cs - off % s->cs;
+	*lcn = first;
 	return 0;
 }
 

@@ -7,16 +7,18 @@ linux-refs lets you open those volumes from Linux, browse them and copy
 files off them, without Windows. It comes as:
 
 - **tools** that read a disk or disk image directly, no mounting and no
-  root needed: `refs-info`, `refs-ls`, `refs-cat` and `refs-extract`;
+  root needed: `refs-info`, `refs-ls`, `refs-cat` and `refs-extract`,
+  `refs-recover` to find deleted files, `refs-log` to list the redo
+  log's last changes and `refs-usn` to list the change journal;
 - a **FUSE driver**, `refs-fuse`, to mount a volume as a normal user;
 - a **kernel driver**, `refs`, to mount a volume with `mount -t refs`.
 
 All three share the same core code, so they see a volume the same way.
 
-**Status:** release 1.4.0: ReFS on Storage Spaces. 1.4 is the
-long-term-support series (security fixes for 1.4.x,
-[SECURITY.md](SECURITY.md)). Release gate: passed
-([docs/TESTING.md](docs/TESTING.md), section 14).
+**Status:** release 1.5.0: forensics tools, disk images and more read
+support; the completed read-only version. 1.5 is the long-term-support
+series (security fixes for 1.5.x, [SECURITY.md](SECURITY.md)). Release
+gate: passed ([docs/TESTING.md](docs/TESTING.md), sections 14 and 15).
 
 ## Safe by design
 
@@ -51,12 +53,12 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 - ReFS 1.1 and 1.2: Windows Server 2012 and 2012 R2, also volumes those
   versions left on newer Windows (new in 1.2).
-- ReFS 3.1 and 3.4 to 3.14: Windows Server 2016, 2019, 2022 and 2025, and
-  Windows 11 (Dev Drives). Volumes upgraded from older versions, and volumes that were
+- ReFS 3.1 to 3.14: Windows Server 2016, 2019, 2022 and 2025, Windows 10
+  (3.2 and 3.3 from versions 1703 and 1709) and Windows 11 (Dev Drives). Volumes upgraded from older versions, and volumes that were
   not shut down cleanly, read too.
-- Partitions, whole disks, raw disk images and fixed VHD files (GPT or MBR,
-  512- or 4096-byte sectors). VHDX and qcow2 through
-  `qemu-nbd --read-only`.
+- Partitions, whole disks and disk images: raw, VHDX, VHD (fixed, dynamic
+  and differencing) and qcow2, read directly by the tools and the FUSE
+  driver (GPT or MBR, 512- or 4096-byte sectors).
 - Files and folders with Windows' rules for names, all timestamps, sparse
   files, hard links, symbolic links and junctions, deduplicated and
   block-cloned files, and data checksums (integrity streams), which are
@@ -109,15 +111,18 @@ linux-refs was written with the assistance of Claude AI (Anthropic).
 Released: 1.0 (ReFS 3.4 to 3.14), 1.1 (ReFS 3.1, compressed files,
 faster metadata reads), 1.2 (ReFS 1.x, stream snapshots as files,
 extended attributes), 1.3 (EFS decryption with your own key in the
-tools and FUSE, Windows sockets) and 1.4 (ReFS on Storage Spaces through
-the separate project linux-storage-spaces; the long-term-support series).
+tools and FUSE, Windows sockets), 1.4 (ReFS on Storage Spaces through
+the separate project linux-storage-spaces) and 1.5 (the long-term-support
+series: forensics in the userspace tools: the volume as of its older
+checkpoint, deleted files recovered where intact, timelines from the
+redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
+4096-byte sectors on every ReFS version 3.1 to 3.14; ReFS 3.2 and 3.3).
 
-- **1.5:** forensics (the volume as of its older checkpoint, deleted
-  files recovered where intact, timelines from the redo log and the
-  change journal; userspace tools only), the last changes of a volume
-  that was not shut down cleanly, VHDX and qcow2 images in the tools,
-  4096-byte sectors on ReFS 3.4 to 3.13, and ReFS 3.2 and 3.3.
-- **2.0:** write support.
+- **2.x:** write support, step by step: 2.0 the basics on ReFS 3.4, 3.7
+  and 3.14 (kernel driver and FUSE, an explicit opt-in); 2.1 reading and
+  writing volumes that were not shut down cleanly (the redo log
+  replayed); later releases formatting, the remaining features, repair,
+  the older ReFS versions and Storage Spaces.
 - Later: WSL's special files (FIFOs, devices, WSL symlinks) as Linux file
   types.
 

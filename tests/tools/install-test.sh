@@ -17,7 +17,7 @@ fail() {
 	fails=$((fails + 1))
 }
 
-tools="refs-cat refs-extract refs-info refs-ls"
+tools="refs-cat refs-extract refs-info refs-log refs-ls refs-recover refs-usn"
 # refs-fuse where libfuse 3.10 or later is found (spec 007)
 pkg-config --atleast-version=3.10 fuse3 2>/dev/null && tools="$tools refs-fuse"
 want=$( { for t in $tools; do

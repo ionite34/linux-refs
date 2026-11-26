@@ -12,6 +12,12 @@ enum refs_stream_kind {
 	REFS_S_DATA,		/* the unnamed data stream (live data) */
 	REFS_S_NAMED,		/* a named stream (F-STRM-002) */
 	REFS_S_SNAPSHOT,	/* a stream snapshot (F-FEAT-016) */
+	/*
+	 * The unnamed data stream of the change journal (userspace, spec
+	 * 027): its standard information holds no sizes (F-USN-001), so they
+	 * are not compared
+	 */
+	REFS_S_JOURNAL,
 };
 
 /**
@@ -74,6 +80,8 @@ int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
 		     u32 *done);
 int refs_stream_map(struct refs_stream *s, u64 off, u64 *start, u64 *len,
 		    bool *mapped);
+int refs_stream_map_lcn(struct refs_stream *s, u64 off, u64 *len,
+			bool *mapped, u64 *lcn, bool *csum);
 int refs_stream_list_rec(struct refs_volume *vol, const struct refs_recval *rv,
 			 refs_stream_fn fn, void *ctx);
 int refs_stream_list(struct refs_ns *ns, const struct refs_entry *e,

@@ -11,6 +11,7 @@
 #include <getopt.h>
 #include <stdio.h>
 
+#include "refs_img.h"
 #include "refs_part.h"
 
 #ifndef REFS_VERSION
@@ -32,6 +33,8 @@
  * @have_offset: --offset was given (it wins over the partition choice)
  * @partition: --partition N (0: not given)
  * @list: --partitions
+ * @img: how to open the image (--raw, --parent; spec 021)
+ * @older_ckpt: --checkpoint older (release 1.5 F1)
  */
 struct refs_tool {
 	const char *name;
@@ -41,6 +44,8 @@ struct refs_tool {
 	bool have_offset;
 	u32 partition;
 	bool list;
+	struct refs_img_opts img;
+	bool older_ckpt;
 };
 
 /**
@@ -94,5 +99,7 @@ int refs_tool_open(const struct refs_tool *t, const char *image,
 		   struct refs_dev **dev);
 const char *refs_tool_errtext(int err);
 void refs_part_print(FILE *out, const char *image, const struct refs_disk *d);
+void refs_img_print(FILE *out, const char *image,
+		    const struct refs_img_info *info);
 
 #endif /* REFS_TOOL_H */

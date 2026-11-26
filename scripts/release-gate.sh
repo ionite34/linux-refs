@@ -4,7 +4,9 @@
 # release-gate.sh: the 1.0 release gate (spec 010 T010), in parts the
 # owner starts one by one ("continue"), each about 1 to 2 hours:
 #
-#   checks       make quality, test, itest, itest-large;
+#   checks       make quality, test, itest (from 1.5 with the older
+#                checkpoint and refs-recover on cache/forensics),
+#                itest-containers (1.5), itest-large;
 #                every kernel built (6.18, 6.18.64, 7.0.14, 7.3.5 built in
 #                and as a module; 6.18.64 kasan and fuzz); REFS_FS_FUZZ off
 #                in every release configuration; lab passes: 6.18 batch a,
@@ -85,7 +87,7 @@ C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
 mkdir -p "$G"
 SEGMENTS=4
 HARNESSES=("fuzz_btree fuzz_ckpt fuzz_data" "fuzz_dev fuzz_ns fuzz_open"
-	   "fuzz_page fuzz_part fuzz_compress" "fuzz_supb fuzz_vbr fuzz_ea fuzz_efs")
+	   "fuzz_page fuzz_part fuzz_compress fuzz_img fuzz_log" "fuzz_supb fuzz_vbr fuzz_ea fuzz_efs fuzz_recover fuzz_usn")
 
 report='' fail=0
 step() {	# step NAME COMMAND...: runs, logs, one report line
@@ -193,6 +195,9 @@ checks() {
 		step "make quality" make -s quality
 		step "make test" make -s test
 		step "make itest" make -s itest
+		# release 1.5: disk images (spec 021: qemu-img conversions and
+		# the Windows-made images of cache/vhdx)
+		step "make itest-containers" make -s itest-containers
 		((quick)) || step "make itest-large" make -s itest-large
 	) &
 	upid=$!

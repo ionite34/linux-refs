@@ -43,14 +43,14 @@ static int write_all(int fd, const void *buf, size_t len)
  * in-place upgrade leaves it (F-VBR-030, F-VBR-031): with flag 0x80 and a
  * valid checksum when @pending, without the flag otherwise
  */
-static void older_backup(u8 *vol, bool pending)
+static void older_backup(u8 *vol, bool pending, int delta)
 {
 	u64 sectors = refs_le64(vol + REFS_VBR_SECTORS_OFF);
 	u8 *b = vol + (sectors - 1) * REFS_VBR_SECTOR_SIZE;
 	u32 flags = refs_le32(b + REFS_VBR_FLAGS_OFF);
 	u16 len = refs_le16(b + REFS_VBR_LEN_OFF), csum;
 
-	b[REFS_VBR_MINOR_OFF]--;
+	b[REFS_VBR_MINOR_OFF] = (u8)(b[REFS_VBR_MINOR_OFF] + delta);
 	if (pending)
 		flags |= 0x80;
 	b[REFS_VBR_FLAGS_OFF] = flags;
@@ -222,7 +222,9 @@ int main(int argc, char **argv)
 	else if (!strcmp(mode, "bad-supb"))	/* primary superblock */
 		vol[REFS_SUPB_LCN * cs + 0x60] ^= 1;
 	else if (!strcmp(mode, "vbr-upgraded") || !strcmp(mode, "vbr-older"))
-		older_backup(vol, !strcmp(mode, "vbr-upgraded"));
+		older_backup(vol, !strcmp(mode, "vbr-upgraded"), -1);
+	else if (!strcmp(mode, "vbr-newer"))
+		older_backup(vol, false, 1);
 	else if (strcmp(mode, "ok") && strcmp(mode, "pair-differ") &&
 		 strcmp(mode, "ns") && strcmp(mode, "ns-badrec") && !o.cz)
 		goto usage;
@@ -242,7 +244,7 @@ usage:
 		"MODE: ok, bad-objtree, pair-differ, bad-objtab, bad-supb, ns, ns-badrec,\n"
 		"      cz-lz4, cz-zstd (container 4 compressed into container 5),\n"
 		"      vbr-upgraded, vbr-older (backup VBR of an older version,\n"
-		"      with or without flag 0x80),\n"
+		"      with or without flag 0x80), vbr-newer (of a newer one),\n"
 		"      rec0 to rec4 (a seed record value for fuzz_data),\n"
 		"      rea1 to rea8 (a seed record with EAs, the list in 1 to 8 rows),\n"
 		"      recefs (a seed record of an EFS-encrypted file),\n"

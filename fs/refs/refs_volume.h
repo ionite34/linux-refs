@@ -15,7 +15,7 @@ struct refs_efs_ops;
 
 /**
  * struct refs_open_opts - options for refs_volume_open()
- * @force_version: accept a 3.x version outside 3.4 to 3.14 (logged)
+ * @force_version: accept a 3.x version outside 3.1 to 3.14 (logged)
  * @nocsum: do not compare data checksums (integrity streams) for
  *	recovery; metadata checksums stay on (spec 009 clarification 3)
  * @unverified: compressed forms to read on driver facts only
@@ -23,10 +23,13 @@ struct refs_efs_ops;
  * @pcache: the verified-page cache to use instead of the environment's
  *	default (refs_pcache_default()), or NULL
  * @pcache_bytes: its size per volume; 0 with @pcache set: no cache
+ * @older_ckpt: read the volume as of its older checkpoint (release 1.5
+ *	F1, F-CKPT-049; ReFS 3.1 to 3.4, 3.7, 3.14; the tools only)
  */
 struct refs_open_opts {
 	bool force_version;
 	bool nocsum;
+	bool older_ckpt;
 	unsigned int unverified;
 	const struct refs_pcache_ops *pcache;
 	u64 pcache_bytes;

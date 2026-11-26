@@ -30,13 +30,13 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 BINDIR := $(PREFIX)/bin
 MANDIR := $(PREFIX)/share/man/man1
-ALL_TOOLS := refs-info refs-ls refs-cat refs-extract refs-fuse
+ALL_TOOLS := refs-info refs-ls refs-cat refs-extract refs-recover refs-log refs-usn refs-fuse
 # refs-fuse only where libfuse 3.10 or later is found (spec 007)
 FUSE_OK := $(shell pkg-config --atleast-version=3.10 fuse3 2>/dev/null && echo y)
-TOOLS := refs-info refs-ls refs-cat refs-extract $(if $(FUSE_OK),refs-fuse)
+TOOLS := refs-info refs-ls refs-cat refs-extract refs-recover refs-log refs-usn $(if $(FUSE_OK),refs-fuse)
 JOBS ?= $(shell nproc)
 
-.PHONY: all lib test tools itest itest-spaces itest-spaces-dm itest-large kmod ktest quality fuzz clean \
+.PHONY: all lib test tools itest itest-spaces itest-spaces-dm itest-large itest-containers kmod ktest quality fuzz clean \
 	install uninstall
 all: lib test tools kmod
 
@@ -76,6 +76,11 @@ itest-spaces: tools
 # the test VMs (tests/kernel/build-kernel.sh VERSION KIND with SSPACES_DIR)
 itest-spaces-dm:
 	tests/lab/itest-spaces-dm.sh
+
+# spec 021: the base lab images as VHDX, VHD and qcow2 (qemu-img), through
+# the image layer and the tools
+itest-containers: tools
+	tests/lab/itest-containers.sh
 
 itest-large: test
 	tests/lab/itest-large.sh

@@ -181,7 +181,7 @@ static int parse_root_list(const u8 *buf, u32 size, struct refs_ckpt *ck,
 int refs_ckpt_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
 		    struct refs_ckpt *ck)
 {
-	u32 size = v->cluster_size, ref_off, pl_off, pl_len, list_end;
+	u32 size = v->cluster_size, ref_off, pl_off, pl_len, list_end, i;
 	struct refs_pageref self;
 	int ret;
 
@@ -196,6 +196,7 @@ int refs_ckpt_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
 	memset(ck, 0, sizeof(*ck));
 	ck->lcn = lcn;
 	ck->clock = refs_le64(buf + REFS_CKPT_CLOCK_OFF);
+	ck->log_lsn = refs_le64(buf + REFS_CKPT_LOG_LSN_OFF);
 	if (refs_le64(buf + REFS_HDR_CLOCK_OFF) != ck->clock)
 		return -REFS_EFSCORRUPTED;
 
@@ -235,25 +236,39 @@ int refs_ckpt_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
 	pl_len = refs_le32(buf + REFS_CKPT_PAYLOAD_LEN);
 	if (pl_len && (pl_off < list_end || !refs_in_bounds(size, pl_off, pl_len)))
 		return -REFS_EFSCORRUPTED;
+	/* no payload: the volume was not dismounted cleanly (F-CKPT-048) */
+	ck->unclean = !pl_len;
+	/* the change journal state, four u64 (F-USN-004, F-USN-005) */
+	if (pl_len >= sizeof(ck->usn)) {
+		for (i = 0; i < ARRAY_SIZE(ck->usn); i++)
+			ck->usn[i] = refs_le64(buf + pl_off + 8 * i);
+		ck->have_usn = true;
+	}
 	ck->nroots = REFS_CKPT_ROOT_COUNT;
 	ck->groots = refs_global_roots;
 	return 0;
 }
 
 /**
- * refs_ckpt_read() - read both checkpoint copies and choose one
+ * refs_ckpt_read_which() - read both checkpoint copies and choose one
  * @dev: the volume device
  * @v: geometry
  * @sb: the chosen superblock (checkpoint LCNs)
+ * @older: take the older copy (release 1.5 F1, F-CKPT-049) instead of
+ *	the newest
  * @ck: result
  *
- * Takes the valid copy with the higher clock, the first one on a tie
- * (F-CKPT-002, spec 003 FR-030).
+ * Normally takes the valid copy with the higher clock, the first one on a
+ * tie (F-CKPT-002, spec 003 FR-030). With @older, both copies must be
+ * valid and their clocks must differ: the one with the lower clock is
+ * taken (F-CKPT-049).
  *
- * Return: 0, or the first copy's error when neither copy is valid.
+ * Return: 0, the first copy's error when neither copy is valid, or
+ * -ENOENT when @older is asked and there is no older valid copy.
  */
-int refs_ckpt_read(struct refs_dev *dev, const struct refs_vbr *v,
-		   const struct refs_supb *sb, struct refs_ckpt *ck)
+int refs_ckpt_read_which(struct refs_dev *dev, const struct refs_vbr *v,
+			 const struct refs_supb *sb, bool older,
+			 struct refs_ckpt *ck)
 {
 	struct refs_ckpt *c;
 	int ret[REFS_SUPB_CKPT_COUNT], i, best = -1;
@@ -287,11 +302,41 @@ int refs_ckpt_read(struct refs_dev *dev, const struct refs_vbr *v,
 		return ret[0];
 	}
 
+	if (older) {
+		if (ret[0] || ret[1] || c[0].clock == c[1].clock) {
+			refs_free(c);
+			refs_err("no older checkpoint: %s",
+				 ret[0] || ret[1] ? "only one copy is valid" :
+				 "both copies have the same clock");
+			return -ENOENT;
+		}
+		best = 1 - best;
+	}
 	*ck = c[best];
+	/* whether the volume was shut down cleanly is the newest's to say
+	 * (F-CKPT-048: periodic checkpoints never carry the payload)
+	 */
+	if (older)
+		ck->unclean = c[1 - best].unclean;
 	ck->copy = best;
 	ck->other_valid = !ret[1 - best];
 	if (ck->other_valid)
 		ck->other_clock = c[1 - best].clock;
 	refs_free(c);
 	return 0;
+}
+
+/**
+ * refs_ckpt_read() - read both checkpoint copies and choose the newest
+ * @dev: the volume device
+ * @v: geometry
+ * @sb: the chosen superblock (checkpoint LCNs)
+ * @ck: result
+ *
+ * Return: as refs_ckpt_read_which().
+ */
+int refs_ckpt_read(struct refs_dev *dev, const struct refs_vbr *v,
+		   const struct refs_supb *sb, struct refs_ckpt *ck)
+{
+	return refs_ckpt_read_which(dev, v, sb, false, ck);
 }

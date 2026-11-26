@@ -1,0 +1,112 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH REFS-RECOVER 1 2026-11-27 "linux-refs 1.5.0" "User Commands"
+.nh
+.SH NAME
+refs-recover \- find and copy out deleted files of a ReFS volume
+.SH SYNOPSIS
+.B refs-recover
+.RB [ \-\-offset
+.IR BYTES " | " \fB\-\-partition\fP " " N ]
+.RB [ \-\-json ]
+.RB [ \-\-keep\-overwritten ]
+.I IMAGE
+.RI [ DEST ]
+.br
+.B refs-recover \-\-partitions
+.I IMAGE
+.SH DESCRIPTION
+.B refs-recover
+looks for files that were deleted from a ReFS volume (3.4, 3.7 and 3.14)
+and copies them out.
+ReFS never overwrites metadata in place: a changed directory page is
+written to a new place and the old copy stays on the disk until that
+space is used again.
+A deleted file's name, its record and the list of its data clusters often
+survive in such old copies, and its data until other files take the
+clusters.
+.B refs-recover
+reads every cluster of the volume, keeps the pages that pass the same
+checks as on the normal read path (except the checksum, which ReFS keeps
+in the reference to a page, not in the page), and takes from the
+directories' old pages every file that is no longer in the volume's
+current tree, in its newest old state.
+Nothing is written to
+.IR IMAGE .
+.PP
+Without
+.I DEST
+the files are listed with a status, their size and the path they had.
+With
+.IR DEST ,
+each file that is not overwritten is copied to
+.IR DEST /path
+(a name already taken gets a number), and a report with one JSON object
+per file is written to
+.IR DEST /refs-recover.json.
+Folders whose names were not found are put under
+.IR lost+found/dir-ID .
+.SH STATUS
+.TP
+.B complete
+Every byte was read and the file's integrity checksums matched: the copy
+is the file as it was.
+.TP
+.B unverified
+Every byte was read, but the file has no integrity checksums (the default
+on ReFS), so nothing proves the clusters still hold its data rather than
+data written there later and freed again.
+.TP
+.B partial
+Some ranges are in clusters that another file or a page uses now, or
+failed their checksums; those ranges are zeros in the copy, and the
+report gives how many bytes.
+.TP
+.B overwritten
+None of the data is left: the file is listed but not copied (unless
+.BR \-\-keep\-overwritten ,
+which copies it as zeros of its size).
+.TP
+.B unreadable
+Its record could not be read.
+.SH OPTIONS
+.TP
+.B \-\-json
+List the files as JSON objects, one per line (always so in the report).
+.TP
+.B \-\-keep\-overwritten
+Copy overwritten files too.
+.TP
+.BR \-\-offset ", " \-\-partition ", " \-\-partitions ", " \-\-cache\-mb ", " \-\-raw ", " \-\-parent ", " \-\-checkpoint
+As in
+.BR refs-info (1).
+With
+.B \-\-checkpoint older
+the volume's current tree is taken from its older checkpoint.
+.TP
+.BR \-\-help ", " \-\-version
+Show the usage or the version and exit.
+.SH IMAGES
+As in
+.BR refs-info (1).
+Work on an image of the disk, made as soon as possible: every write to
+the volume can reuse the clusters a deleted file still holds.
+.SH EXIT STATUS
+.TP
+.B 0
+The search ran (also when nothing was found).
+.TP
+.B 1
+A file could not be copied (reported on standard error).
+.TP
+.B 2
+The volume could not be opened or searched (a version other than 3.4,
+3.7 or 3.14, a damaged volume, a bad argument).
+.SH EXAMPLES
+.nf
+refs-recover disk.vhdx
+refs-recover \-\-json disk.vhdx > deleted.json
+refs-recover disk.vhdx /srv/recovered
+.fi
+.SH SEE ALSO
+.BR refs-extract (1),
+.BR refs-info (1)

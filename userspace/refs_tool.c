@@ -27,13 +27,22 @@ static const char common_help[] =
 	"  --partitions       list the partitions of IMAGE and exit\n"
 	"  --cache-mb N       cache of verified metadata pages, in MiB\n"
 	"                     (default 64; 0 turns it off)\n"
+	"  --parent FILE      parent or backing file of a differencing image,\n"
+	"                     instead of the stored path (repeat for each\n"
+	"                     level, the image's own parent first)\n"
+	"  --raw              read IMAGE as it is, without detecting VHDX,\n"
+	"                     VHD or qcow2\n"
+	"  --checkpoint WHICH newest (default) or older: read the volume as\n"
+	"                     of its older checkpoint, the state one step\n"
+	"                     before (ReFS 3.1 to 3.4, 3.7, 3.14)\n"
 
 	"  --help             show this help and exit\n"
 	"  --version          show the version and exit\n"
 	"\n"
-	"IMAGE is a partition, a raw disk image or a fixed VHD (GPT or MBR);\n"
-	"with exactly one ReFS partition it is found by itself. Expose VHDX,\n"
-	"qcow2 and dynamic VHD images with qemu-nbd --read-only first.\n"
+	"IMAGE is a partition, a whole disk or a disk image: raw, VHDX, VHD\n"
+	"(fixed, dynamic or differencing) or qcow2, with a GPT or MBR; with\n"
+	"exactly one ReFS partition it is found by itself. Images are never\n"
+	"written to.\n"
 	"Exit status: 0 done, 1 something was not found, read or copied,\n"
 	"2 cannot start.\n";
 
@@ -48,6 +57,9 @@ enum {
 	OPT_PARTITION,
 	OPT_PARTITIONS,
 	OPT_CACHE_MB,
+	OPT_PARENT,
+	OPT_RAW,
+	OPT_CHECKPOINT,
 	OPT_HELP,
 	OPT_VERSION,
 };
@@ -57,6 +69,9 @@ static const struct option common_opts[] = {
 	{ "partition", required_argument, NULL, OPT_PARTITION },
 	{ "partitions", no_argument, NULL, OPT_PARTITIONS },
 	{ "cache-mb", required_argument, NULL, OPT_CACHE_MB },
+	{ "parent", required_argument, NULL, OPT_PARENT },
+	{ "raw", no_argument, NULL, OPT_RAW },
+	{ "checkpoint", required_argument, NULL, OPT_CHECKPOINT },
 	{ "help", no_argument, NULL, OPT_HELP },
 	{ "version", no_argument, NULL, OPT_VERSION },
 };
@@ -95,6 +110,22 @@ static void common_option(struct refs_tool *t, int opt, const char *arg)
 		    v > REFS_TOOL_CACHE_MB_MAX)
 			refs_tool_usage(t);
 		refs_user_set_pcache(v << 20);
+		break;
+	case OPT_PARENT:	/* spec 021 */
+		if (t->img.nparents >= REFS_IMG_MAX_PARENTS || !*arg)
+			refs_tool_usage(t);
+		t->img.parents[t->img.nparents++] = arg;
+		break;
+	case OPT_RAW:
+		t->img.raw = true;
+		break;
+	case OPT_CHECKPOINT:	/* release 1.5 F1 */
+		if (!strcmp(arg, "older"))
+			t->older_ckpt = true;
+		else if (!strcmp(arg, "newest"))
+			t->older_ckpt = false;
+		else
+			refs_tool_usage(t);
 		break;
 	case OPT_HELP:
 		printf("usage: %s\n\n%s%s", t->usage, t->help ? t->help : "",
@@ -257,25 +288,72 @@ void refs_part_print(FILE *out, const char *image, const struct refs_disk *d)
 	}
 }
 
+/**
+ * refs_img_print() - the image line of --partitions and of refusals
+ * @out: stdout or stderr
+ * @image: the image path
+ * @info: what refs_img_open() found
+ */
+void refs_img_print(FILE *out, const char *image,
+		    const struct refs_img_info *info)
+{
+	u32 i;
+
+	if (info->format == REFS_IMG_RAW)
+		return;
+	fprintf(out, "%s: %s image, virtual disk %" PRIu64 " bytes", image,
+		refs_img_format_name(info->format), info->vsize);
+	if (info->block)
+		fprintf(out, ", %s %" PRIu32 " bytes",
+			info->format == REFS_IMG_QCOW2 ? "clusters" : "blocks",
+			info->block);
+	if (info->lsector)
+		fprintf(out, ", %" PRIu32 "-byte sectors", info->lsector);
+	if (info->format == REFS_IMG_QCOW2 && info->extended_l2)
+		fprintf(out, ", subclusters");
+	if (info->depth > 1) {
+		fprintf(out, ", parents:");
+		for (i = 1; i < info->depth && i < REFS_IMG_MAX_DEPTH; i++)
+			fprintf(out, "%s %s", i > 1 ? "," : "",
+				refs_img_format_name(info->chain[i]));
+	}
+	if (info->log_replayed)
+		fprintf(out, ", log replayed in memory");
+	if (info->dirty)
+		fprintf(out, ", dirty (not closed by QEMU)");
+	fprintf(out, "\n");
+}
+
+static int open_image(const struct refs_tool *t, const char *image,
+		      struct refs_dev **file, struct refs_img_info *info)
+{
+	int ret = refs_img_open(image, &t->img, file, info);
+
+	if (ret)
+		fprintf(stderr, "%s: %s: cannot open: %s (%d)\n", t->name,
+			image, info->msg[0] ? info->msg :
+			ret == -EINVAL ? "not a file or block device" :
+			strerror(-ret), ret);
+	return ret;
+}
+
 static int scan(const struct refs_tool *t, const char *image,
-		struct refs_dev **file, struct refs_disk **d)
+		struct refs_dev **file, struct refs_disk **d,
+		struct refs_img_info *info)
 {
 	int ret;
 
 	*d = NULL;
-	ret = refs_filedev_open(image, file);
-	if (ret) {
-		fprintf(stderr, "%s: %s: cannot open: %s (%d)\n", t->name,
-			image, ret == -EINVAL ? "not a file or block device" :
-			strerror(-ret), ret);
+	ret = open_image(t, image, file, info);
+	if (ret)
 		return ret;
-	}
 	*d = malloc(sizeof(**d));
 	ret = *d ? refs_part_scan(*file, *d) : -ENOMEM;
 	if (ret) {
+		refs_img_print(stderr, image, info);
 		fprintf(stderr, "%s: %s: %s (%d)\n", t->name, image,
 			ret == -EOPNOTSUPP ?
-			"dynamic or differencing VHD: expose it with qemu-nbd --read-only first" :
+			"dynamic or differencing VHD that could not be opened" :
 			ret == -REFS_EFSCORRUPTED ?
 			"damaged partition table (give --offset)" :
 			refs_tool_errtext(ret), ret);
@@ -289,11 +367,13 @@ static int scan(const struct refs_tool *t, const char *image,
 
 static int list_partitions(const struct refs_tool *t, const char *image)
 {
+	struct refs_img_info info;
 	struct refs_dev *file;
 	struct refs_disk *d;
 
-	if (scan(t, image, &file, &d))
+	if (scan(t, image, &file, &d, &info))
 		return REFS_EXIT_START;
+	refs_img_print(stdout, image, &info);
 	refs_part_print(stdout, image, d);
 	free(d);
 	refs_dev_put(file);
@@ -315,6 +395,7 @@ int refs_tool_open(const struct refs_tool *t, const char *image,
 		   struct refs_dev **dev)
 {
 	const struct refs_part *pick = NULL;
+	struct refs_img_info info;
 	struct refs_dev *file;
 	struct refs_disk *d;
 	u32 i, nrefs = 0;
@@ -322,12 +403,9 @@ int refs_tool_open(const struct refs_tool *t, const char *image,
 
 	*dev = NULL;
 	if (t->have_offset) {
-		ret = refs_filedev_open(image, &file);
-		if (ret) {
-			fprintf(stderr, "%s: %s: cannot open: %s (%d)\n",
-				t->name, image, strerror(-ret), ret);
+		ret = open_image(t, image, &file, &info);
+		if (ret)
 			return ret;
-		}
 		ret = refs_slicedev_create(file, t->offset, dev);
 		if (ret)
 			fprintf(stderr, "%s: %s: offset %" PRIu64
@@ -335,7 +413,7 @@ int refs_tool_open(const struct refs_tool *t, const char *image,
 				t->offset);
 		return ret;
 	}
-	ret = scan(t, image, &file, &d);
+	ret = scan(t, image, &file, &d, &info);
 	if (ret)
 		return ret;
 	for (i = 0; i < d->count; i++) {
@@ -363,6 +441,7 @@ int refs_tool_open(const struct refs_tool *t, const char *image,
 	else
 		ret = 0;
 	if (ret) {
+		refs_img_print(stderr, image, &info);
 		refs_part_print(stderr, image, d);
 		refs_dev_put(file);
 	} else {

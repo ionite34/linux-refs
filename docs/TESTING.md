@@ -489,3 +489,87 @@ commit 1537cea, 2026-11-25, without exceptions):
     driver on the same four kernels, the target's KUnit suite included
     (`tests/lab/itest-spaces-dm.sh`; kernels built with `SSPACES_DIR`).
 
+## 15. New in 1.5
+
+What release 1.5 adds to the tests (the release gate passed on commit
+0ed66d1, 2026-11-26, at the 1.1 to 1.3 fuzz budget; the LTO build fix
+8cfd578 after it was checked with the unit, tool and lab tests, the
+quality check and 15 minutes of fuzz_img):
+
+- **Disk images** (spec 021). Every base lab image (3.1, 3.4, 3.7, 3.14)
+  converted by `qemu-img` to VHDX, dynamic VHD, qcow2 version 2, qcow2
+  with zstd-compressed clusters, qcow2 with subclusters, and an empty
+  qcow2 overlay over the VHDX: the whole virtual disk through the image
+  layer has the SHA-256 of the original, and `refs-info --check`, the
+  tree and `refs-cat` pass on each (48 containers, `make
+  itest-containers`). Further conversions (fixed and 1 MiB-block VHDX,
+  512-byte and 2 MiB qcow2 clusters, deflate) and four backing chains
+  written with `qemu-io` (over qcow2, over raw, with subclusters, three
+  levels) equal the same writes on a raw copy. A unit suite of 34 cases
+  builds images of all three formats from their published documents
+  (differencing VHDX and VHD, a VHDX log with data and zero descriptors,
+  every refusal) and passes, also under AddressSanitizer and UBSan.
+  `fuzz_img`: 28.2 million runs, no finding. Images made by Windows
+  (Server 2025: dynamic and fixed VHDX, dynamic VHD, a differencing VHDX
+  over its base, a VHDX whose log Windows replayed): the whole virtual
+  disk equals the SHA-256 Windows read through \\.\PhysicalDriveN, and
+  every file the manifest; a VHDX left with its log (VM powered off while
+  writing) replayed in memory equals Windows' replayed copy.
+- **ReFS 3.2 and 3.3** (spec 022). The eight lab volumes made by Windows
+  10 1703 and 1709 in offline VMs (base and feature volumes, 4 KiB and
+  64 KiB clusters) through every tool, `refs-fuse` and the kernel driver
+  (6.18.64, 7.3.5): every file and stream equal to the manifest; the
+  fifteen captures of volumes upgraded from them by Server 2019, 2022 and
+  2025 (cache/upgrade32) likewise.
+- **4096-byte sectors** (spec 024). The nine lab volumes of 3.2, 3.3, 3.4,
+  3.7 and 3.14 on 4096-byte sectors (cache/4kn) through the tools and the
+  kernel driver: every file equal to the manifest; and eight volumes of
+  the intermediate versions 3.5, 3.6 and 3.8 to 3.13 on 4096-byte sectors
+  (EXP-157 to EXP-164, made by a capped upgrade): `refs-info --check`
+  clean (the backup VBR keeps 3.4), every file equal to the manifest (on
+  3.5 the files written before the upgrade, which Windows itself cannot
+  open there, equal the manifest taken before it, cache/4kn35); 3.6 and
+  3.8 to 3.13 through the kernel driver too.
+- **The older checkpoint** (spec 023). On the base volumes of 3.4, 3.7
+  and 3.14 the tree through the older checkpoint equals the manifest; on
+  the six volumes cut off while a writer ran (cache/unclean) every path
+  read through it is one state the writer confirmed, never a later one
+  than the newest checkpoint gives (`unclean-check.py --older`).
+- **Deleted files** (spec 025). The 18 stepped captures of cache/forensics
+  (3.4, 3.7, 3.14; 4 KiB and 64 KiB clusters; after deleting, writing new
+  files and filling to 95 %), against the RE track's block markers: no
+  file reported complete or unverified holds wrong bytes, every deleted
+  file whose row survived is found, overwritten and partial files as the
+  markers show (`recover-check.py` in `make itest`). `fuzz_recover`: 1.34
+  million runs, no finding.
+- **The redo log** (spec 026, F3). On the six volumes of cache/unclean
+  (3.4, 3.7, 3.14; live snapshot and hard power-off while a writer ran),
+  `refs-log` names every file whose last confirmed state at the capture
+  moment is newer than the checkpoint's (one rename at the moment of the
+  cut excepted, as F-LOG-007 found), and lists nothing as after the
+  checkpoint that is not (`log-check.py` in `make itest`). `fuzz_log`
+  (the record parser): 8.4 million runs in a minute, no finding.
+- **The change journal** (spec 027, F4). On the stepped captures of
+  cache/usn (EXP-152 on 3.4, EXP-153 on 3.7, EXP-154 and EXP-155 on
+  3.14 with 4 KiB and 64 KiB clusters; EXP-156 on 3.14 after one and two
+  wraps, 319,472 and 319,466 records: journal created, files
+  written, renamed, 24,000 files created and deleted, journal deleted),
+  every record `refs-usn` lists equals Windows' `fsutil usn readjournal`
+  CSV taken with the capture, field by field (USN, name, reasons, time,
+  attributes, 128-bit file and parent ID, version, length), and the
+  journal ends at fsutil's Next USN; the path of every live file in the
+  step's manifest is right, and every folder named from the journal is
+  one of an earlier step (`usn-check.py` in `make itest`). A unit suite
+  covers the record versions, the walk with and without a known end (old
+  pages after the end), a start inside a page, the wrap segments with
+  EXP-156's values, and refusals. `fuzz_usn` (segments and records):
+  379 million runs in 10 minutes, no finding.
+- **AddressSanitizer and UBSan on real data.** Every tool and `refs-fuse`
+  built with ASan and UBSan (clang, leaks on, stop at the first report)
+  through the whole `make itest` (every lab image, cache/usn,
+  cache/unclean, cache/replayed, cache/forensics): all passed, no
+  report.
+- **An independent review** of the image layer and `refs-recover` by a
+  separate agent: 18 findings checked and fixed; every test above passed
+  again after the fixes.
+

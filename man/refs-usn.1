@@ -1,0 +1,80 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH REFS-USN 1 2026-11-27 "linux-refs 1.5.0" "User Commands"
+.nh
+.SH NAME
+refs-usn \- list the change journal (USN journal) of a ReFS volume
+.SH SYNOPSIS
+.B refs-usn
+.RB [ \-\-offset
+.IR BYTES " | " \fB\-\-partition\fP " " N ]
+.RB [ \-\-json ]
+.I IMAGE
+.br
+.B refs-usn \-\-partitions
+.I IMAGE
+.SH DESCRIPTION
+When the change journal of a volume is on (it is off by default; backup,
+search and other applications turn it on, or
+.B fsutil usn createjournal
+does), Windows records every change to every file in it: creates,
+deletes, renames, data and attribute changes, each with a time.
+Deleted files stay in the journal until it is full and its oldest
+records are dropped, so it is a timeline of what happened on the volume.
+.PP
+.B refs-usn
+lists the journal oldest first, as Windows'
+.B fsutil usn readjournal
+would: one line per record with the USN (the record's position in the
+journal), the time (UTC), the reasons, and the name with the path of its
+folder.
+A folder deleted since is named as the journal last recorded it; a
+folder neither the volume nor the journal names shows as
+.BI <folder\ 0x ID >\fR.\fP
+A file usually has several records per change: Windows adds a reason to
+the file's record each time, and writes a record with
+.B close
+when the last handle is closed.
+Nothing is written to
+.IR IMAGE .
+.PP
+Where the records are, also in a journal that has wrapped (its oldest
+records overwritten by new ones), is taken from the checkpoint of a
+volume that was shut down cleanly.
+On a volume that was not, the records are listed from the start of the
+journal as long as they continue it, with a message; in a journal that
+has wrapped that can be none.
+.SH OPTIONS
+.TP
+.B \-\-json
+One JSON object per record: usn, time, reason (the flags as a number),
+reasons, file_id and parent_id (128-bit, as Windows prints them), name,
+folder, folder_from_journal (the folder was named from the journal),
+attributes, source, version, minor, length, filetime.
+.TP
+.BR \-\-offset ", " \-\-partition ", " \-\-partitions ", " \-\-raw ", " \-\-parent ", " \-\-checkpoint
+As in
+.BR refs-info (1).
+.TP
+.BR \-\-help ", " \-\-version
+Show the usage or the version and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+The journal was listed.
+.TP
+.B 1
+The volume has no change journal, or part of the journal could not be
+read.
+.TP
+.B 2
+The volume could not be opened, its checkpoint's journal state does not
+fit the journal, or a bad argument.
+.SH EXAMPLES
+.nf
+refs-usn disk.vhdx
+refs-usn \-\-json disk.raw > journal.json
+.fi
+.SH SEE ALSO
+.BR refs-info (1),
+.BR refs-log (1),
+.BR refs-recover (1)

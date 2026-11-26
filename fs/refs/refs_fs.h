@@ -27,7 +27,7 @@
  * @gid: group of every file
  * @fmask: permission mask of files
  * @dmask: permission mask of directories
- * @force_version: accept a 3.x version outside 3.4 to 3.14 (logged)
+ * @force_version: accept a 3.x version outside 3.1 to 3.14 (logged)
  * @drive: the volume's drive letter in Windows ('A' to 'Z'), or 0
  * @nocsum: data checksums are not verified (spec 009 FR-020)
  * @mode: streams= (spec 009 clarification 4)

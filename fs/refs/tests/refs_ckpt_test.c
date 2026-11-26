@@ -14,8 +14,9 @@ static const struct refs_bparams l314 = { 14, 4096, 128 };
 static const struct refs_bparams l37 = { 7, 4096, 128 };
 
 /* Choose a checkpoint of @vol through a memory device; frees @vol. */
-static int read_ckpt(struct kunit *test, u8 *vol,
-		     const struct refs_bparams *bp, struct refs_ckpt *ck)
+static int read_ckpt_which(struct kunit *test, u8 *vol,
+			   const struct refs_bparams *bp, bool older,
+			   struct refs_ckpt *ck)
 {
 	struct refs_dev *dev = NULL;
 	struct refs_supb sb;
@@ -29,9 +30,15 @@ static int read_ckpt(struct kunit *test, u8 *vol,
 		return ret;
 	ret = refs_supb_read(dev, &v, &sb);
 	if (!ret)
-		ret = refs_ckpt_read(dev, &v, &sb, ck);
+		ret = refs_ckpt_read_which(dev, &v, &sb, older, ck);
 	refs_dev_put(dev);
 	return ret;
+}
+
+static int read_ckpt(struct kunit *test, u8 *vol,
+		     const struct refs_bparams *bp, struct refs_ckpt *ck)
+{
+	return read_ckpt_which(test, vol, bp, false, ck);
 }
 
 static u8 *ckpt_at(u8 *vol, const struct refs_bparams *bp, int copy)
@@ -126,6 +133,78 @@ static void ckpt_choice(struct kunit *test)
 	ckpt_at(vol, bp, 0)[0x7C] ^= 1;
 	ckpt_at(vol, bp, 1)[0x7C] ^= 1;
 	KUNIT_EXPECT_EQ(test, read_ckpt(test, vol, bp, &ck), -REFS_EFSBADCRC);
+}
+
+/* The clean-dismount mark on 3.x: the payload length (F-CKPT-048) */
+static void ckpt_clean_mark(struct kunit *test)
+{
+	const struct refs_bparams *bp = &l314;
+	u32 cs = bp->cluster_size;
+	struct refs_ckpt ck;
+	struct refs_vbr v;
+	u8 *vol, *c;
+
+	vol = rb_volume(bp);
+	KUNIT_ASSERT_NOT_NULL(test, vol);
+	KUNIT_ASSERT_EQ(test, rb_vbr_of(vol, bp, &v), 0);
+	c = ckpt_at(vol, bp, 0);
+	KUNIT_ASSERT_EQ(test, refs_ckpt_parse(c, &v, RB_CKPT_LCN0, &ck), 0);
+	KUNIT_EXPECT_FALSE(test, ck.unclean);		/* payload 0x20 */
+	rb_put32(c + REFS_CKPT_PAYLOAD_LEN, 0);
+	rb_ckpt_fix_csum(c, cs);
+	KUNIT_ASSERT_EQ(test, refs_ckpt_parse(c, &v, RB_CKPT_LCN0, &ck), 0);
+	KUNIT_EXPECT_TRUE(test, ck.unclean);
+	refs_free(vol);
+
+	/* newest (copy 1) without payload: the older one reports it too */
+	vol = rb_volume(bp);
+	KUNIT_ASSERT_NOT_NULL(test, vol);
+	c = ckpt_at(vol, bp, 1);
+	rb_put32(c + REFS_CKPT_PAYLOAD_LEN, 0);
+	rb_ckpt_fix_csum(c, cs);
+	KUNIT_ASSERT_EQ(test, read_ckpt_which(test, vol, bp, true, &ck), 0);
+	KUNIT_EXPECT_EQ(test, ck.copy, 0);
+	KUNIT_EXPECT_TRUE(test, ck.unclean);
+}
+
+/* The older checkpoint (release 1.5 F1, F-CKPT-049) */
+static void ckpt_older(struct kunit *test)
+{
+	const struct refs_bparams *bp = &l314;
+	u32 cs = bp->cluster_size;
+	struct refs_ckpt ck;
+	u8 *vol, *c;
+
+	/* the copy with the lower clock */
+	vol = rb_volume(bp);
+	KUNIT_ASSERT_NOT_NULL(test, vol);
+	KUNIT_ASSERT_EQ(test, read_ckpt_which(test, vol, bp, true, &ck), 0);
+	KUNIT_EXPECT_EQ(test, ck.clock, RB_CKPT_CLOCK0);
+	KUNIT_EXPECT_EQ(test, ck.copy, 0);
+	KUNIT_EXPECT_TRUE(test, ck.other_valid);
+	KUNIT_EXPECT_EQ(test, ck.other_clock, RB_CKPT_CLOCK1);
+
+	/* equal clocks: no older copy */
+	vol = rb_volume(bp);
+	KUNIT_ASSERT_NOT_NULL(test, vol);
+	c = ckpt_at(vol, bp, 1);
+	rb_put64(c + REFS_HDR_CLOCK_OFF, RB_CKPT_CLOCK0);
+	rb_put64(c + REFS_CKPT_CLOCK_OFF, RB_CKPT_CLOCK0);
+	rb_ckpt_fix_csum(c, cs);
+	KUNIT_EXPECT_EQ(test, read_ckpt_which(test, vol, bp, true, &ck),
+			-ENOENT);
+
+	/* one copy damaged: no older copy (never the newest instead) */
+	vol = rb_volume(bp);
+	KUNIT_ASSERT_NOT_NULL(test, vol);
+	ckpt_at(vol, bp, 0)[0x7C] ^= 1;
+	KUNIT_EXPECT_EQ(test, read_ckpt_which(test, vol, bp, true, &ck),
+			-ENOENT);
+	vol = rb_volume(bp);
+	KUNIT_ASSERT_NOT_NULL(test, vol);
+	ckpt_at(vol, bp, 1)[0x7C] ^= 1;
+	KUNIT_EXPECT_EQ(test, read_ckpt_which(test, vol, bp, true, &ck),
+			-ENOENT);
 }
 
 /* Parse one copy of @bp after @edit; returns refs_ckpt_parse()'s result */
@@ -292,6 +371,8 @@ static void ckpt_parse_refusals(struct kunit *test)
 static struct kunit_case refs_ckpt_test_cases[] = {
 	KUNIT_CASE(ckpt_valid_layouts),
 	KUNIT_CASE(ckpt_choice),
+	KUNIT_CASE(ckpt_older),
+	KUNIT_CASE(ckpt_clean_mark),
 	KUNIT_CASE(ckpt_parse_refusals),
 	{}
 };

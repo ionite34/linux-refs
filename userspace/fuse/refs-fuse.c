@@ -89,6 +89,9 @@ struct options {
 	char *driveletter;
 	char *offset;
 	unsigned int partition;
+	char *parent;
+	int raw;
+	char *checkpoint;
 	int rw;
 	char *pfx;		/* -o pfx=FILE (spec 017 T007) */
 	char *pfx_pass_file;
@@ -1526,6 +1529,9 @@ static const struct fuse_opt opt_spec[] = {
 	OPT("driveletter=%s", driveletter),
 	OPT("offset=%s", offset),
 	OPT("partition=%u", partition),
+	OPT("parent=%s", parent),
+	OPT("raw", raw),
+	OPT("checkpoint=%s", checkpoint),
 #ifdef REFS_HAVE_EFS
 	OPT("pfx=%s", pfx),
 	OPT("pfx_pass_file=%s", pfx_pass_file),
@@ -1544,9 +1550,10 @@ static const char usage[] =
 	"usage: refs-fuse [-f] [-d] [-s] [-o OPTIONS] IMAGE MOUNTPOINT\n";
 
 static const char help[] =
-	"\nMount a ReFS volume read-only. IMAGE is a partition, a disk, a raw\n"
-	"disk image or a fixed VHD (GPT or MBR); the one ReFS partition is\n"
-	"found by itself.\n\n"
+	"\nMount a ReFS volume read-only. IMAGE is a partition, a disk or a disk\n"
+	"image: raw, VHDX, VHD (fixed, dynamic, differencing) or qcow2, with a\n"
+	"GPT or MBR; the one ReFS partition is found by itself. Images are\n"
+	"never written to.\n\n"
 	"  -o uid=N,gid=N       owner of every file (default: you)\n"
 	"  -o umask=M           permission mask (default 022)\n"
 	"  -o fmask=M,dmask=M   masks for files and directories\n"
@@ -1554,7 +1561,12 @@ static const char help[] =
 	"                       mount\n"
 	"  -o partition=N       use partition N of a disk image\n"
 	"  -o offset=BYTES      the volume starts at this byte offset\n"
-	"  -o force_version     accept a 3.x version outside 3.4 to 3.14\n"
+	"  -o parent=FILE       the parent or backing file of a differencing\n"
+	"                       image, instead of its stored path\n"
+	"  -o raw               read IMAGE as it is (no VHDX, VHD, qcow2)\n"
+	"  -o checkpoint=older  the volume as of its older checkpoint (3.1 to\n"
+	"                       3.4, 3.7, 3.14; default newest)\n"
+	"  -o force_version     accept a 3.x version outside 3.1 to 3.14\n"
 	"  -o streams=MODE      named streams: folder (default: the folder\n"
 	"                       .refs-streams and user.* xattrs), xattr, none\n"
 	"  -o streamdir=NAME    the stream folder's name\n"
@@ -1671,6 +1683,20 @@ static int open_volume(void)
 		tool.have_offset = true;
 	}
 	tool.partition = fs.o.partition;
+	tool.img.raw = fs.o.raw;
+	if (fs.o.checkpoint) {
+		if (strcmp(fs.o.checkpoint, "older") &&
+		    strcmp(fs.o.checkpoint, "newest")) {
+			fprintf(stderr, "refs-fuse: checkpoint=%s: older or newest\n",
+				fs.o.checkpoint);
+			return -EINVAL;
+		}
+		oo.older_ckpt = !strcmp(fs.o.checkpoint, "older");
+	}
+	if (fs.o.parent) {
+		tool.img.parents[0] = fs.o.parent;
+		tool.img.nparents = 1;
+	}
 	ret = refs_tool_open(&tool, image, &fs.dev);
 	if (ret)
 		return ret;

@@ -163,8 +163,18 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 		goto fail;
 	/* 2. superblock (FR-020, FR-021), 3. checkpoint (FR-030 to FR-032) */
 	ret = refs_supb_read(dev, &vol->vbr, &vol->sb);
+	if (!ret && opts && opts->older_ckpt &&
+	    (vol->vbr.v1x || (vol->vbr.minor > REFS_MINOR_MIN &&
+			      vol->vbr.minor != 7 &&
+			      vol->vbr.minor != REFS_MINOR_MAX))) {
+		/* F-CKPT-049 is verified on 3.1 to 3.4, 3.7 and 3.14 */
+		refs_err("the older checkpoint is not supported on ReFS %u.%u",
+			 vol->vbr.major, vol->vbr.minor);
+		ret = -EOPNOTSUPP;
+	}
 	if (!ret)
-		ret = refs_ckpt_read(dev, &vol->vbr, &vol->sb, &vol->ck);
+		ret = refs_ckpt_read_which(dev, &vol->vbr, &vol->sb,
+					   opts && opts->older_ckpt, &vol->ck);
 	if (ret)
 		goto fail;
 	vol->pc.dev = dev;
@@ -201,8 +211,11 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 	/* 6. signs of compression (F-FEAT-029, spec 005 FR-061); 3.x only */
 	if (!vol->vbr.v1x)
 		compression_signs(vol);
-	/* 1.x: no payload in the checkpoint (F-V1X-028, F-V1X-026, F-V1X-027) */
-	if (vol->ck.unclean)
+	/* 1.x: no payload in the checkpoint (F-V1X-028, F-V1X-026, F-V1X-027);
+	 * 3.x reads as of its newest checkpoint as before (F-CKPT-046), its
+	 * state is shown by refs-info
+	 */
+	if (vol->vbr.v1x && vol->ck.unclean)
 		refs_warn("ReFS %u.%u volume was not shut down cleanly: changes of its last seconds (renames above all) may be missing",
 			  vol->vbr.major, vol->vbr.minor);
 

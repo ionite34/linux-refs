@@ -1,0 +1,75 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * refs_log.h - the redo log (MLog) as a timeline (release 1.5 F3, spec
+ * 026; docs/format/redolog.md, F-LOG-001 to F-LOG-007). Userspace only.
+ * The records are reported, never applied (F-LOG-007's rule for F3).
+ */
+#ifndef REFS_LOG_H
+#define REFS_LOG_H
+
+#include "refs_volume.h"
+
+/**
+ * struct refs_log_info - where the log is (F-LOG-001) and where the
+ *	checkpoint stands in it (F-LOG-007)
+ * @start: first cluster of the log area (real)
+ * @end: cluster after it
+ * @clusters: its size in clusters
+ * @blocks: its size in 4 KiB blocks (F-LOG-002)
+ * @control: the clusters of the two control blocks
+ * @ckpt_lsn: the newest checkpoint's log position (F-CKPT-010)
+ * @guid: the log's GUID (F-LOG-003), from the first valid entry
+ * @have_guid: @guid is set
+ */
+struct refs_log_info {
+	u64 start;
+	u64 end;
+	u64 clusters;
+	u64 blocks;
+	u64 control[2];
+	u64 ckpt_lsn;
+	u8 guid[16];
+	bool have_guid;
+};
+
+/**
+ * struct refs_log_rec - one redo record (F-LOG-004)
+ * @lsn: the LSN of the entry that holds it (F-LOG-003)
+ * @after: the record is in the replay window: after the newest
+ *	checkpoint's position (F-LOG-007); false for older entries (--all)
+ * @batch: the batch's number in its entry, from 0
+ * @index: the record's number in its batch, from 0
+ * @op: the operation code (F-LOG-006)
+ * @flags: the record's flags (+0x2C)
+ * @rec: the record's bytes
+ * @len: their number
+ * @npath: path elements (F-LOG-005)
+ * @nval: values
+ */
+struct refs_log_rec {
+	u64 lsn;
+	bool after;
+	u32 batch;
+	u32 index;
+	u32 op;
+	u32 flags;
+	const u8 *rec;
+	u32 len;
+	u32 npath;
+	u32 nval;
+};
+
+typedef int (*refs_log_fn)(void *ctx, const struct refs_log_rec *r);
+
+int refs_log_find(struct refs_volume *vol, struct refs_log_info *li);
+int refs_log_walk(struct refs_volume *vol, struct refs_log_info *li,
+		  bool before_too, refs_log_fn fn, void *ctx);
+int refs_log_path(const struct refs_log_rec *r, u32 i, u32 *holder,
+		  u32 *schema, const u8 **key, u32 *klen);
+int refs_log_value(const struct refs_log_rec *r, u32 i, const u8 **val,
+		   u32 *len);
+const char *refs_log_op_name(u32 op);
+int refs_log_entry_records(const u8 *buf, u32 nblk, u64 lsn, bool after,
+			   refs_log_fn fn, void *ctx);
+
+#endif /* REFS_LOG_H */

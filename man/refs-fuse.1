@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-FUSE 1 2026-11-26 "linux-refs 1.4.0" "User Commands"
+.TH REFS-FUSE 1 2026-11-27 "linux-refs 1.5.0" "User Commands"
 .nh
 .SH NAME
 refs-fuse \- mount a ReFS volume read-only with FUSE
@@ -27,18 +27,17 @@ as a read-only filesystem in userspace, as a normal user, so that
 .BR tar (1),
 .BR find (1)
 and file managers work on it.
-It reads ReFS 3.1 and 3.4 to 3.14 (Windows Server 2016, 2019, 2022 and
-2025 and Windows 11), also volumes upgraded in place and volumes
+It reads ReFS 3.1 to 3.14 (Windows Server 2016, 2019, 2022 and 2025,
+Windows 10 and Windows 11), also volumes upgraded in place and volumes
 that were not shut down cleanly (as of their last checkpoint).
 .PP
 .I IMAGE
-is a partition, a disk, a raw disk image or a fixed VHD, with a GPT or MBR
-partition table and 512- or 4096-byte sectors; the one ReFS partition is
-found by itself.
-VHDX and qcow2 images are exposed with
-.B qemu-nbd \-\-read-only
-first (see
-.BR refs-info (1)).
+is a partition, a whole disk, or a disk image: raw, VHDX, VHD or qcow2,
+also differencing images with their parents (see
+.BR refs-info (1)),
+with a GPT or MBR partition table and 512- or 4096-byte sectors; the one
+ReFS partition is found by itself.
+Images are never written to.
 .PP
 What the mount shows:
 .IP \(bu 2
@@ -152,7 +151,7 @@ The volume starts at this byte offset in
 .IR IMAGE .
 .TP
 .B \-o force_version
-Accept a ReFS 3.x version outside 3.1 and 3.4 to 3.14 (logged).
+Accept a ReFS 3.x version outside 3.1 to 3.14 (logged).
 .TP
 .BI \-o " streams=MODE"
 Named streams:
@@ -174,6 +173,23 @@ Do not verify data checksums (integrity streams), for recovering data
 from a damaged volume; the damaged units are returned as stored.
 Metadata checksums are always verified.
 Logged at mount.
+.TP
+.BI \-o " parent=FILE"
+The parent or backing file of a differencing
+.IR IMAGE ,
+instead of the path stored in it (the image's own parent; further levels
+are found as stored).
+.TP
+.BI \-o " checkpoint=older"
+Mount the volume as of its older checkpoint (see
+.BR refs-info (1));
+.B checkpoint=newest
+is the default.
+.TP
+.B \-o raw
+Read
+.I IMAGE
+as it is, without looking for a VHDX, VHD or qcow2 container.
 .TP
 .BI \-o " cache_mb=N"
 Keep up to

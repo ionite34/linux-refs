@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-EXTRACT 1 2026-11-26 "linux-refs 1.4.0" "User Commands"
+.TH REFS-EXTRACT 1 2026-11-27 "linux-refs 1.5.0" "User Commands"
 .nh
 .SH NAME
 refs-extract \- copy files and directory trees out of a ReFS volume
@@ -186,24 +186,41 @@ Read the PFX password from file descriptor
 As in
 .BR refs-info (1).
 .TP
+.BI \-\-parent " FILE"
+Use
+.I FILE
+as the parent (VHDX, VHD) or backing file (qcow2) of a differencing
+.IR IMAGE ,
+instead of the path stored in the image.
+Repeat it for each level, the image's own parent first.
+.TP
+.BI \-\-checkpoint " WHICH"
+.B newest
+(the default) or
+.BR older :
+read the volume as of its older checkpoint, the state Windows recorded
+one step before the newest (ReFS 3.1 to 3.4, 3.7 and 3.14).
+On a volume that was shut down cleanly both hold the same files; on one
+that was not, the older checkpoint can show files as they were a few
+seconds earlier, and files created, renamed or deleted in between
+differently.
+Both checkpoints must be intact; otherwise the tool stops.
+.TP
+.B \-\-raw
+Read
+.I IMAGE
+as it is, without looking for a VHDX, VHD or qcow2 container (for a raw
+disk image that happens to start like one).
+.TP
 .BR \-\-help ", " \-\-version
 Show the usage or the version and exit.
 .SH IMAGES
 As in
 .BR refs-info (1):
-a partition, a raw disk image, a disk or a fixed VHD (GPT or MBR, 512- or
-4096-byte sectors); the one ReFS partition is found by itself.
-VHDX and qcow2 images, for example from a backup, are exposed read-only
-first:
-.PP
-.RS
-.nf
-modprobe nbd
-qemu-nbd \-\-read-only \-\-connect=/dev/nbd0 disk.qcow2
-refs-extract /dev/nbd0 /Shares/Finance /srv/restore
-qemu-nbd \-\-disconnect /dev/nbd0
-.fi
-.RE
+a partition, a whole disk, or a disk image (raw, VHDX, VHD or qcow2, also
+differencing images with their parents), with a GPT or MBR partition table
+and 512- or 4096-byte sectors; the one ReFS partition is found by itself.
+Images are never written to.
 .SH EXIT STATUS
 .TP
 .B 0

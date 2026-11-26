@@ -271,10 +271,15 @@ int refs_filedev_open(const char *path, struct refs_dev **out)
 
 	if (!path || !out)
 		return -EINVAL;
-	fd = open(path, O_RDONLY | O_CLOEXEC);
+	*out = NULL;
+	/* O_NONBLOCK: a FIFO given as the image must not block the open */
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0)
 		return -errno;
 	if (fstat(fd, &st) < 0)
+		goto fail_errno;
+	if ((S_ISREG(st.st_mode) || S_ISBLK(st.st_mode)) &&
+	    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK) < 0)
 		goto fail_errno;
 	if (S_ISBLK(st.st_mode)) {
 		if (ioctl(fd, BLKGETSIZE64, &size) < 0)

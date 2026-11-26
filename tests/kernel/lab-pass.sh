@@ -4,10 +4,11 @@
 # lab-pass.sh: every lab image through the kernel test VM (spec 008 T008
 # to T011), in batches (a batch of more than 24 disks over several VMs), one after
 # the other (run.sh takes the VM lock for each):
-#   a  the 16 VHDs of refs-3.{1,4,7,14}, two damaged copies (only the
+#   a  the 24 VHDs of refs-3.{1,2,3,4,7,14}, two damaged copies (only the
 #      damaged file fails with EIO; with nocsum it reads as stored),
 #      cache/efs (encrypted files refused)
-#   b  upgrade, upgrade31 (before, mid, after), 4kn, win11
+#   b  upgrade, upgrade31 and upgrade32 (before, mid, after), replayed,
+#      4kn, win11
 #   g  compression (every file read, spec 013), extended attributes (spec 015),
 #      stream snapshots (cache/snapshots, spec 014), cache/reparse (raw
 #      reparse data as an xattr), ZERO (not ReFS)
@@ -50,7 +51,8 @@ meta_opts() {
 	return 0
 }
 
-a=("$C"/refs-3.1/*.vhd "$C"/refs-3.4/*.vhd "$C"/refs-3.7/*.vhd "$C"/refs-3.14/*.vhd)
+a=("$C"/refs-3.1/*.vhd "$C"/refs-3.2/*.vhd "$C"/refs-3.3/*.vhd "$C"/refs-3.4/*.vhd
+   "$C"/refs-3.7/*.vhd "$C"/refs-3.14/*.vhd)
 for v in "$C"/refs-3.14/features_c4k_*.vhd "$C"/refs-3.7/features_c64k_*.vhd; do
 	[[ -f $v ]] || continue
 	n=$(basename "$v" .vhd)
@@ -71,7 +73,8 @@ for r in "$C"/efs/*.raw; do
 done
 
 # shellcheck disable=SC2034 # used through the nameref below
-b=("$C"/upgrade/*.raw "$C"/upgrade31/*.raw
+b=("$C"/upgrade/*.raw "$C"/upgrade31/*.raw "$C"/upgrade32/*.raw
+   "$C"/replayed/*.replayed.raw
    "$C"/4kn/*.raw "$C"/win11/refs-3.14/*.vhd)
 g=()
 # compressed containers are read (spec 013): no refused count from the

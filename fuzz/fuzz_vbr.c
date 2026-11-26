@@ -44,15 +44,12 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 	}
 	/*
 	 * what an accepted VBR guarantees: 512-byte sectors, or 4096-byte
-	 * sectors with one sector per cluster from 3.14 on (EXP-022; also an
-	 * unknown later minor accepted with force_version), or with 1 or 16
-	 * on 3.1 (EXP-089, EXP-090)
+	 * sectors on a 3.x version from 3.1 on (F-VBR-035, F-VBR-036), with
+	 * 4 KiB or 64 KiB clusters (checked below)
 	 */
 	FUZZ_ASSERT(v.sector_size == 512 ||
-		    (v.sector_size == 4096 && v.cluster_size == 4096 &&
-		     v.major == REFS_MAJOR && v.minor >= REFS_MINOR_4KN) ||
 		    (v.sector_size == 4096 && v.major == REFS_MAJOR &&
-		     v.minor == REFS_MINOR_31));
+		     v.minor >= REFS_MINOR_31));
 	FUZZ_ASSERT(v.cluster_size == 4096 || v.cluster_size == 65536);
 	FUZZ_ASSERT(v.clusters && v.clusters * v.cluster_size <= dev);
 	FUZZ_ASSERT(v.page_size == v.clusters_per_page * v.cluster_size);

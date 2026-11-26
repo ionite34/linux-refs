@@ -9,7 +9,13 @@ one complete confirmed state of that path (never a mix; a name created
 during the run was absent before its first state), and exactly the state
 the documented rules read (observed_state_seq; null = absent).
 
-usage: unclean-check.py REFS_CAT IMAGE EXPECTED
+With --older (release 1.5 F1, F-CKPT-049) the volume is read as of its
+older checkpoint: every path must still be one complete confirmed state,
+never a later one than the newest checkpoint gives (an earlier one is
+expected where the writer was busy); how many paths are earlier is
+printed.
+
+usage: unclean-check.py [--older] REFS_CAT IMAGE EXPECTED
 Exit status: 0 all paths as expected, 1 differences (printed), 2 usage.
 """
 import json
@@ -18,13 +24,18 @@ import sys
 
 
 def main():
-    if len(sys.argv) != 4:
-        print("usage: unclean-check.py REFS_CAT IMAGE EXPECTED")
+    args = sys.argv[1:]
+    older = args[:1] == ["--older"]
+    if older:
+        args = args[1:]
+    if len(args) != 3:
+        print("usage: unclean-check.py [--older] REFS_CAT IMAGE EXPECTED")
         return 2
-    cat, image, epath = sys.argv[1:4]
+    cat, image, epath = args
+    opt = ["--checkpoint", "older"] if older else []
     exp = json.load(open(epath, encoding="utf-8"))
     paths = {p.replace("\\", "/"): v for p, v in exp["paths"].items()}
-    r = subprocess.run([cat, "--sha256", image] + sorted(paths),
+    r = subprocess.run([cat, "--sha256"] + opt + [image] + sorted(paths),
                        capture_output=True, timeout=600)
     got = {}
     for line in r.stdout.decode("utf-8", "replace").splitlines():
@@ -41,7 +52,7 @@ def main():
     for line in other:
         print("refs-cat: " + line)
         bad += 1
-    present = absent = 0
+    present = absent = earlier = 0
     for p, v in sorted(paths.items()):
         states = {s["seq"]: s["sha256"] for s in v["states"]}
         # a name that did not exist in the base state was absent before
@@ -63,10 +74,23 @@ def main():
         if have not in states.values():
             print(f"{p}: {have} is none of the confirmed states")
             bad += 1
+        elif older:
+            # where the newest checkpoint shows content, the older one
+            # never shows a later state (absence under the newest can
+            # come from a later rename or delete: no order to check)
+            seq = min(s for s, h in states.items() if h == have)
+            newest = v["observed_state_seq"]
+            if have is not None and newest is not None and seq > newest:
+                print(f"{p}: state {seq} is later than the newest's {newest}")
+                bad += 1
+            elif have != want:
+                earlier += 1
         elif have != want:
             print(f"{p}: read {have}, the rules give {want}")
             bad += 1
-    print(f"{len(paths)} paths: {present} read, {absent} absent, {bad} wrong")
+    note = f", {earlier} earlier than the newest" if older else ""
+    print(f"{len(paths)} paths: {present} read, {absent} absent{note}, "
+          f"{bad} wrong")
     return 1 if bad else 0
 
 
