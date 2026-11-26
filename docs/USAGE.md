@@ -221,6 +221,57 @@ All tools take `--help` and `--version` and exit with 0 (done), 1 (something
 was not found, read or copied; reported on stderr) or 2 (cannot start).
 Nothing is ever written to `IMAGE`.
 
+## ReFS on Storage Spaces
+
+A ReFS volume on a Storage Spaces virtual disk (simple, mirror or parity,
+from Windows Server 2016 to 2025 or Windows 10 and 11) is read through the
+separate project **linux-storage-spaces**, which assembles the virtual
+disk from the pool's member disks; linux-refs then reads it like any
+other disk. Both only read.
+
+```
+sspaces-info /dev/sdb /dev/sdc /dev/sdd          # the pool and its disks
+
+# through nbd (no kernel module needed for the pool)
+sspaces-export --socket /run/space.sock /dev/sdb /dev/sdc /dev/sdd &
+nbd-client -unix /run/space.sock /dev/nbd0 -readonly
+refs-ls -l /dev/nbd0                              # or refs-fuse, mount -t refs
+
+# through device-mapper (the dm-sspaces module)
+sspaces-setup /dev/sdb /dev/sdc /dev/sdd          # /dev/mapper/space1
+refs-ls -l /dev/mapper/space1
+```
+
+The tools find the ReFS partition on the virtual disk themselves. The
+kernel does not scan partitions on device-mapper devices: to mount the
+volume, map its partition first, for example with `kpartx -r -a
+/dev/mapper/space1` (the partitions appear as `/dev/mapper/space1p1`,
+`space1p2`, ...), then `mount -t refs -o ro` the ReFS one.
+
+Degraded pools are read from the remaining copies or parity where the
+layout allows; a member that was away while the pool changed is never
+read where Windows marked it out of step.
+
+**When the copies of a mirror differ.** linux-storage-spaces compares the
+copies of a mirror on every read; where they differ, that range fails
+with an I/O error instead of returning one of them. `sspaces-check` names
+the ranges. Each copy can then be read on its own, and linux-refs' checks
+show which one is right:
+
+```
+sspaces-check /dev/sdb /dev/sdc               # lists the ranges that differ
+sspaces-export --copy 0 --socket /run/c0.sock /dev/sdb /dev/sdc &
+nbd-client -unix /run/c0.sock /dev/nbd1 -readonly
+refs-info --check /dev/nbd1                   # checksums of the metadata
+refs-cat --sha256 /dev/nbd1 PATH              # a file with integrity streams
+# the same with --copy 1 on /dev/nbd2
+```
+
+ReFS checksums always cover the metadata and cover file data when the
+file has integrity streams; a copy that passes `refs-info --check` and
+reads the files without checksum errors is the one to use. Nothing picks
+a copy automatically.
+
 ## refs-extract
 
 ```

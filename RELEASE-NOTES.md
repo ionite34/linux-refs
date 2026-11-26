@@ -1,3 +1,37 @@
+# linux-refs 1.4.0 release notes
+
+Release date: 2026-11-26. Release gate: passed on commit 1537cea
+(2026-11-25), without exceptions; its fuzzing is the 1.3 gate's (commit
+4d7103a), as the code is unchanged. The complete list of
+what is supported is [docs/SUPPORT.md](docs/SUPPORT.md).
+
+1.3 stays the long-term-support series ([SECURITY.md](SECURITY.md)); 1.4
+adds ReFS on Storage Spaces.
+
+## New in 1.4.0
+
+- **ReFS on Storage Spaces.** A ReFS volume on a Storage Spaces virtual
+  disk (simple, two- and three-way mirror, single and dual parity; Windows
+  Server 2016 to 2025, Windows 10 and 11) is read through the separate
+  project **linux-storage-spaces** 1.0, which assembles the virtual disk
+  from the pool's member disks, read-only: over nbd with its
+  `sspaces-export` (no kernel module needed), or as `/dev/mapper/NAME`
+  with its `dm-sspaces` device-mapper target and `sspaces-setup`.
+  linux-refs then reads the volume like any disk, through the tools,
+  `refs-fuse` and the kernel driver. Degraded pools read from the
+  remaining copies or parity; members that were away are never read where
+  Windows marked them out of step. Tested on 36 lab spaces made by Windows
+  through every front end; see [docs/USAGE.md](docs/USAGE.md#refs-on-storage-spaces).
+- **Mirror copies that differ.** linux-storage-spaces fails such a range
+  with an I/O error instead of picking a copy; each copy can be read on
+  its own (`--copy N`), and linux-refs' checks (`refs-info --check`, the
+  checksums of the metadata and of integrity streams) show which copy is
+  right. The procedure is in [docs/USAGE.md](docs/USAGE.md#refs-on-storage-spaces).
+- No change to the driver, the FUSE driver or the tools themselves: their
+  code is the code of 1.3.0.
+
+---
+
 # linux-refs 1.3.0 release notes
 
 Release date: 2026-11-25. Release gate: passed on commit

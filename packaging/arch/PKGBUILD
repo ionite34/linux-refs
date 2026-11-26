@@ -3,7 +3,7 @@
 
 pkgbase=linux-refs
 pkgname=(linux-refs-dkms linux-refs-tools linux-refs-fuse)
-pkgver=1.3.0
+pkgver=1.4.0
 pkgrel=1
 pkgdesc='Read-only ReFS driver for Linux'
 arch=('x86_64')
@@ -46,7 +46,7 @@ package_linux-refs-dkms() {
 package_linux-refs-tools() {
 	pkgdesc='Read-only ReFS tools: inspect volumes and extract files'
 	# DT_NEEDED of refs-info, refs-ls, refs-cat, refs-extract: libc, liblz4.so.1,
-	# libzstd.so.1, libcrypto.so.3 (EFS decryption with --pfx, 1.3); no dlopen
+	# libzstd.so.1, libcrypto.so.3 or .so.4, OpenSSL 3 or 4 (EFS decryption with --pfx, 1.3); no dlopen
 	depends=('glibc' 'lz4' 'zstd' 'openssl')
 	optdepends=('linux-refs-fuse: mount ReFS volumes through FUSE'
 		'linux-refs-dkms: kernel driver for mount -t refs')
@@ -63,7 +63,7 @@ package_linux-refs-tools() {
 package_linux-refs-fuse() {
 	pkgdesc='Mount ReFS volumes read-only through FUSE'
 	# DT_NEEDED of refs-fuse: libc, libfuse3.so.4, liblz4.so.1, libzstd.so.1,
-	# libcrypto.so.3 (EFS decryption with -o pfx=, 1.3); no dlopen
+	# libcrypto.so.3 or .so.4, OpenSSL 3 or 4 (EFS decryption with -o pfx=, 1.3); no dlopen
 	depends=('glibc' 'fuse3' 'lz4' 'zstd' 'openssl')
 	optdepends=('linux-refs-tools: inspect volumes and extract files'
 		'linux-refs-dkms: kernel driver for mount -t refs')

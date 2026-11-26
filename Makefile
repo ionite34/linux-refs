@@ -12,6 +12,10 @@
 #   make uninstall removes exactly those files
 #   make itest     integration tests on the lab images (tests/lab/itest.sh;
 #                  ITEST_ARGS=--verify-images also checks their SHA256)
+#   make itest-spaces  ReFS on Storage Spaces (spec 019): the lab pools of
+#                 linux-storage-spaces through its sspaces-export
+#   make itest-spaces-dm  the same pools through dm-sspaces in test VMs
+#                 (spec 020; kernels built with SSPACES_DIR)
 #   make itest-large  the 10 GiB lab images in cache/large
 #                  (tests/lab/itest-large.sh)
 #   make kmod      kernel module refs.ko (out of tree, KDIR=...)
@@ -32,7 +36,7 @@ FUSE_OK := $(shell pkg-config --atleast-version=3.10 fuse3 2>/dev/null && echo y
 TOOLS := refs-info refs-ls refs-cat refs-extract $(if $(FUSE_OK),refs-fuse)
 JOBS ?= $(shell nproc)
 
-.PHONY: all lib test tools itest itest-large kmod ktest quality fuzz clean \
+.PHONY: all lib test tools itest itest-spaces itest-spaces-dm itest-large kmod ktest quality fuzz clean \
 	install uninstall
 all: lib test tools kmod
 
@@ -63,6 +67,16 @@ itest: test
 	tests/lab/itest.sh $(ITEST_ARGS)
 
 # the 10 GiB lab images (cache/large); hashes about 10 GiB per image
+# spec 019: ReFS on the lab pools of linux-storage-spaces, through its
+# sspaces-export (SSPACES_DIR, its tools built)
+itest-spaces: tools
+	tests/lab/itest-spaces.sh
+
+# spec 020: the same pools through dm-sspaces and the kernel driver, in
+# the test VMs (tests/kernel/build-kernel.sh VERSION KIND with SSPACES_DIR)
+itest-spaces-dm:
+	tests/lab/itest-spaces-dm.sh
+
 itest-large: test
 	tests/lab/itest-large.sh
 

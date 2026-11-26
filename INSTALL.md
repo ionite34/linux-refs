@@ -31,11 +31,11 @@ Commands starting with `$` run as your normal user, commands starting with
 
 ## Step 1: get the source
 
-Download the release archive `linux-refs-1.3.0.tar.gz` from the releases
+Download the release archive `linux-refs-1.4.0.tar.gz` from the releases
 page and unpack it, or clone the repository at the release tag:
 
 ```
-$ git clone --branch v1.3.0 https://github.com/nvaert1986/linux-refs.git
+$ git clone --branch v1.4.0 https://github.com/nvaert1986/linux-refs.git
 $ cd linux-refs
 ```
 

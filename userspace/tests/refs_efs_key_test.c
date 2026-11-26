@@ -53,6 +53,7 @@ static int write_file(const char *path, const void *p, size_t n)
 static int fixture_make(struct fixture *fx)
 {
 	PKCS12 *p12 = NULL;
+	X509_NAME *name;
 	unsigned int n;
 	BIO *bio;
 	int ret = -1;
@@ -73,10 +74,20 @@ static int fixture_make(struct fixture *fx)
 	X509_gmtime_adj(X509_getm_notBefore(fx->cert), 0);
 	X509_gmtime_adj(X509_getm_notAfter(fx->cert), 3600);
 	X509_set_pubkey(fx->cert, fx->pkey);
-	X509_NAME_add_entry_by_txt(X509_get_subject_name(fx->cert), "CN",
-				   MBSTRING_ASC, (const u8 *)"invented test user",
-				   -1, -1, 0);
-	X509_set_issuer_name(fx->cert, X509_get_subject_name(fx->cert));
+	/*
+	 * the name built on its own: OpenSSL 4 returns the certificate's
+	 * subject name const, so it cannot be filled in place
+	 */
+	name = X509_NAME_new();
+	if (!name || !X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+						 (const u8 *)"invented test user",
+						 -1, -1, 0) ||
+	    !X509_set_subject_name(fx->cert, name) ||
+	    !X509_set_issuer_name(fx->cert, name)) {
+		X509_NAME_free(name);
+		goto out;
+	}
+	X509_NAME_free(name);
 	if (!X509_sign(fx->cert, fx->pkey, EVP_sha256()) ||
 	    !X509_digest(fx->cert, EVP_sha1(), fx->thumb, &n))
 		goto out;

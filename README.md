@@ -13,9 +13,10 @@ files off them, without Windows. It comes as:
 
 All three share the same core code, so they see a volume the same way.
 
-**Status:** release 1.3.0, the first long-term-support series (security
-fixes for 1.3.x, [SECURITY.md](SECURITY.md)). Release gate: passed
-([docs/TESTING.md](docs/TESTING.md), section 13).
+**Status:** release 1.4.0: ReFS on Storage Spaces. 1.3 stays the
+long-term-support series (security fixes for 1.3.x,
+[SECURITY.md](SECURITY.md)). Release gate: passed
+([docs/TESTING.md](docs/TESTING.md), section 14).
 
 ## Safe by design
 
@@ -66,8 +67,8 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it does not do (yet)
 
-It cannot read ReFS 3.2 and 3.3 (early Windows 10) volumes, Storage
-Spaces (planned for 1.4) or BitLocker volumes (unlock those first, for
+It cannot read ReFS 3.2 and 3.3 (early Windows 10) volumes (planned for
+1.5) or BitLocker volumes (unlock those first, for
 example with dislocker), and it never writes. EFS-encrypted files (Windows
 Server 2025 and later) are refused, unless you give the tools or
 `refs-fuse` your own key, exported from Windows as a PFX file (new in 1.3,
@@ -107,11 +108,16 @@ linux-refs was written with the assistance of Claude AI (Anthropic).
 
 Released: 1.0 (ReFS 3.4 to 3.14), 1.1 (ReFS 3.1, compressed files,
 faster metadata reads), 1.2 (ReFS 1.x, stream snapshots as files,
-extended attributes) and 1.3 (EFS decryption with your own key in the
-tools and FUSE, Windows sockets; the long-term-support series).
+extended attributes), 1.3 (EFS decryption with your own key in the
+tools and FUSE, Windows sockets; the long-term-support series) and 1.4
+(ReFS on Storage Spaces through the separate project
+linux-storage-spaces).
 
-- **1.4:** Storage Spaces (simple, mirror and parity), through the
-  separate project linux-storage-spaces.
+- **1.5:** forensics (the volume as of its older checkpoint, deleted
+  files recovered where intact, timelines from the redo log and the
+  change journal; userspace tools only), the last changes of a volume
+  that was not shut down cleanly, VHDX and qcow2 images in the tools,
+  4096-byte sectors on ReFS 3.4 to 3.13, and ReFS 3.2 and 3.3.
 - **2.0:** write support.
 - Later: WSL's special files (FIFOs, devices, WSL symlinks) as Linux file
   types.

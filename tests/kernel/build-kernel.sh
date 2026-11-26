@@ -11,6 +11,11 @@
 #
 # Usage: tests/kernel/build-kernel.sh VERSION [builtin|module|kasan|fuzz|perf]
 # Prints the path of the bzImage on success.
+#
+# With SSPACES_DIR set (a linux-storage-spaces checkout, spec 020 T001) the
+# kernel gets device-mapper as well (config/dm.config), goes to
+# build/VERSION-VARIANT-dm, and linux-storage-spaces' dm-sspaces.ko is built
+# out of tree against it (a copy of its dm/ in the build folder).
 set -euo pipefail
 ver=${1:?usage: build-kernel.sh VERSION [builtin|module|kasan|fuzz|perf]}
 variant=${2:-builtin}
@@ -22,6 +27,8 @@ refs_workvol_check build-kernel "$K"
 src=$K/src
 tree=$K/tree/linux-$ver
 out=$K/build/$ver-$variant
+sspaces=${SSPACES_DIR:-}
+[[ -n $sspaces ]] && out=$out-dm
 jobs=${JOBS:-$(nproc)}
 log() { echo "build-kernel: $*" >&2; }
 
@@ -33,6 +40,11 @@ fuzz) frags=("$repo/tests/kernel/config/kasan.config"
 	     "$repo/tests/kernel/config/fuzz.config") ;;
 *) log "unknown variant $variant"; exit 2 ;;
 esac
+if [[ -n $sspaces ]]; then
+	[[ -f $sspaces/dm/Kbuild ]] ||
+		{ log "SSPACES_DIR: no dm/Kbuild in $sspaces"; exit 2; }
+	frags+=("$repo/tests/kernel/config/dm.config")
+fi
 
 mkdir -p "$src" "$K/tree" "$K/build"
 tarball=$src/linux-$ver.tar.xz
@@ -96,8 +108,18 @@ if [[ -s $out/.config.missing ]]; then
 	exit 1
 fi
 targets=bzImage
-[[ $variant == module ]] && targets="bzImage modules"
+[[ $variant == module || -n $sspaces ]] && targets="bzImage modules"
 log "building $ver-$variant ($targets) with -j$jobs"
 nice -n 19 ionice -c3 make -s -C "$tree" O="$out" -j"$jobs" $targets \
 	KCFLAGS=-Werror >&2
+if [[ -n $sspaces ]]; then
+	rm -rf "$out/sspaces"
+	mkdir -p "$out/sspaces"
+	cp "$sspaces"/dm/Kbuild "$sspaces"/dm/*.[ch] "$out/sspaces/"
+	log "building dm-sspaces.ko from $sspaces"
+	nice -n 19 ionice -c3 make -s -C "$out" M="$out/sspaces" -j"$jobs" \
+		modules KCFLAGS=-Werror >&2
+	[[ -f $out/sspaces/dm-sspaces.ko ]] ||
+		{ log "no dm-sspaces.ko"; exit 1; }
+fi
 echo "$out/arch/x86/boot/bzImage"

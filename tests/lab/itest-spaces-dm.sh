@@ -1,0 +1,76 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# itest-spaces-dm.sh: ReFS on Storage Spaces through dm-sspaces (spec 020
+# T003). Every lab pool of linux-storage-spaces (the degraded and replaced
+# pools also with their stale member) has its member images attached
+# read-only to a test VM; the init sets each space up with sspaces-setup,
+# maps its ReFS partition and walks it with the kernel driver; run.sh
+# compares every listing with the pool's manifest. As many spaces per VM
+# as 24 member disks allow.
+#
+# Usage: tests/lab/itest-spaces-dm.sh [VARIANT...]
+#   VARIANT  a device-mapper build of tests/kernel/build-kernel.sh (with
+#            SSPACES_DIR), as VERSION-KIND (default: 6.18.64-builtin
+#            6.18.64-module 6.18.64-kasan 7.3.5-builtin; the folder is
+#            VERSION-KIND-dm); module builds load fs/refs/refs.ko
+#   SSPACES_DIR (default ~/Projects/linux-storage-spaces), SSPACES_CACHE
+set -u
+cd "$(dirname "$0")/../.." || exit 1
+export SSPACES_DIR=${SSPACES_DIR:-$HOME/Projects/linux-storage-spaces}
+dir=${SSPACES_CACHE:-/mnt/vm/linux-storage-spaces/cache}/spaces
+work=${SSPACES_WORK:-/mnt/vm/linux-storage-spaces/work}/refs-dm
+kernels=/mnt/vm/linux-refs-kernels/build
+variants=("$@")
+[ ${#variants[@]} -eq 0 ] &&
+	variants=(6.18.64-builtin 6.18.64-module 6.18.64-kasan 7.3.5-builtin)
+mkdir -p "$work"
+fails=0
+
+# 1. the spaces, packed into VMs of at most 24 member disks
+batches=0
+members=25
+add() {	# NAME MANIFEST DISKS...
+	local line="$1 $2" n=$(($# - 2))
+	shift 2
+	if ((members + n > 24)); then
+		batches=$((batches + 1))
+		: >"$work/spaces-$batches.txt"
+		members=0
+	fi
+	echo "$line $*" >>"$work/spaces-$batches.txt"
+	members=$((members + n))
+}
+rm -f "$work"/spaces-*.txt
+for p in "$dir"/pool[0-9][0-9][0-9]; do
+	n=${p##*/}
+	disks=("$p"/disk*.raw)
+	stale=("$p"/stale-disk*.raw)
+	add "$n" "$p/manifest.json" "${disks[@]}"
+	[ -e "${stale[0]}" ] &&
+		add "$n-stale" "$p/manifest.json" "${disks[@]}" "${stale[@]}"
+done
+echo "itest-spaces-dm: $(cat "$work"/spaces-*.txt | wc -l) spaces in $batches VMs"
+
+# 2. every kernel variant
+for v in "${variants[@]}"; do
+	kb=$kernels/$v-dm
+	env=()
+	[[ $v == *-module ]] && env+=(REFS_MODULE="$kb/fs/refs/refs.ko")
+	[[ $v == *-kasan ]] && env+=(REFS_APPEND="panic_on_warn=1")
+	for ((b = 1; b <= batches; b++)); do
+		if env "${env[@]}" REFS_SPACES="$work/spaces-$b.txt" \
+			REFS_LOG_DIR="$work/logs-$v-$b" \
+			tests/kernel/run.sh "$kb/arch/x86/boot/bzImage" \
+			>"$work/$v-$b.log" 2>&1; then
+			echo "ok   $v: VM $b ($(grep -c ': ok\|: [0-9]* entries' "$work/$v-$b.log") spaces)"
+		else
+			echo "FAIL $v: VM $b (log $work/$v-$b.log)"
+			grep -E "FAIL|BUG|KASAN|run:" "$work/$v-$b.log" | head -8 |
+				sed 's/^/     /'
+			fails=$((fails + 1))
+		fi
+	done
+done
+echo "itest-spaces-dm: $fails failures"
+[ "$fails" -eq 0 ]

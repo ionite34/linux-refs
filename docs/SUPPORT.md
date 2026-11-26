@@ -1,6 +1,6 @@
-# What linux-refs 1.3 supports
+# What linux-refs 1.4 supports
 
-This is the exact list of what release 1.3.0 reads, what it refuses and
+This is the exact list of what release 1.4.0 reads, what it refuses and
 what it does not do. "Tested" means: on volumes made by Windows, every
 file compared byte for byte with what Windows recorded
 ([TESTING.md](TESTING.md)).
@@ -13,7 +13,7 @@ data it is not sure of.
 
 ## ReFS versions
 
-| ReFS version | Written by | 1.3.0 | Tested on |
+| ReFS version | Written by | 1.4.0 | Tested on |
 |---|---|---|---|
 | 1.1, 1.2 | Windows Server 2012, 2012 R2 | **Yes** (new in 1.2) | 64 KiB clusters (the only size Windows formats), base and feature volumes of both versions; 1.2 volumes used by Server 2016, 2019, 2022 and 2025 (they stay 1.2); a 1.1 volume Server 2025 wrote to (1.1 with 1.2 checkpoints and named streams); volumes not shut down cleanly (reported; renames of the last seconds can be missing) |
 | 3.1 | Windows Server 2016 | **Yes** (new in 1.1) | 4 KiB and 64 KiB clusters, base and feature volumes, and volumes captured before an upgrade, on 512- and 4096-byte sectors |
@@ -31,7 +31,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Volume layout
 
-| Item | 1.3.0 |
+| Item | 1.4.0 |
 |---|---|
 | Cluster size 4 KiB | Yes |
 | Cluster size 64 KiB | Yes |
@@ -45,7 +45,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Volume state
 
-| State | 1.3.0 |
+| State | 1.4.0 |
 |---|---|
 | Shut down cleanly | Yes |
 | Not shut down cleanly | Yes, read as of the last checkpoint: changes of about the last 30 seconds before the crash are not visible |
@@ -57,14 +57,14 @@ Insider (preview) builds of Windows are not followed.
 
 ## Disks and images
 
-| Item | 1.3.0 |
+| Item | 1.4.0 |
 |---|---|
 | A partition or whole disk (block device) | Yes |
 | Raw disk images | Yes |
 | Fixed VHD files | Yes |
 | GPT and MBR partition tables | Yes; the ReFS partition is found by its boot record |
 | VHDX, qcow2, dynamic VHD | Through `qemu-nbd --read-only` |
-| Storage Spaces (pools, mirror, parity) | No (planned for 1.4, through the separate project linux-storage-spaces) |
+| Storage Spaces (pools, mirror, parity) | **Yes** (new in 1.4), through the separate project linux-storage-spaces 1.0: its `sspaces-export` (nbd) or its `dm-sspaces` device-mapper target assembles the virtual disk, linux-refs reads it like any disk (see [USAGE](USAGE.md#refs-on-storage-spaces)). Tested on 36 lab spaces made by Windows (Server 2016 to 2025, Windows 10 and 11; simple, mirror, single and dual parity; degraded, replaced and returning members) through every tool, `refs-fuse` and the kernel driver |
 | BitLocker | No; unlock first, for example with dislocker |
 
 ## Files and their properties
@@ -126,7 +126,7 @@ refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
 
 ## Access
 
-| Item | 1.3.0 |
+| Item | 1.4.0 |
 |---|---|
 | Reading | Yes |
 | Writing, deleting, renaming, changing anything | No: every mount is read-only, every change fails with `EROFS` |
@@ -135,7 +135,7 @@ refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
 
 ## Platforms
 
-| Item | 1.3.0 |
+| Item | 1.4.0 |
 |---|---|
 | Kernel driver | Linux 6.18 and later; tested on 6.18.64, 7.0.14 and 7.3.5 (built in and as a module, and under KASAN and UBSAN), built and partly tested on 6.18.0 |
 | FUSE driver | libfuse 3.10 or later; tested with 3.10.5 and 3.18.3 |

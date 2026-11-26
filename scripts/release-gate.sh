@@ -18,12 +18,26 @@
 #                kernel, the same + 40,000 more on the fuzz kernel; VMS VMs
 #                per kernel) and in parallel the userspace harnesses of
 #                that segment (one at a time, 8 workers on CPUs 12-19)
-#   all          checks, then segments 1 to 4, up to the first failure
-#                (parts that passed before on this commit are skipped)
+#   spaces       ReFS on Storage Spaces (specs 019, 020; from 1.4): the
+#                linux-storage-spaces tools (SSPACES_DIR), make
+#                itest-spaces, the kernel driver on the exported spaces
+#                (itest-spaces-kernel.sh), the device-mapper kernels
+#                (VERSION-KIND-dm) and itest-spaces-dm.sh; after checks
+#                (it uses the kernels checks builds)
+#   all          checks, spaces, then segments 1 to 4, up to the first
+#                failure (parts that passed before on this commit, or
+#                segments carried over with --fuzz-from, are skipped)
 #   status       which parts passed on which commit
 #
-# The gate passes when "checks" and segments 1 to 4 passed on the same
-# commit (the HEAD of the repository; a change means running them again).
+# The gate passes when "checks", "spaces" and segments 1 to 4 passed on the
+# same commit (the HEAD of the repository; a change means running them
+# again). --fuzz-from REV (owner 2026-11-25, release 1.4): segments that
+# passed on the gate commit REV count for this commit too, but only when
+# everything the segments test is byte-identical between REV and HEAD
+# (fs/, userspace/, fuzz/, tests/kernel/campaign.sh,
+# scripts/kernel-integrate.sh; only userspace/Makefile's VERSION line may
+# differ, and userspace/tests, which the segments do not run); status says
+# so per segment.
 # Results: /mnt/vm/linux-refs-gate/<commit>/ (one .md report per part).
 #
 # Options (before the part): --quick (small sizes, for a dry run),
@@ -41,6 +55,7 @@ opts=("$@")	# for "all": the options again, without the part
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo" || exit 2
 quick=0 utime=1980 count=40000 vms=3 workers=8 ucpus=12-19 labvms=3 bjobs=6
+fuzz_from=
 while [[ ${1:-} == --* ]]; do
 	case $1 in
 	--quick) quick=1 utime=60 count=96 ;;
@@ -52,6 +67,7 @@ while [[ ${1:-} == --* ]]; do
 	--workers) workers=$2; shift ;;
 	--ucpus) ucpus=$2; shift ;;
 	--vmcpus) export REFS_VM_CPUS=$2; shift ;;
+	--fuzz-from) fuzz_from=$2; shift ;;
 	*) echo "release-gate: unknown option $1"; exit 2 ;;
 	esac
 	shift
@@ -316,12 +332,50 @@ segment() {
 	finish "segment-$n"
 }
 
+# carried REV N: segment N passed on gate commit REV and what it tests is
+# unchanged since; prints the reason, or nothing
+carried() {
+	local prev
+	[[ -n $fuzz_from ]] || return 1
+	prev=$(git rev-parse --short=12 "$fuzz_from" 2>/dev/null) || return 1
+	[[ -f /mnt/vm/linux-refs-gate/$prev/segment-$1.passed ]] || return 1
+	# only the release version line may differ (the 1.3 gate ran on
+	# 1.3.0-dev, the release bumped it, owner 2026-11-22); the unit tests
+	# (userspace/tests) are not part of the segments, which run the fuzz
+	# harnesses and the kernel campaign only (1.4 fixed a test fixture for
+	# OpenSSL 4)
+	git diff --exit-code -I '^VERSION [?]= ' "$prev" HEAD -- fs userspace \
+		':!userspace/tests' fuzz tests/kernel/campaign.sh \
+		scripts/kernel-integrate.sh >/dev/null || return 1
+	echo "carried over from gate commit $prev (fs, userspace apart from its unit tests, fuzz and the campaign unchanged since, apart from the version)"
+}
+
+spaces() {
+	local ss=${SSPACES_DIR:-$HOME/Projects/linux-storage-spaces} v
+	begin spaces
+	echo "linux-storage-spaces: $(git -C "$ss" log --oneline -1)" >>"$report"
+	export SSPACES_DIR=$ss
+	step "linux-storage-spaces tools" make -s -C "$ss" tools
+	step "make itest-spaces" make -s itest-spaces
+	step "kernel driver on the exported spaces" tests/lab/itest-spaces-kernel.sh
+	for v in "6.18.64 builtin" "6.18.64 module" "6.18.64 kasan" "7.3.5 builtin"; do
+		# shellcheck disable=SC2086 # v is words
+		step "build $v dm" env JOBS="$bjobs" tests/kernel/build-kernel.sh $v
+	done
+	grep -q '^- FAIL' "$report" ||
+		step "dm-sspaces (itest-spaces-dm)" tests/lab/itest-spaces-dm.sh
+	grep -q '^- FAIL' "$report" && fail=1
+	finish spaces
+}
+
 status() {
-	local p ok=1
+	local p ok=1 why
 	echo "release gate for commit $commit$( ((dirty)) && echo " (uncommitted changes)")"
-	for p in checks segment-1 segment-2 segment-3 segment-4; do
+	for p in checks spaces segment-1 segment-2 segment-3 segment-4; do
 		if [[ -f $G/$p.passed ]]; then
 			echo "  $p: passed"
+		elif [[ $p == segment-* ]] && why=$(carried "${p#segment-}"); then
+			echo "  $p: $why"
 		elif [[ -f $G/$p.md ]]; then
 			echo "  $p: $(tail -1 "$G/$p.md")"
 			ok=0
@@ -336,17 +390,22 @@ status() {
 
 case $part in
 checks) checks ;;
+spaces) spaces ;;
 segment) segment "${2:?segment N}" ;;
 status) status ;;
 all)	# checks, then the segments, back to back, up to the first failure
-	for p in checks "segment 1" "segment 2" "segment 3" "segment 4"; do
+	for p in checks spaces "segment 1" "segment 2" "segment 3" "segment 4"; do
 		if [[ -f $G/${p/ /-}.passed ]]; then
 			echo "release-gate: $p passed before on this commit"
+			continue
+		fi
+		if [[ $p == segment* ]] && carried "${p#segment }" >/dev/null; then
+			echo "release-gate: $p $(carried "${p#segment }")"
 			continue
 		fi
 		# shellcheck disable=SC2086 # p is words ("segment N")
 		"$repo/scripts/release-gate.sh" "${opts[@]}" $p || exit 1
 	done
 	status ;;
-*) echo "usage: release-gate.sh [options] checks|segment N|all|status"; exit 2 ;;
+*) echo "usage: release-gate.sh [options] checks|spaces|segment N|all|status"; exit 2 ;;
 esac

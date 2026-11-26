@@ -22,6 +22,12 @@
 # file system, no manifest; the records are in the listing,
 # LOGDIR/vm-<kernel>.log.listing, as {"bench":...} lines).
 # REFS_NO_KUNIT=1: no KUnit results expected (campaign boots, spec 010).
+# REFS_SPACES=FILE (spec 020): Storage Spaces, one per line
+# "NAME MANIFEST MEMBER-IMAGE...": the members attached read-only (serials
+# member<N>), the init loads the kernel build's sspaces/dm-sspaces.ko (see
+# build-kernel.sh, SSPACES_DIR), sets each space up with sspaces-setup
+# (built static from SSPACES_DIR) and walks its ReFS volume; the listing
+# named NAME is compared with MANIFEST.
 # REFS_MODULE=FILE: the driver as a module (the module variant), loaded
 # and unloaded by the init; REFS_APPEND: more kernel arguments (the KASAN
 # variant: panic_on_warn=1).
@@ -68,6 +74,25 @@ for arg in "$@"; do
 	disks+=(-drive "file=$img,format=$fmt,if=none,id=d$i,readonly=on" -device "$dev")
 	i=$((i + 1))
 done
+# Storage Spaces: their members, after the images
+spaces=()
+if [[ -n ${REFS_SPACES:-} ]]; then
+	m=0
+	: >"$work/spaces.txt"
+	while read -r sname sman smembers; do
+		[[ -z $sname || $sname == \#* ]] && continue
+		line=$sname
+		for simg in $smembers; do
+			disks+=(-drive "file=$simg,format=raw,if=none,id=m$m,readonly=on"
+				-device "virtio-blk-pci,drive=m$m,serial=member$m")
+			line+=" member$m"
+			m=$((m + 1))
+		done
+		echo "$line" >>"$work/spaces.txt"
+		spaces+=("$sname $sman")
+	done <"$REFS_SPACES"
+	(($# + m <= 25)) || { echo "run: $(($# + m)) disks, at most 25 per VM"; exit 1; }
+fi
 # the output disk (serial out): the init's listing, NUL-padded
 truncate -s 1G "$work/out.img"
 disks+=(-drive "file=$work/out.img,format=raw,if=none,id=dout"
@@ -83,8 +108,20 @@ if [[ -n ${REFS_MODULE:-} ]]; then
 		{ echo "run: no module $REFS_MODULE"; exit 1; }
 	# the other modules of that build (the CRC library Kconfig selects)
 	mkdir -p "$work/root/deps"
+	# (not dm-sspaces.ko of a device-mapper build: the init loads it)
 	find "${REFS_MODULE%/fs/refs/refs.ko}" -name '*.ko' ! -name refs.ko \
-		-exec cp {} "$work/root/deps/" \;
+		! -path '*/sspaces/*' -exec cp {} "$work/root/deps/" \;
+fi
+if ((${#spaces[@]})); then
+	ss=${SSPACES_DIR:?run: REFS_SPACES needs SSPACES_DIR}
+	kmod=$(dirname "$(dirname "$(dirname "$(dirname "$bz")")")")/sspaces/dm-sspaces.ko
+	cp "$kmod" "$work/root/dm-sspaces.ko" ||
+		{ echo "run: no $kmod (build-kernel.sh with SSPACES_DIR)"; exit 1; }
+	cp "$work/spaces.txt" "$work/root/spaces.txt"
+	gcc -static -O2 -std=gnu11 -D_GNU_SOURCE -I"$ss/include" -I"$ss/lib" \
+		-I"$ss/dm" -o "$work/root/sspaces-setup" \
+		"$ss/tools/sspaces-setup.c" "$ss"/lib/*.c "$ss/dm/sspaces_core.c" ||
+		{ echo "run: cannot build sspaces-setup"; exit 1; }
 fi
 (cd "$work/root" && find . | cpio -o -H newc --quiet) >"$work/initramfs.cpio"
 
@@ -148,6 +185,12 @@ suites=$(grep -cE '^\[ *[0-9.]+\] ok [0-9]+ refs_' "$log")
 bad=$(grep -cE '^\[ *[0-9.]+\] not ok [0-9]+ refs_' "$log")
 echo "run: KUnit: $suites suites passed, $bad failed (console: $log)"
 ((bad)) && fail=1
+# dm-sspaces runs its own KUnit suite when it loads
+if ((${#spaces[@]})) && grep -q '^CONFIG_KUNIT=y' \
+	"$(dirname "$(dirname "$(dirname "$(dirname "$bz")")")")/.config"; then
+	grep -qE 'dm-sspaces-core: pass:[1-9][0-9]* fail:0 ' "$log" ||
+		{ echo "run: the dm-sspaces KUnit suite did not pass"; fail=1; }
+fi
 # REFS_NO_KUNIT=1: campaign boots run with kunit.enable=0
 if [[ -z ${REFS_NO_KUNIT:-} ]]; then
 	((suites)) || { echo "run: no KUnit results"; fail=1; }
@@ -184,6 +227,18 @@ for arg in "$@"; do
 		fail=1
 	else
 		echo "run: $d ($(basename "$img")): $(cat "$work/lc")"
+	fi
+done
+# every space's tree against its pool's manifest
+for sp in "${spaces[@]}"; do
+	read -r sname sman <<<"$sp"
+	if ! python3 -I "$repo/tests/kernel/listing-check.py" --disk "$sname" \
+		"$sman" "$log.listing" >"$work/lc" 2>&1; then
+		echo "run: FAIL $sname:"
+		sed 's/^/    /' "$work/lc" | head -10
+		fail=1
+	else
+		echo "run: $sname: $(cat "$work/lc")"
 	fi
 done
 exit $fail

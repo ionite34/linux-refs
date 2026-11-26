@@ -190,6 +190,7 @@ The threat model is a malicious or damaged disk, read by the kernel
 | Image tests (needs the lab cache) | `make itest`, `make itest-large` |
 | Test kernels | `tests/kernel/build-kernel.sh VERSION builtin\|module\|kasan\|fuzz` |
 | Kernel lab pass | `tests/kernel/lab-pass.sh BZIMAGE` |
+| ReFS on Storage Spaces (needs linux-storage-spaces and its lab pools) | `make itest-spaces` (tools and `refs-fuse` over `sspaces-export`), `tests/lab/itest-spaces-kernel.sh` (the kernel driver on the exported spaces), `make itest-spaces-dm` (through `dm-sspaces` in the test VMs; kernels from `SSPACES_DIR=... build-kernel.sh VERSION KIND`) |
 | Userspace fuzzing | `make fuzz` (short), or the harnesses in `userspace/build/` |
 | Kernel campaign | `tests/kernel/campaign.sh --corpus --count N BZIMAGE DIR` |
 | The release gate | `scripts/release-gate.sh all`, then `status` |
@@ -450,3 +451,41 @@ commit 4d7103a, 2026-11-25, without exceptions):
   the cold-`stat` difference at about 4 % (a cold tree walk about 7 %),
   below the gate's limit; it came with the ReFS 1.x code and has no
   single costly step (release notes of 1.2.0).
+
+## 14. New in 1.4
+
+What release 1.4 added to the tests, and its release gate (passed on
+commit 1537cea, 2026-11-25, without exceptions):
+
+- **The release gate.** `checks` (as in 1.3: quality, unit and image
+  tests, the facts check, every test kernel, the lab passes on 6.18,
+  6.18.64, 7.0.14 and 7.3.5 built in and as modules and under KASAN, the
+  benchmark against 1.3.0's stored numbers) and the new part `spaces`
+  (below). The code of the driver, the FUSE driver and the tools is the
+  code of 1.3.0 (only the version line differs), so the four fuzzing
+  segments of the 1.3 gate (commit 4d7103a: 6.98 billion userspace inputs,
+  27,730 volumes per kernel campaign) count for 1.4 (owner decision); the
+  gate script checks that the code is unchanged before it accepts them
+  (`--fuzz-from`). Results: `checks` 25 of 25 (the benchmark: no metric
+  more than 10 % and 5 ms worse than 1.3.0, none above 1.5 times ntfs3);
+  `spaces` 8 of 8 (below); the four segments carried over, the code
+  verified unchanged apart from the version line and a unit-test fixture
+  made to build with OpenSSL 4 (all 28 unit suites pass with OpenSSL
+  3.5.9 and 4.1.0).
+- **ReFS on Storage Spaces** (part `spaces`). The 36 lab spaces of
+  linux-storage-spaces (28 pools made by Windows Server 2016 to 2025,
+  Windows 10 and 11: simple, two- and three-way mirror, single and dual
+  parity, fixed and thin; degraded and replaced pools, also with their
+  returning stale member):
+  - served over nbd by `sspaces-export`, every space read through
+    `refs-info --check`, `refs-ls`, `refs-cat`, `refs-extract` and
+    `refs-fuse`, every file equal to the pool's manifest (`make
+    itest-spaces`);
+  - the same exported spaces walked by the kernel driver in the test VMs
+    on 6.18.64 (built in, module, KASAN) and 7.3.5
+    (`tests/lab/itest-spaces-kernel.sh`);
+  - the member disks attached to test VMs, every space set up through the
+    `dm-sspaces` target, its ReFS partition mapped and walked by the kernel
+    driver on the same four kernels, the target's KUnit suite included
+    (`tests/lab/itest-spaces-dm.sh`; kernels built with `SSPACES_DIR`).
+

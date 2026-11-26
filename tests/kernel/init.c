@@ -23,7 +23,9 @@
  * used; cold (caches dropped before each workload) and warm, three runs;
  * one JSON record per run and state on the output disk. The KUnit suites built into the
  * kernel have already run during boot. Built with gcc -static; no
- * busybox (owner decision).
+ * busybox (owner decision). Storage Spaces (spec 020): with /spaces.txt,
+ * each space is set up through dm-sspaces and walked like a disk (see
+ * walk_spaces()).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -34,6 +36,7 @@
 #include <string.h>
 #include <signal.h>
 #include <dirent.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -45,6 +48,7 @@
 #include <stdbool.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/dm-ioctl.h>
 
 #include "refs_sha256.h"
 
@@ -844,10 +848,302 @@ static void walk_wait(int *running)
 	}
 }
 
+static int load_one(const char *path);
+
+/*
+ * Storage Spaces (spec 020 T002): with /spaces.txt in the initramfs (lines
+ * "NAME SERIAL..."; the member disks, attached read-only with serials
+ * "member..."), /dm-sspaces.ko is loaded and each space set up with
+ * /sspaces-setup as /dev/mapper/NAME. The ReFS partition of the space (its
+ * GPT; each partition mapped with a dm "linear" device until one mounts,
+ * else the whole space) is walked like a disk: its listing lines named
+ * NAME, compared on the host with the pool's manifest. A space that cannot
+ * be set up or mounted is a failure; the member disks are not walked.
+ */
+#define SPACES_MAX	32
+
+static int run_prog(char *const argv[])
+{
+	pid_t pid;
+	int st;
+
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0) {
+		execv(argv[0], argv);
+		_exit(127);
+	}
+	if (pid < 0 || waitpid(pid, &st, 0) < 0)
+		return -1;
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void dm_hdr(struct dm_ioctl *io, size_t size, const char *name)
+{
+	memset(io, 0, size);
+	io->version[0] = DM_VERSION_MAJOR;
+	io->data_size = (__u32)size;
+	io->data_start = sizeof(*io);
+	snprintf(io->name, sizeof(io->name), "%s", name);
+}
+
+/* a read-only dm "linear" device @name: @len sectors of @dev from @start */
+static int dm_linear(const char *name, const char *dev,
+		     unsigned long long start, unsigned long long len)
+{
+	char buf[sizeof(struct dm_ioctl) + sizeof(struct dm_target_spec) + 256];
+	struct dm_ioctl *io = (struct dm_ioctl *)buf;
+	struct dm_target_spec *ts;
+	struct dm_ioctl simple;
+	int fd = open("/dev/mapper/control", O_RDWR), r = -1;
+
+	if (fd < 0)
+		return -1;
+	dm_hdr(&simple, sizeof(simple), name);
+	if (ioctl(fd, DM_DEV_CREATE, &simple))
+		goto out;
+	dm_hdr(io, sizeof(buf), name);
+	io->target_count = 1;
+	io->flags = DM_READONLY_FLAG;
+	ts = (struct dm_target_spec *)(buf + sizeof(*io));
+	ts->sector_start = 0;
+	ts->length = len;
+	snprintf(ts->target_type, sizeof(ts->target_type), "linear");
+	snprintf((char *)(ts + 1), 200, "%s %llu", dev, start);
+	if (ioctl(fd, DM_TABLE_LOAD, io))
+		goto out;
+	dm_hdr(&simple, sizeof(simple), name);
+	r = ioctl(fd, DM_DEV_SUSPEND, &simple);		/* resume */
+out:
+	close(fd);
+	return r;
+}
+
+static void dm_remove(const char *name)
+{
+	struct dm_ioctl io;
+	int fd = open("/dev/mapper/control", O_RDWR);
+
+	if (fd < 0)
+		return;
+	dm_hdr(&io, sizeof(io), name);
+	ioctl(fd, DM_DEV_REMOVE, &io);
+	close(fd);
+}
+
+/* /dev/dm-N of the device-mapper device @name, from sysfs */
+static int dm_dev(const char *name, char *out, size_t len)
+{
+	DIR *dir = opendir("/sys/block");
+	struct dirent *de;
+	int r = -1;
+
+	while (dir && (de = readdir(dir))) {
+		char p[300], n[160];
+		FILE *f;
+
+		if (strncmp(de->d_name, "dm-", 3))
+			continue;
+		snprintf(p, sizeof(p), "/sys/block/%s/dm/name", de->d_name);
+		f = fopen(p, "r");
+		if (!f)
+			continue;
+		if (fgets(n, sizeof(n), f)) {
+			n[strcspn(n, "\n")] = 0;
+			if (!strcmp(n, name)) {
+				snprintf(out, len, "/dev/%s", de->d_name);
+				r = 0;
+			}
+		}
+		fclose(f);
+	}
+	if (dir)
+		closedir(dir);
+	return r;
+}
+
+static unsigned long long le64(const unsigned char *p)
+{
+	unsigned long long v = 0;
+	int i;
+
+	for (i = 7; i >= 0; i--)
+		v = v << 8 | p[i];
+	return v;
+}
+
+/*
+ * The partitions of the GPT on @dev (logical sectors of 512 or 4096
+ * bytes): up to @max (start, length) pairs in 512-byte sectors; the count
+ */
+static int gpt_parts(const char *dev, unsigned long long (*part)[2], int max)
+{
+	static unsigned char hdr[4096], ent[512];
+	unsigned long long lba;
+	unsigned int n, size, i, lbs;
+	int fd = open(dev, O_RDONLY), cnt = 0;
+
+	if (fd < 0)
+		return 0;
+	for (lbs = 512; lbs <= 4096; lbs *= 8)
+		if (pread(fd, hdr, 92, lbs) == 92 && !memcmp(hdr, "EFI PART", 8))
+			break;
+	if (lbs > 4096)
+		goto out;
+	lba = le64(hdr + 72);
+	n = hdr[80] | hdr[81] << 8 | hdr[82] << 16 | (unsigned int)hdr[83] << 24;
+	size = hdr[84] | hdr[85] << 8;
+	if (size < 128 || size > sizeof(ent) || n > 1024)
+		goto out;
+	for (i = 0; i < n && cnt < max; i++) {
+		static const unsigned char zero[16];
+		unsigned long long first, last;
+
+		if (pread(fd, ent, size, lba * lbs + (off_t)i * size) != size)
+			break;
+		if (!memcmp(ent, zero, 16))
+			continue;
+		first = le64(ent + 32);
+		last = le64(ent + 40);
+		if (last < first)
+			continue;
+		part[cnt][0] = first * (lbs / 512);
+		part[cnt][1] = (last - first + 1) * (lbs / 512);
+		cnt++;
+	}
+out:
+	close(fd);
+	return cnt;
+}
+
+/* /dev/vdX of the disk with serial @serial */
+static int disk_by_serial(const char *serial, char *out, size_t len)
+{
+	char d[8], s[64];
+	int i;
+
+	for (i = 0; i < 26; i++) {
+		snprintf(d, sizeof(d), "vd%c", 'a' + i);
+		snprintf(out, len, "/dev/%s", d);
+		if (access(out, F_OK))
+			break;
+		disk_serial(d, s, sizeof(s));
+		if (!strcmp(s, serial))
+			return 0;
+	}
+	return -1;
+}
+
+/* set up, mount and walk the space of one /spaces.txt line, in a child */
+static pid_t space_child(char *line, int idx)
+{
+	char *argv[40], *tok, *save = NULL, name[64], space[300], part[80];
+	char pdev[300], mnt[32], path[32], devs[30][32];
+	unsigned long long parts[8][2];
+	int argc = 0, n, i, rc, mounted = 0;
+	pid_t pid;
+
+	tok = strtok_r(line, " \t\n", &save);
+	if (!tok)
+		return 0;
+	snprintf(name, sizeof(name), "%s", tok);
+	fflush(stdout);
+	pid = fork();
+	if (pid)
+		return pid;
+	fails = 0;
+	snprintf(path, sizeof(path), "/walk-space%02d", idx);
+	listing = fopen(path, "w");
+	if (!listing) {
+		check(name, 0, "no listing file");
+		_exit(1);
+	}
+	argv[argc++] = "/sspaces-setup";
+	argv[argc++] = "--name";
+	argv[argc++] = name;
+	while (argc < 33 && (tok = strtok_r(NULL, " \t\n", &save))) {
+		if (disk_by_serial(tok, devs[argc - 3], sizeof(devs[0]))) {
+			check(name, 0, "a member disk is not attached");
+			_exit(1);
+		}
+		argv[argc] = devs[argc - 3];
+		argc++;
+	}
+	argv[argc] = NULL;
+	rc = run_prog(argv);
+	if (rc || dm_dev(name, space, sizeof(space))) {
+		check(name, 0, "sspaces-setup failed");
+		_exit(1);
+	}
+	snprintf(mnt, sizeof(mnt), "/mnt-space%02d", idx);
+	mkdir(mnt, 0755);
+	snprintf(part, sizeof(part), "%s-part", name);
+	n = gpt_parts(space, parts, 8);
+	for (i = 0; i < n && !mounted; i++) {
+		if (dm_linear(part, space, parts[i][0], parts[i][1]) ||
+		    dm_dev(part, pdev, sizeof(pdev))) {
+			dm_remove(part);
+			continue;
+		}
+		if (!mount(pdev, mnt, "refs", MS_RDONLY, "driveletter=D"))
+			mounted = 1;
+		else
+			dm_remove(part);
+	}
+	if (!mounted && !mount(space, mnt, "refs", MS_RDONLY, "driveletter=D")) {
+		snprintf(pdev, sizeof(pdev), "%s", space);
+		mounted = 1;
+	}
+	if (!mounted) {
+		check(name, 0, "no ReFS volume mounts");
+	} else {
+		printf("REFS-INFO: %s mounted from %s (%s)\n", name, pdev,
+		       space);
+		walk_disk = name;
+		walk_root = strlen(mnt);
+		check(name, nftw(mnt, walk_one, 64, FTW_PHYS) == 0,
+		      "walk failed");
+		check(name, umount(mnt) == 0, strerror(errno));
+	}
+	dm_remove(part);
+	argv[0] = "/sspaces-setup";
+	argv[1] = "--remove";
+	argv[2] = name;
+	argv[3] = NULL;
+	check(name, run_prog(argv) == 0, "sspaces-setup --remove failed");
+	fclose(listing);
+	fflush(stdout);
+	_exit(fails > 255 ? 255 : fails);
+}
+
+/* every space of /spaces.txt, at most WALKERS at once; the count */
+static int walk_spaces(int *running)
+{
+	static char lines[SPACES_MAX][1024];
+	FILE *f = fopen("/spaces.txt", "r");
+	int n = 0, i, r;
+
+	if (!f)
+		return 0;
+	r = load_one("/dm-sspaces.ko");
+	check("dm-sspaces load", !r, strerror(r));
+	while (n < SPACES_MAX && fgets(lines[n], sizeof(lines[n]), f))
+		if (lines[n][0] != '\n' && lines[n][0] != '#')
+			n++;
+	fclose(f);
+	for (i = 0; i < n; i++) {
+		while (*running >= WALKERS)
+			walk_wait(running);
+		if (space_child(lines[i], i) > 0)
+			(*running)++;
+	}
+	return n;
+}
+
 static void walk_disks(void)
 {
 	char d[8], dev[32], mnt[32], serial[64], first[8] = "", path[32];
-	int i, running = 0, n = 0, c;
+	int i, running = 0, n = 0, c, nspaces;
 	FILE *f;
 
 	/* the output disk, not a serial port: a busy 8250 under KVM can stall */
@@ -884,6 +1180,8 @@ static void walk_disks(void)
 		}
 		if (!strncmp(serial, "bench-", 6))
 			continue;	/* timed alone, below */
+		if (!strncmp(serial, "member", 6))
+			continue;	/* a Storage Spaces member, below */
 		if (!first[0] && strncmp(serial, "hostile", 7))
 			snprintf(first, sizeof(first), "%s", d);
 		while (running >= WALKERS)
@@ -891,6 +1189,9 @@ static void walk_disks(void)
 		if (walk_child(d, serial) > 0)
 			running++;
 	}
+	while (running)
+		walk_wait(&running);
+	nspaces = walk_spaces(&running);
 	while (running)
 		walk_wait(&running);
 	/* the benchmark disks, one at a time, nothing else running */
@@ -903,6 +1204,16 @@ static void walk_disks(void)
 	/* the listings in disk order */
 	for (i = 0; i < n; i++) {
 		snprintf(path, sizeof(path), "/walk-vd%c", 'a' + i);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		while ((c = getc(f)) != EOF)
+			putc(c, listing);
+		fclose(f);
+		unlink(path);
+	}
+	for (i = 0; i < nspaces; i++) {
+		snprintf(path, sizeof(path), "/walk-space%02d", i);
 		f = fopen(path, "r");
 		if (!f)
 			continue;
