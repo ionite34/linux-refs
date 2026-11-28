@@ -3,7 +3,7 @@
 
 pkgbase=linux-refs
 pkgname=(linux-refs-dkms linux-refs-tools linux-refs-fuse)
-pkgver=1.5.0
+pkgver=1.5.1
 pkgrel=1
 pkgdesc='Read-only ReFS driver for Linux'
 arch=('x86_64')
@@ -40,6 +40,8 @@ package_linux-refs-dkms() {
 	# no tests/ directory: it is only used with REFS_KUNIT=y
 	install -m 0644 fs/refs/Kbuild fs/refs/*.c fs/refs/*.h "$dest/fs/refs/"
 	install -m 0644 "$srcdir/dkms.conf" "$dest/dkms.conf"
+	# the module version follows pkgver (1.5.1/1.0.1 shipped a stale one)
+	sed -i "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$pkgver\"/" "$dest/dkms.conf"
 	install -Dm 0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
 }
 
