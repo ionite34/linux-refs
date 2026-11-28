@@ -131,9 +131,13 @@ void rb_vbr(u8 *sector, const struct refs_bparams *bp)
 	}
 	rb_put32(sector + REFS_VBR_FLAGS_OFF, flags);
 	rb_put64(sector + REFS_VBR_SERIAL_OFF, 0x1122334455667788ULL);
-	/* small containers so a small volume holds several (F-VBR-016) */
+	/*
+	 * small containers so a small volume holds several (F-VBR-016);
+	 * Windows writes only 64 MiB, so the parser is told to accept them
+	 */
 	rb_put64(sector + REFS_VBR_CONT_SIZE_OFF,
 		 (u64)RB_CONT_CLUSTERS * bp->cluster_size);
+	refs_vbr_any_container_size = true;
 	rb_vbr_fix_csum(sector);
 }
 
@@ -1219,12 +1223,24 @@ static int rb_upcase_objects(u8 *vol, const struct refs_bparams *bp,
 
 	if (!keys || !rows || !map || !tab)
 		goto out;
-	rb_upcase_map(map);
-	for (i = 0; i < RB_UC_BYTES / 2; i++)
-		rb_put16(tab + 2 * i, map[i]);
 	/* pieces of 341 on 4 KiB volumes, 5,461 on 64 KiB (F-NS-032) */
 	a.per_leaf = rb_page_size(bp) == REFS_PAGE_SIZE_4K ? 40 : 10;
 	for (c = 0; c < 2; c++) {
+		int f = c ? f8 : f7;
+
+		rb_upcase_map(map);
+		if (f == RB_UC_ASCII)
+			map['.'] = 'A';
+		else if (f == RB_UC_SURR)
+			map[0xD800] = 0xD801;
+		else if (f == RB_UC_IDEM)
+			map[0xE0] = 0xE1;
+		else if (f == RB_UC_THREE)
+			map[0xE1] = 0xC0;
+		else if (f == RB_UC_TO_ASCII)
+			map[0x2024] = '.';
+		for (i = 0; i < RB_UC_BYTES / 2; i++)
+			rb_put16(tab + 2 * i, map[i]);
 		n = rb_upcase_rows(keys, rows, tab, cnt, c ? f8 : f7,
 				   bp->cluster_size == 4096 ? 341 : 5461);
 		a.table_id = c ? 0x8 : 0x7;

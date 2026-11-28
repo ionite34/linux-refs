@@ -66,6 +66,48 @@ static void utf_conversions(struct kunit *test)
  * The display form back to the stored units (spec 007 T003): every display
  * form maps back to exactly its units, and nothing else is accepted
  */
+/*
+ * Review finding 16: the dentry hash and compare (refs_display_next()) must
+ * not read a spelling the display form never produces as the character it
+ * would mean, or a failed lookup of "A" caches a negative dentry equal
+ * to "A". Each such spelling decodes to raw bytes (bit 31), unequal to any
+ * character; the canonical forms still decode as before.
+ */
+static u32 first_cp(const char *s, size_t len)
+{
+	size_t pos = 0;
+	u32 cp = 0;
+
+	refs_display_next(s, len, &pos, &cp);
+	return cp;
+}
+
+static void utf_display_next_canonical(struct kunit *test)
+{
+	static const char *const odd[] = {
+		"\\u0041",		/* escape of a non-surrogate */
+		"\\x",			/* a lone backslash */
+		"\\uD800",		/* upper-case hex */
+		"\\u00e9",
+		"\xC1\x81",		/* overlong 'A' */
+		"\xE0\x81\x81",		/* overlong, 3 bytes */
+		"\xF0\x80\x81\x81",	/* overlong, 4 bytes */
+		"\xED\xA0\x80",		/* a surrogate in UTF-8 */
+		"\xF4\x90\x80\x80",	/* above U+10FFFF */
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(odd); i++)
+		KUNIT_EXPECT_EQ_MSG(test,
+				    !!(first_cp(odd[i], strlen(odd[i])) & 0x80000000U),
+				    1, "spelling %u", i);
+	KUNIT_EXPECT_EQ(test, first_cp("A", 1), 'A');
+	KUNIT_EXPECT_EQ(test, first_cp("\xC3\xA9", 2), 0xE9);
+	KUNIT_EXPECT_EQ(test, first_cp("\\ud800", 6), 0xD800);
+	KUNIT_EXPECT_EQ(test, first_cp("\\\\", 2), '\\');
+	KUNIT_EXPECT_EQ(test, first_cp("\xF0\x9F\x98\x80", 4), 0x1F600);
+}
+
 static void utf_display_inverse(struct kunit *test)
 {
 	static const u16 names[][6] = {
@@ -113,6 +155,7 @@ static void utf_display_inverse(struct kunit *test)
 static struct kunit_case refs_name_test_cases[] = {
 	KUNIT_CASE(utf_conversions),
 	KUNIT_CASE(utf_display_inverse),
+	KUNIT_CASE(utf_display_next_canonical),
 	{}
 };
 

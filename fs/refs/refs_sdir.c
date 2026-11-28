@@ -195,7 +195,7 @@ const struct inode_operations refs_sdir_iops = {
 struct refs_pend {
 	struct refs_pend *next;
 	struct refs_entry e;
-	u8 name16[2 * REFS_NS_NAME_MAX];
+	u8 name16[];		/* at its own length (review N7) */
 };
 
 struct mirror_ctx {
@@ -220,7 +220,9 @@ static int mirror_one(void *ctx, const struct refs_entry *e)
 					refs_virt_ino(REFS_K_MIRROR, e, NULL, 0),
 					DT_DIR);
 	}
-	p = kmalloc(sizeof(*p), GFP_KERNEL);
+	/* charged to the opener, as the listings are (review N7, finding 4) */
+	p = kmalloc(struct_size(p, name16, 2 * (size_t)e->name_len),
+		    GFP_KERNEL_ACCOUNT);
 	if (!p)
 		return -ENOMEM;
 	p->e = *e;

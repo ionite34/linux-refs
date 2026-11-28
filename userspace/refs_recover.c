@@ -442,8 +442,11 @@ static int candidate(struct refs_rr *rr, const struct refs_entry *e,
 		i = ++rr->nfiles;
 		memset(&rr->files[i - 1], 0, sizeof(*f));
 		if (rr_map_put3(&rr->cand_map, e->dir_id, e->file_number,
-				e->rec.t.creation, i))
+				e->rec.t.creation, i)) {
+			free(val);	/* review, below the bar */
+			free(name);
 			return -ENOMEM;
+		}
 	}
 	f = &rr->files[i - 1];
 	free(f->val);

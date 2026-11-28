@@ -28,6 +28,7 @@
  * walk_spaces()).
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -97,6 +98,20 @@ static void option_check(const char *dev, const char *opts, const char *dir,
 		return;
 	l = mount_line("/mnt");
 	snprintf(path, sizeof(path), "/mnt/%s", dir ? dir : ".refs-streams");
+	if (dir) {
+		char upper[64];
+		size_t i;
+
+		/*
+		 * review finding 20: a wrong-case lookup first must not hide
+		 * the folder (no negative dentry equal to its name)
+		 */
+		for (i = 0; path[i] && i + 1 < sizeof(upper); i++)
+			upper[i] = i >= 5 ? toupper((unsigned char)path[i]) :
+					    path[i];
+		upper[i] = 0;
+		access(upper, F_OK);
+	}
 	snprintf(name, sizeof(name), "%s: stream folder %s", opts,
 		 dir ? "shown" : "not shown");
 	check(name, (access(path, F_OK) == 0) == !!dir, path);

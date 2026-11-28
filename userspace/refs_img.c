@@ -10,12 +10,14 @@
  * trusted. Nothing is ever written.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "refs_img_int.h"
 #include "refs_le.h"
@@ -552,6 +554,145 @@ static bool win_absolute(const char *s)
 }
 
 /**
+ * img_parent_given() - the user named this level's parent (--parent)
+ * @o: the child's open
+ *
+ * Return: true when a parent path was given for @o's depth.
+ */
+bool img_parent_given(const struct img_open *o)
+{
+	return o->opts && o->depth < o->opts->nparents &&
+	       o->opts->parents[o->depth];
+}
+
+/* The real path of the child image's folder, or false */
+static bool child_folder(const struct img_open *o, char *real_dir)
+{
+	char dir[PATH_MAX];
+	const char *slash;
+
+	if (!o->path)
+		return false;
+	slash = strrchr(o->path, '/');
+	if (slash)
+		snprintf(dir, sizeof(dir), "%.*s", (int)(slash - o->path) ?
+			 (int)(slash - o->path) : 1, o->path);
+	else
+		snprintf(dir, sizeof(dir), ".");
+	return !!realpath(dir, real_dir);
+}
+
+/* A ".." component anywhere in @p */
+static bool has_dotdot(const char *p)
+{
+	const char *c = p;
+
+	while (*c) {
+		const char *end = strchr(c, '/');
+		size_t len = end ? (size_t)(end - c) : strlen(c);
+
+		if (len == 2 && c[0] == '.' && c[1] == '.')
+			return true;
+		c += len;
+		while (*c == '/')
+			c++;
+	}
+	return false;
+}
+
+/*
+ * A stored candidate (from img_parent_paths()) in the child's folder or
+ * below, decided from the text alone so that refusing it reveals nothing
+ * about the host (review N9): no ".." in the part below the folder, and an
+ * absolute one must name the folder's real path
+ */
+static bool cand_inside(const struct img_open *o, const char *real_dir,
+			const char *cand)
+{
+	const char *slash = o->path ? strrchr(o->path, '/') : NULL;
+	size_t dl = slash ? (size_t)(slash - o->path) : 0, rl = strlen(real_dir);
+
+	if (cand[0] == '/' && (!slash || strncmp(cand, o->path, dl))) {
+		if (strncmp(cand, real_dir, rl) || (rl > 1 && cand[rl] != '/'))
+			return false;
+		return !has_dotdot(cand + rl);
+	}
+	if (slash) {
+		if (strncmp(cand, o->path, dl) || cand[dl] != '/')
+			return false;
+		return !has_dotdot(cand + dl + 1);
+	}
+	return !has_dotdot(cand);
+}
+
+/*
+ * The open file @fd really lies in @real_dir or below: its own path, from
+ * /proc/self/fd (no second lookup by name; review N10).
+ *
+ * Return: 1 inside, 0 outside, -1 when /proc/self/fd cannot be read.
+ */
+static int fd_inside(int fd, const char *real_dir)
+{
+	char link[64], real[PATH_MAX];
+	size_t rl = strlen(real_dir);
+	ssize_t n;
+
+	snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+	n = readlink(link, real, sizeof(real) - 1);
+	if (n <= 0)
+		return -1;
+	real[n] = 0;
+	if (rl == 1)
+		return real[0] == '/';
+	return !strncmp(real, real_dir, rl) && real[rl] == '/';
+}
+
+enum { CAND_NONE, CAND_OUTSIDE, CAND_NO_PROC };
+
+/*
+ * Open the candidate @cand for reading only when it is a regular file in
+ * @real_dir or below. It is opened first with O_PATH, which runs no
+ * driver's open (review R1: a name that leads to a device, a terminal or
+ * a FIFO opens none of them); its type and place are checked on that fd,
+ * and the same file is then opened for reading through /proc/self/fd.
+ *
+ * Return: the fd, or -1 with @why set (not there or not a file, outside,
+ * or no /proc).
+ */
+static int open_inside(const char *cand, const char *real_dir, int *why)
+{
+	char link[64];
+	struct stat st, st2;
+	int pfd, fd, in;
+
+	*why = CAND_NONE;
+	pfd = open(cand, O_PATH | O_CLOEXEC);
+	if (pfd < 0)
+		return -1;
+	if (fstat(pfd, &st) || !S_ISREG(st.st_mode)) {
+		close(pfd);
+		return -1;
+	}
+	in = fd_inside(pfd, real_dir);
+	if (in != 1) {
+		*why = in < 0 ? CAND_NO_PROC : CAND_OUTSIDE;
+		close(pfd);
+		return -1;
+	}
+	snprintf(link, sizeof(link), "/proc/self/fd/%d", pfd);
+	fd = open(link, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+	close(pfd);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st2) || !S_ISREG(st2.st_mode) ||
+	    st2.st_dev != st.st_dev || st2.st_ino != st.st_ino) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/**
  * img_parent_paths() - where a parent may be, in the order to try
  * @o: the child's open (its path)
  * @stored: the path the child stores (UTF-8)
@@ -605,6 +746,7 @@ int img_parent_paths(const struct img_open *o, const char *stored,
 
 static int img_open_path(const char *path, struct img_open *o,
 			 struct refs_dev **out);
+static int img_open_fd(int fd, struct img_open *o, struct refs_dev **out);
 
 /**
  * img_open_parent() - open the parent of the image of @o
@@ -627,7 +769,8 @@ int img_open_parent(struct img_open *o, const char *const *cands, u32 ncand,
 {
 	struct img_open po;
 	const char *given = NULL;
-	struct stat st;
+	char real_dir[PATH_MAX];
+	bool outside = false, no_proc = false;
 	u32 i;
 	int ret;
 
@@ -648,13 +791,36 @@ int img_open_parent(struct img_open *o, const char *const *cands, u32 ncand,
 		ret = img_open_path(given, &po, out);
 		goto done;
 	}
+	/*
+	 * A path stored in an image is followed only into the image's own
+	 * folder or below (owner 2026-11-27; review findings 2 and 17, N1),
+	 * for every format: checked first from the text, then on the one open
+	 * file (no check-then-open race, N10), which is then read
+	 */
+	if (!child_folder(o, real_dir))
+		return img_fail(o, -ENOENT, "the image's folder cannot be resolved");
 	for (i = 0; i < ncand; i++) {
-		if (stat(cands[i], &st) || !S_ISREG(st.st_mode))
+		int fd, why;
+
+		if (!cand_inside(o, real_dir, cands[i])) {
+			outside = true;
+			continue;
+		}
+		fd = open_inside(cands[i], real_dir, &why);
+		outside = outside || why == CAND_OUTSIDE;
+		no_proc = no_proc || why == CAND_NO_PROC;
+		if (fd < 0)
 			continue;
 		po.path = cands[i];
-		ret = img_open_path(cands[i], &po, out);
+		ret = img_open_fd(fd, &po, out);
 		goto done;
 	}
+	if (no_proc)
+		return img_fail(o, -EOPNOTSUPP,
+				"a stored parent path is checked through /proc/self/fd, which is not available here (mount /proc, or give the parent with --parent)");
+	if (outside)
+		return img_fail(o, -EOPNOTSUPP,
+				"a stored parent path lies outside the image's folder (give it with --parent)");
 	return img_fail(o, -ENOENT, "parent not found%s%s (give --parent)",
 			ncand ? ": " : "", ncand ? cands[0] : "");
 done:
@@ -683,10 +849,12 @@ static int open_fixed_vhd(struct refs_dev *file, struct img_open *o,
 {
 	u64 size = img_be64(f + 48);
 
-	if (!size || size > file->size - VHD_FOOTER || size % 512)
+	if (!size || size > file->size - VHD_FOOTER || size % 512) {
+		refs_dev_put(file);	/* owned here, as on every other path */
 		return img_fail(o, -REFS_EFSCORRUPTED,
 				"fixed VHD: disk size %llu does not fit the file",
 				(unsigned long long)size);
+	}
 	o->info->format = REFS_IMG_VHD_FIXED;
 	o->info->vsize = size;
 	memcpy(o->info->id, f + 68, 16);
@@ -759,8 +927,11 @@ static int img_open_at(struct refs_dev *file, struct img_open *o,
 	return 0;
 }
 
-static int img_open_path(const char *path, struct img_open *o,
-			 struct refs_dev **out)
+/*
+ * Open the image in @fd (owned from now on) as level @o->depth: the loop
+ * check by device and inode, then the image layer
+ */
+static int img_open_fd(int fd, struct img_open *o, struct refs_dev **out)
 {
 	struct img_id *ids;
 	struct refs_dev *file = NULL;	/* gcc -flto cannot see it is set */
@@ -768,25 +939,43 @@ static int img_open_path(const char *path, struct img_open *o,
 	u32 i;
 	int ret;
 
-	if (stat(path, &st))
-		return img_fail(o, -errno, "%s", strerror(errno));
+	if (fstat(fd, &st)) {
+		ret = -errno;
+		close(fd);
+		return img_fail(o, ret, "%s", strerror(-ret));
+	}
 	for (i = 0; i < o->ids->n; i++)
 		if (o->ids->id[i].dev == st.st_dev &&
-		    o->ids->id[i].ino == st.st_ino)
+		    o->ids->id[i].ino == st.st_ino) {
+			close(fd);
 			return img_fail(o, -ELOOP,
 					"the chain of parents loops");
+		}
 	ids = realloc(o->ids->id, (o->ids->n + 1) * sizeof(*ids));
-	if (!ids)
+	if (!ids) {
+		close(fd);
 		return -ENOMEM;
+	}
 	ids[o->ids->n].dev = st.st_dev;
 	ids[o->ids->n].ino = st.st_ino;
 	o->ids->id = ids;
 	o->ids->n++;
-	ret = refs_filedev_open(path, &file);
+	ret = refs_filedev_from_fd(fd, &file);
 	if (ret)
 		return img_fail(o, ret, "%s", ret == -EINVAL ?
 				"not a file or block device" : strerror(-ret));
 	return img_open_at(file, o, out);
+}
+
+static int img_open_path(const char *path, struct img_open *o,
+			 struct refs_dev **out)
+{
+	/* O_NONBLOCK: a FIFO given as the image must not block the open */
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+
+	if (fd < 0)
+		return img_fail(o, -errno, "%s", strerror(errno));
+	return img_open_fd(fd, o, out);
 }
 
 static void merge_chain(struct refs_img_info *info,
@@ -845,6 +1034,7 @@ int refs_img_open_dev(struct refs_dev *file, const char *path,
 	struct stat st;
 	int ret;
 
+	*out = NULL;
 	memset(info, 0, sizeof(*info));
 	if (path && !stat(path, &st)) {
 		ids.id = malloc(sizeof(*ids.id));

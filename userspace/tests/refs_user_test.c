@@ -7,6 +7,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <kunit/test.h>
@@ -18,6 +19,7 @@
 #include "refs_ns.h"
 #include "refs_utf.h"
 #include "refs_sha256.h"
+#include "refs_tool.h"
 #include "refs_le.h"
 #include "tests/refs_build.h"
 
@@ -365,7 +367,24 @@ static void pcache_lru(struct kunit *test)
 	ops->destroy(c);
 }
 
+/* Review finding 12: names in text output without control bytes */
+static void tool_text_escapes(struct kunit *test)
+{
+	const char *plain = "Docs/report v2.txt";
+
+	KUNIT_EXPECT_PTR_EQ(test, refs_tool_text(plain), plain);
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text("a\nb"), "a\\x0ab"), 0);
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text("\x1b[2Jx\x7f"),
+				     "\\x1b[2Jx\\x7f"), 0);
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text("caf\xc3\xa9\t"),
+				     "caf\xc3\xa9\\x09"), 0);
+	/* C1 controls (CSI is U+009B), review N4; other UTF-8 kept */
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text("a\xc2\x9b\x32J\xc2\xa0"),
+				     "a\\xc2\\x9b2J\xc2\xa0"), 0);
+}
+
 static struct kunit_case refs_user_test_cases[] = {
+	KUNIT_CASE(tool_text_escapes),
 	KUNIT_CASE(filedev_reads),
 	KUNIT_CASE(filedev_open_errors),
 	KUNIT_CASE(allocation_failure),

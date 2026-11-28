@@ -9,6 +9,7 @@
 #include <linux/module.h>
 
 #include "refs_fs.h"
+#include "refs_vbr.h"
 
 static int __init refs_init(void)
 {
@@ -30,6 +31,16 @@ static void __exit refs_exit(void)
 
 module_init(refs_init);
 module_exit(refs_exit);
+
+/*
+ * For the test VMs only (tests/kernel): synthetic volumes have containers
+ * smaller than the 64 MiB Windows writes (refs_vbr.c). Off by default;
+ * read-only once loaded (refs.test_any_container_size=1 at boot or load).
+ */
+module_param_named(test_any_container_size, refs_vbr_any_container_size,
+		   bool, 0444);
+MODULE_PARM_DESC(test_any_container_size,
+		 "tests only: accept container sizes other than 64 MiB");
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Read-only Microsoft ReFS support");

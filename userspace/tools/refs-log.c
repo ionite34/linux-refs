@@ -156,8 +156,9 @@ static int each(void *vctx, const struct refs_log_rec *r)
 		return 0;
 	}
 	printf("%c 0x%010llx  %-26s %s%s%s\n", r->after ? '+' : ' ',
-	       (unsigned long long)r->lsn, refs_log_op_name(r->op), path,
-	       *extra ? "  " : "", extra);
+	       (unsigned long long)r->lsn, refs_log_op_name(r->op),
+	       refs_tool_text(path), *extra ? "  " : "",
+	       refs_tool_text(extra));
 	return 0;
 }
 

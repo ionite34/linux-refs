@@ -98,6 +98,17 @@ void refs_tool_args(struct refs_tool *t, int argc, char **argv, int min,
 int refs_tool_open(const struct refs_tool *t, const char *image,
 		   struct refs_dev **dev);
 const char *refs_tool_errtext(int err);
+const char *refs_tool_text(const char *s);
+
+/* A set of 64-bit IDs (visited directories), hashed */
+struct refs_idset {
+	u64 *slot;
+	size_t mask;
+	size_t used;
+};
+
+int refs_idset_add(struct refs_idset *s, u64 id);
+void refs_idset_free(struct refs_idset *s);
 void refs_part_print(FILE *out, const char *image, const struct refs_disk *d);
 void refs_img_print(FILE *out, const char *image,
 		    const struct refs_img_info *info);

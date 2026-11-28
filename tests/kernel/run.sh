@@ -151,7 +151,7 @@ accel=(-accel tcg)
 # walks up to four disks at once; 2 GiB for four walkers
 qemu=(taskset -c "${REFS_VM_CPUS:-0-7}" qemu-system-x86_64 -m 2048 -smp 4 -nographic -no-reboot
 	-kernel "$bz" -initrd "$work/initramfs.cpio"
-	-append "console=ttyS0 panic=-1 oops=panic ${REFS_APPEND:-}"
+	-append "console=ttyS0 panic=-1 oops=panic refs.test_any_container_size=1 ${REFS_APPEND:-}"
 	-serial "file:$log" -monitor none "${disks[@]}")
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
 	timeout "${VM_TIMEOUT:-300}" "${qemu[@]}" -accel kvm -cpu host >"$log.qemu" 2>&1

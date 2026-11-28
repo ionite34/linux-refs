@@ -169,6 +169,13 @@ static int refs_xlist_add(struct refs_xlist *x, const char *name)
 {
 	size_t n = strlen(name) + 1;
 
+	/*
+	 * The VFS returns at most XATTR_LIST_MAX bytes of names (E2BIG
+	 * beyond): a longer list is not built (review, below the bar: about
+	 * 16k streams reached the kmalloc limit with a warning)
+	 */
+	if (x->len + n > XATTR_LIST_MAX)
+		return -E2BIG;
 	if (x->len + n > x->max) {
 		size_t m = x->max ? 2 * x->max + n : 256 + n;
 		char *p = krealloc(x->buf, m, GFP_KERNEL);

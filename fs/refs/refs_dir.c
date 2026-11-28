@@ -30,10 +30,16 @@ static struct dentry *refs_lookup(struct inode *dir, struct dentry *dentry,
 		return ERR_PTR(-ENOMEM);
 	stored = name16 + 2 * REFS_NS_NAME_MAX;
 	mutex_lock(&sbi->lock);
-	/* the stream folder in the root (spec 009 clarification 1) */
+	/*
+	 * The stream folder in the root (spec 009 clarification 1), matched
+	 * by the dcache's own rule: a case-insensitive root folds case, or a
+	 * wrong-case lookup would cache a negative dentry equal to the real
+	 * name (review finding 20)
+	 */
 	if (sbi->sdir_shown && dir == d_inode(dir->i_sb->s_root) &&
-	    dentry->d_name.len == strlen(sbi->sdir) &&
-	    !memcmp(dentry->d_name.name, sbi->sdir, dentry->d_name.len)) {
+	    refs_display_eq(sbi->ns->upcase, !REFS_I(dir)->case_sensitive,
+			    dentry->d_name.name, dentry->d_name.len,
+			    sbi->sdir, strlen(sbi->sdir))) {
 		inode = refs_iget_virt(dir->i_sb, REFS_K_MIRROR,
 				       &REFS_I(dir)->e, NULL, 0, 0);
 		mutex_unlock(&sbi->lock);
@@ -118,17 +124,22 @@ int refs_dirlist_add(struct refs_dirlist *l, const char *name, size_t len,
 {
 	struct refs_dirent *d;
 
+	/*
+	 * kvrealloc: past 524,288 entries the array no longer fits in one
+	 * kmalloc (4 MiB), and a large directory could not be opened; the
+	 * memory is charged to the opener's memory cgroup (review finding 4)
+	 */
 	if (l->n == l->max) {
 		size_t m = l->max ? 2 * l->max : 64;
-		struct refs_dirent **p = krealloc_array(l->d, m, sizeof(*p),
-							GFP_KERNEL);
+		struct refs_dirent **p = kvrealloc(l->d, size_mul(m, sizeof(*p)),
+						   GFP_KERNEL_ACCOUNT);
 
 		if (!p)
 			return -ENOMEM;
 		l->d = p;
 		l->max = m;
 	}
-	d = kmalloc(struct_size(d, name, len + 1), GFP_KERNEL);
+	d = kmalloc(struct_size(d, name, len + 1), GFP_KERNEL_ACCOUNT);
 	if (!d)
 		return -ENOMEM;
 	d->ino = ino;
@@ -177,11 +188,11 @@ static int refs_collect(void *ctx, const struct refs_entry *e)
  */
 struct refs_dirlist *refs_dirlist_new(void)
 {
-	struct refs_dirlist *l = kzalloc(sizeof(*l), GFP_KERNEL);
+	struct refs_dirlist *l = kzalloc(sizeof(*l), GFP_KERNEL_ACCOUNT);
 
 	if (!l)
 		return NULL;
-	l->buf = kmalloc(NAME_BYTES, GFP_KERNEL);
+	l->buf = kmalloc(NAME_BYTES, GFP_KERNEL_ACCOUNT);
 	if (!l->buf) {
 		kfree(l);
 		return NULL;
@@ -206,7 +217,7 @@ void refs_dirlist_free(struct refs_dirlist *l)
 		return;
 	for (i = 0; i < l->n; i++)
 		kfree(l->d[i]);
-	kfree(l->d);
+	kvfree(l->d);
 	kfree(l->buf);
 	kfree(l);
 }
@@ -214,20 +225,36 @@ void refs_dirlist_free(struct refs_dirlist *l)
 static int refs_dir_open(struct inode *inode, struct file *file)
 {
 	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
-	struct refs_dirlist *l = refs_dirlist_new();
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_dirlist *l;
 	int ret;
 
-	if (!l)
-		return -ENOMEM;
-	l->sbi = sbi;
 	mutex_lock(&sbi->lock);
-	ret = refs_ns_list(sbi->ns, REFS_I(inode)->e.dir_id, 0, refs_collect, l);
+	/*
+	 * Built once per directory and shared, as a mirror's (the volume does
+	 * not change while mounted): later opens neither rebuild it under the
+	 * lock nor hold a copy each (review finding 4)
+	 */
+	if (ri->mirror) {
+		file->private_data = refs_dirlist_get(ri->mirror);
+		mutex_unlock(&sbi->lock);
+		return 0;
+	}
+	l = refs_dirlist_new();
+	if (!l) {
+		mutex_unlock(&sbi->lock);
+		return -ENOMEM;
+	}
+	l->sbi = sbi;
+	ret = refs_ns_list(sbi->ns, ri->e.dir_id, 0, refs_collect, l);
 	/* the stream folder in the root (spec 009 clarification 1) */
 	if (!ret && sbi->sdir_shown && inode == d_inode(inode->i_sb->s_root))
 		ret = refs_dirlist_add(l, sbi->sdir, strlen(sbi->sdir),
 				       refs_virt_ino(REFS_K_MIRROR,
 						     &REFS_I(inode)->e, NULL, 0),
 				       DT_DIR);
+	if (!ret)
+		ri->mirror = refs_dirlist_get(l);
 	mutex_unlock(&sbi->lock);
 	if (ret) {
 		refs_dirlist_free(l);

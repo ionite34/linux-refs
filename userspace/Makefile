@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 1.5.0
+VERSION ?= 1.5.1
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -146,6 +146,10 @@ $(B)/rb-write: tests/rb-write.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_bu
 		$(wildcard $(CORE)/tests/*.h)
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tests/rb-write.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c \
 		$(B)/librefs.a $(CODEC_LIBS)
+
+# the version string is compiled into refs_tool.o: rebuild it when VERSION
+# changes (an incremental build kept 1.5.0 after the 1.5.1 bump)
+$(B)/obj/refs_tool.o: Makefile
 
 $(B)/obj/%.o: %.c $(wildcard $(CORE)/*.h $(CORE)/tests/*.h) $(wildcard *.h) \
 		kunit/test.h

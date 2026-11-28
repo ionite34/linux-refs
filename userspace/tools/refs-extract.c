@@ -97,6 +97,7 @@ struct counts {
 };
 
 struct ctx {
+	bool write_failed;	/* the last copy_stream() failed writing */
 	struct refs_ns *ns;
 	int destfd;
 	bool streams, force, keep_partial, json;
@@ -106,15 +107,15 @@ struct ctx {
 	struct counts n;
 	struct hardlink *hl;
 	size_t nhl, maxhl;
-	u64 *visited;
-	size_t nvisited, maxvisited;
+	struct refs_idset visited;	/* directories reached */
 	u8 *buf;
 };
 
 /* A child of a directory, copied out of the listing callback */
+/* The stored name at its own size (was 510 bytes each; review finding 6) */
 struct child {
 	struct refs_entry e;
-	u8 name16[2 * REFS_NS_NAME_MAX];
+	u8 *name16;
 };
 
 struct children {
@@ -129,7 +130,7 @@ static void report(struct ctx *c, const char *path, const char *fmt, ...)
 {
 	va_list ap;
 
-	fprintf(stderr, "refs-extract: %s: ", *path ? path : "/");
+	fprintf(stderr, "refs-extract: %s: ", *path ? refs_tool_text(path) : "/");
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
@@ -139,31 +140,20 @@ static void report(struct ctx *c, const char *path, const char *fmt, ...)
 
 static bool visit(struct ctx *c, u64 id)
 {
-	size_t i;
-
-	for (i = 0; i < c->nvisited; i++)
-		if (c->visited[i] == id)
-			return false;
-	if (c->nvisited == c->maxvisited) {
-		size_t m = c->maxvisited ? 2 * c->maxvisited : 64;
-		u64 *v = realloc(c->visited, m * sizeof(*v));
-
-		if (!v)
-			return false;
-		c->visited = v;
-		c->maxvisited = m;
-	}
-	c->visited[c->nvisited++] = id;
-	return true;
+	return refs_idset_add(&c->visited, id) > 0;
 }
 
 static void filetime_ts(u64 ft, struct timespec *ts)
 {
-	s64 t = (s64)(ft - FILETIME_UNIX);
-	s64 s = t >= 0 ? t / 10000000 : -((-t + 9999999) / 10000000);
+	/* floor division without negation: no overflow at all (review F1) */
+	s64 t = (s64)(ft - FILETIME_UNIX), s = t / 10000000, r = t % 10000000;
 
+	if (r < 0) {
+		s--;
+		r += 10000000;
+	}
 	ts->tv_sec = s;
-	ts->tv_nsec = (t - s * 10000000) * 100;
+	ts->tv_nsec = r * 100;
 }
 
 static void times_of(const struct refs_record *r, struct timespec ts[2])
@@ -191,12 +181,13 @@ static int linux_name(struct ctx *c, const char *parent, const u8 *n16,
 	refs_utf16_to_display(n16, units, out, NAME_BYTES);
 	if (i < units || !units || !strcmp(out, ".") || !strcmp(out, "..")) {
 		report(c, parent, "a name with '/', NUL or only dots (\"%s\") is not extracted",
-		       out);
+		       refs_tool_text(out));
 		return -EINVAL;
 	}
 	if (strchr(out, '\\')) {
-		fprintf(stderr, "refs-extract: %s%s%s: %s\n", parent,
-			*parent ? "/" : "", out,
+		fprintf(stderr, "refs-extract: %s%s%s: %s\n",
+			refs_tool_text(parent), *parent ? "/" : "",
+			refs_tool_text(out),
 			"name is not valid UTF-16, written in the escaped form");
 		c->n.escaped++;
 	}
@@ -241,6 +232,69 @@ static int clear_name(struct ctx *c, int dirfd, const char *name,
  * unwritten ranges are skipped (FR-020), then the size is set. On a read
  * error *@failoff is where it failed.
  */
+/*
+ * NAME to NAME.partial without ever replacing an existing NAME.partial
+ * (review finding 18): renameat2(RENAME_NOREPLACE); where the file system
+ * lacks the flag, a hard link and an unlink (linkat never replaces); where
+ * it lacks hard links too, a rename after checking that nothing is there
+ * (review N2: the fix for 18 lost the partial on such file systems).
+ * Return: 0 kept, -EEXIST a NAME.partial exists, or another -errno.
+ */
+static int keep_partial(int dirfd, const char *name, const char *partial)
+{
+	struct stat st;
+
+	if (!renameat2(dirfd, name, dirfd, partial, RENAME_NOREPLACE))
+		return 0;
+	/*
+	 * the flag or the call unsupported: ENOSYS too, also on kernels of
+	 * 6.18 and later under seccomp, gVisor or WSL1 (review R3)
+	 */
+	if (errno != EINVAL && errno != ENOTSUP && errno != ENOSYS)
+		return -errno;
+	if (!linkat(dirfd, name, dirfd, partial, 0)) {
+		int e;
+
+		if (!unlinkat(dirfd, name, 0))
+			return 0;
+		/* not kept after all: no second name left behind (R5) */
+		e = -errno;
+		unlinkat(dirfd, partial, 0);
+		return e;
+	}
+	if (errno == EEXIST)
+		return -EEXIST;
+	if (!fstatat(dirfd, partial, &st, AT_SYMLINK_NOFOLLOW))
+		return -EEXIST;
+	if (errno != ENOENT)
+		return -errno;
+	return renameat(dirfd, name, dirfd, partial) ? -errno : 0;
+}
+
+/*
+ * Write @len bytes at @off, all of them: a short write is continued and
+ * EINTR retried, and the error is the one of the write that failed, not a
+ * stale errno (review finding 7; as refs-recover's write_fn)
+ */
+static int write_all(int fd, const u8 *buf, size_t len, u64 off)
+{
+	while (len) {
+		ssize_t n = pwrite(fd, buf, len, (off_t)off);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -errno;
+		}
+		if (!n)
+			return -EIO;
+		buf += n;
+		off += (u64)n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
 static int copy_stream(struct ctx *c, struct refs_stream *s, int fd,
 		       u64 *failoff)
 {
@@ -262,8 +316,14 @@ static int copy_stream(struct ctx *c, struct refs_stream *s, int fd,
 			u32 want = len < CHUNK ? len : CHUNK, done = 0;
 
 			ret = refs_stream_read(s, off, c->buf, want, &done);
-			if (done && pwrite(fd, c->buf, done, off) != (ssize_t)done)
-				ret = ret ? ret : -errno;
+			if (done) {
+				int w = write_all(fd, c->buf, done, off);
+
+				if (!ret && w) {
+					ret = w;
+					c->write_failed = true;
+				}
+			}
 			off += done;
 			len -= done;
 			c->n.bytes += done;
@@ -312,6 +372,7 @@ static int write_stream(struct ctx *c, int dirfd, const char *name,
 		refs_stream_close(s);
 		return ret;
 	}
+	c->write_failed = false;
 	ret = copy_stream(c, s, fd, &failoff);
 	refs_stream_close(s);
 	if (!ret && times) {
@@ -319,16 +380,33 @@ static int write_stream(struct ctx *c, int dirfd, const char *name,
 		if (futimens(fd, ts))
 			ret = -errno;
 	}
-	close(fd);
+	/* errors a file system reports only at close (review finding 7) */
+	if (close(fd) && !ret) {
+		ret = -errno;
+		c->write_failed = true;
+	}
 	if (ret) {
-		char partial[NAME_BYTES + 16];
+		char partial[NAME_BYTES + 16], why[96] = "";
+		int kept = -ENOENT;
 
-		report(c, path, "offset %" PRIu64 ": %s (%d)%s", failoff,
-		       refs_tool_errtext(ret), ret,
-		       c->keep_partial ? ", kept as .partial" : ", removed");
 		snprintf(partial, sizeof(partial), "%s.partial", name);
-		if (!c->keep_partial || renameat(dirfd, name, dirfd, partial))
-			unlinkat(dirfd, name, 0);
+		if (c->keep_partial)
+			kept = keep_partial(dirfd, name, partial);
+		if (kept && unlinkat(dirfd, name, 0) && errno != ENOENT) {
+			/* the incomplete file is still there: say so (R5) */
+			snprintf(why, sizeof(why),
+				 ", NOT removed (%s): the file is incomplete",
+				 strerror(errno));
+		} else if (c->keep_partial) {
+			snprintf(why, sizeof(why), kept == -EEXIST ?
+				 ", removed (a .partial exists)" : kept ?
+				 ", removed (not kept: %s)" : ", kept as .partial",
+				 strerror(-kept));
+		}
+		report(c, path, "offset %" PRIu64 ": %s%s (%d)%s", failoff,
+		       c->write_failed ? "cannot be written: " : "",
+		       c->write_failed ? strerror(-ret) : refs_tool_errtext(ret),
+		       ret, why[0] ? why : ", removed");
 	}
 	return ret;
 }
@@ -581,8 +659,8 @@ static int link_to_first(struct ctx *c, int dirfd, const char *name,
 	fd = open_beneath(c, h->path, &base);
 	if (fd < 0 || linkat(fd, base, dirfd, name, 0)) {
 		ret = -errno;
-		report(c, path, "cannot link to %s: %s", h->path,
-		       strerror(errno));
+		report(c, path, "cannot link to %s: %s",
+		       refs_tool_text(h->path), strerror(errno));
 	} else {
 		c->n.hardlinks++;
 	}
@@ -670,7 +748,7 @@ static void extract_entry(struct ctx *c, int dirfd, const char *name,
 	/* a socket cannot be recreated: skipped with a message (spec 018) */
 	if (refs_entry_ftype(e) == REFS_FT_SOCK) {
 		fprintf(stderr, "refs-extract: %s: an AF_UNIX socket, skipped\n",
-			path);
+			refs_tool_text(path));
 		c->n.sockets++;
 		return;
 	}
@@ -733,10 +811,14 @@ static int collect_child(void *ctx, const struct refs_entry *e)
 		k->c = p;
 		k->max = m;
 	}
-	ch = &k->c[k->n++];
+	ch = &k->c[k->n];
 	ch->e = *e;
-	memcpy(ch->name16, e->name, 2 * e->name_len);
-	ch->e.name = NULL;	/* set after the listing: realloc moves it */
+	ch->name16 = malloc(e->name_len ? 2U * e->name_len : 1);
+	if (!ch->name16)
+		return -ENOMEM;
+	memcpy(ch->name16, e->name, 2U * e->name_len);
+	ch->e.name = ch->name16;
+	k->n++;
 	return 0;
 }
 
@@ -763,7 +845,6 @@ static void extract_dir(struct ctx *c, int fd, const char *path, u64 dir_id,
 		report(c, path, "cannot be listed: %s (%d)",
 		       refs_tool_errtext(ret), ret);
 	for (i = 0; i < k.n; i++) {
-		k.c[i].e.name = k.c[i].name16;
 		if (linux_name(c, path, k.c[i].e.name, k.c[i].e.name_len, name))
 			continue;
 		join(cpath, path, name);
@@ -773,6 +854,8 @@ static void extract_dir(struct ctx *c, int fd, const char *path, u64 dir_id,
 		}
 		extract_entry(c, fd, name, cpath, &k.c[i].e, depth);
 	}
+	for (i = 0; i < k.n; i++)
+		free(k.c[i].name16);
 	free(k.c);
 }
 
@@ -800,6 +883,17 @@ static int walk_path(struct ctx *c, const char *arg, struct refs_entry *e,
 			break;
 		slash = strchr(s, '/');
 		plen = slash ? (size_t)(slash - arg) : strlen(arg);
+		/*
+		 * "." and ".." would be passed to the host's calls as they are
+		 * and leave DEST (review finding 15): not accepted in PATH
+		 */
+		if ((plen - (s - arg) == 1 && s[0] == '.') ||
+		    (plen - (s - arg) == 2 && s[0] == '.' && s[1] == '.')) {
+			fprintf(stderr, "refs-extract: %s: %s\n", arg,
+				"\".\" and \"..\" are not accepted in PATH");
+			close(fd);
+			return -1;
+		}
 		if (refs_utf8_to_utf16(arg, plen, p16, PATH_MAX_BYTES, &units)) {
 			fprintf(stderr, "refs-extract: %s: not valid UTF-8 or too long\n",
 				arg);
@@ -813,12 +907,22 @@ static int walk_path(struct ctx *c, const char *arg, struct refs_entry *e,
 			close(fd);
 			return -1;
 		}
-		if (e->name)		/* the stored name, not the given case */
-			refs_utf16_to_display(e->name, e->name_len, comp,
-					      sizeof(comp));
-		else
-			snprintf(comp, sizeof(comp), "%.*s",
-				 (int)(plen - (s - arg)), s);
+		/*
+		 * The stored name, not the given case, screened as every other
+		 * stored name: a stored "..", "/" or NUL (matched through a
+		 * crafted upcase table) must not reach the host's calls
+		 * (review finding 15)
+		 */
+		if (!e->name) {
+			fprintf(stderr, "refs-extract: %.*s: no stored name\n",
+				(int)plen, arg);
+			close(fd);
+			return -1;
+		}
+		if (linux_name(c, path, e->name, e->name_len, comp)) {
+			close(fd);
+			return -2;	/* reported and counted by report() */
+		}
 		if (*name) {		/* the previous one is a directory */
 			nfd = open_dir(c, fd, name, path);
 			close(fd);
@@ -978,7 +1082,8 @@ int main(int argc, char **argv)
 
 	fd = walk_path(&c, argv[optind + 1], &e, stored, path, name);
 	if (fd < 0) {
-		c.n.failed++;
+		if (fd != -2)		/* -2: counted already */
+			c.n.failed++;
 	} else if (!*name) {			/* the whole volume */
 		extract_dir(&c, fd, "", e.dir_id, 0);
 		if (c.streams)
@@ -997,7 +1102,7 @@ int main(int argc, char **argv)
 	refs_tool_efs_free(&efs);
 	close(c.destfd);
 	free(c.buf);
-	free(c.visited);
+	refs_idset_free(&c.visited);
 	while (c.nhl)
 		free(c.hl[--c.nhl].path);
 	free(c.hl);

@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #ifdef REFS_HAVE_ZLIB
 #include <zlib.h>
 #endif
@@ -311,7 +312,7 @@ static int open_backing(struct img *im, struct img_open *o, const u8 *c,
 	struct img_path cand[2];
 	const char *cands[2];
 	struct refs_img_info pinfo;
-	bool raw = false;
+	bool raw = false, given;
 	int ret;
 
 	if (!boff)
@@ -336,6 +337,17 @@ static int open_backing(struct img *im, struct img_open *o, const u8 *c,
 			return img_fail(o, -EOPNOTSUPP,
 					"qcow2: backing file format %s", bfmt);
 	}
+	/*
+	 * A name stored in an image may point anywhere on the host (review
+	 * findings 2 and 17): a raw backing file only when given by hand
+	 * (--parent); the folder rule is applied in img_open_parent()
+	 */
+	given = img_parent_given(o);
+	if (raw && !given)
+		return img_fail(o, -EOPNOTSUPP,
+				"qcow2: backing file %s is stored as raw (give it with --parent to read it)",
+				name);
+	/* the folder rule is the image layer's, for every format (N1) */
 	n = (u32)img_parent_paths(o, name, false, cand, 2);
 	for (i = 0; i < n; i++)
 		cands[i] = cand[i].p;
@@ -346,9 +358,7 @@ static int open_backing(struct img *im, struct img_open *o, const u8 *c,
 	 * as raw only when given by hand (--parent), never from a name stored
 	 * in an image (it could name any file)
 	 */
-	if (!bfmt[0] && pinfo.format == REFS_IMG_RAW &&
-	    !(o->opts && o->depth < o->opts->nparents &&
-	      o->opts->parents[o->depth]))
+	if (!bfmt[0] && pinfo.format == REFS_IMG_RAW && !given)
 		return img_fail(o, -EOPNOTSUPP,
 				"qcow2: backing file %s has no format name and is no image (give it with --parent to read it as raw)",
 				name);

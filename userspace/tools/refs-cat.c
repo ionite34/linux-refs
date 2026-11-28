@@ -50,7 +50,7 @@ static int list_one(void *ctx, const struct refs_stream_ent *se)
 
 	refs_utf16_to_display(se->name, se->name_len, name, sizeof(name));
 	printf("%-8s %12" PRIu64 " %s\n", se->snapshot ? "snapshot" : "stream",
-	       se->size, name);
+	       se->size, refs_tool_text(name));
 	return 0;
 }
 

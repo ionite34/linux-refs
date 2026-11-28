@@ -753,9 +753,12 @@ static int open_parent(struct img *im, struct img_open *o,
 	img_guid_text(pinfo.id, pguid + 1);
 	strcat(pguid, "}");
 	if (strcasecmp(pguid, link1) && strcasecmp(pguid, link2)) {
+		/*
+		 * Not the parent's GUID: anyone who sees the message could
+		 * forge a matching parent with it (review finding 17)
+		 */
 		ret = img_fail(o, -REFS_EFSCORRUPTED,
-			       "parent's DataWriteGuid %s does not match the differencing VHDX (%s)",
-			       pguid, link1);
+			       "parent's DataWriteGuid does not match the differencing VHDX");
 		goto out;
 	}
 	if (pinfo.lsector != ((struct vhdx *)im->fmt)->lss) {

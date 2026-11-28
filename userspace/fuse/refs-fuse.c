@@ -269,11 +269,15 @@ static bool is_dir(const struct node *n)
 
 static void ft_ts(u64 ft, struct timespec *ts)
 {
-	s64 t = (s64)(ft - FILETIME_UNIX);
-	s64 s = t >= 0 ? t / 10000000 : -((-t + 9999999) / 10000000);
+	/* floor division without negation: no overflow at all (review F1) */
+	s64 t = (s64)(ft - FILETIME_UNIX), s = t / 10000000, r = t % 10000000;
 
+	if (r < 0) {
+		s--;
+		r += 10000000;
+	}
 	ts->tv_sec = s;
-	ts->tv_nsec = (t - s * 10000000) * 100;
+	ts->tv_nsec = r * 100;
 }
 
 /*
@@ -640,12 +644,17 @@ static void op_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
 
 /* ---------- directories ---------- */
 
+/*
+ * One entry of a listing. The names are allocated at their own size: with
+ * fixed buffers an entry took 2,720 bytes, a million-entry directory 2.7 GB
+ * per open handle (review finding 6).
+ */
 struct dent {
 	u8 kind;			/* of the node it becomes */
 	struct refs_entry e;		/* the entry, or the owner (virtual) */
-	u8 name16[2 * REFS_NS_NAME_MAX];
-	char name[NAME_BYTES];
-	u8 sname16[2 * REFS_NS_NAME_MAX];	/* NK_SFILE, NK_SNAPFILE */
+	u8 *name16;			/* e's stored name, e.name_len units */
+	char *name;			/* the display name */
+	u8 *sname16;			/* NK_SFILE, NK_SNAPFILE: slen units */
 	u16 slen;
 	u64 ssize;
 };
@@ -668,6 +677,46 @@ static bool linux_name_ok(const struct refs_entry *e, const char *disp)
 			return false;
 	}
 	return e->name_len && strcmp(disp, ".") && strcmp(disp, "..");
+}
+
+static void dent_free(struct dent *d)
+{
+	free(d->name16);
+	free(d->name);
+	free(d->sname16);
+	d->name16 = NULL;
+	d->name = NULL;
+	d->sname16 = NULL;
+}
+
+/* Free a listing's entries and their names */
+static void dirlist_free(struct dirlist *l)
+{
+	size_t i;
+
+	for (i = 0; i < l->n; i++)
+		dent_free(&l->d[i]);
+	free(l->d);
+	l->d = NULL;
+	l->n = 0;
+	l->max = 0;
+}
+
+/* Copies of @n16 (@units UTF-16 units) and @name (@len bytes) into @d */
+static int dent_names(struct dent *d, const u8 *n16, size_t units,
+		      const char *name, size_t len)
+{
+	d->name16 = malloc(units ? 2 * units : 1);
+	d->name = malloc(len + 1);
+	if (!d->name16 || !d->name) {
+		dent_free(d);
+		return -ENOMEM;
+	}
+	if (units)
+		memcpy(d->name16, n16, 2 * units);
+	memcpy(d->name, name, len);
+	d->name[len] = 0;
+	return 0;
 }
 
 /* Room for one more entry in @l (not counted yet), or NULL */
@@ -697,11 +746,10 @@ static struct dent *dent_virtual(struct dirlist *l, u8 kind,
 		return NULL;
 	d->kind = kind;
 	d->e = *owner;
-	if (owner->name && owner->name_len)
-		memcpy(d->name16, owner->name, 2U * owner->name_len);
-	d->e.name = NULL;	/* set after the listing: realloc moves it */
-	memcpy(d->name, name, len);
-	d->name[len] = 0;
+	if (dent_names(d, owner->name, owner->name ? owner->name_len : 0,
+		       name, len))
+		return NULL;
+	d->e.name = NULL;	/* set after the listing */
 	l->n++;
 	return d;
 }
@@ -713,17 +761,23 @@ static int collect(void *ctx, const struct refs_entry *e)
 
 	if (!d)
 		return -ENOMEM;
+	char disp[NAME_BYTES];
+	size_t len;
+
 	d->kind = NK_REAL;
 	d->e = *e;
-	memcpy(d->name16, e->name, 2 * e->name_len);
-	d->e.name = NULL;	/* set after the listing: realloc moves it */
-	refs_utf16_to_display(e->name, e->name_len, d->name, sizeof(d->name));
-	if (!linux_name_ok(e, d->name)) {
+	d->e.name = NULL;	/* set after the listing */
+	len = refs_utf16_to_display(e->name, e->name_len, disp, sizeof(disp));
+	if (len >= sizeof(disp))
+		len = sizeof(disp) - 1;
+	if (!linux_name_ok(e, disp)) {
 		refs_log_ratelimited(REFS_LOG_WARN,
 				     "a name that cannot be a Linux name (\"%s\") is not shown",
-				     d->name);
+				     refs_tool_text(disp));
 		return 0;
 	}
+	if (dent_names(d, e->name, e->name_len, disp, len))
+		return -ENOMEM;
 	l->n++;
 	return 0;
 }
@@ -745,6 +799,9 @@ static int collect_stream(void *ctx, const struct refs_map_stream *ms)
 			 sc->owner, ms->name, ms->len);
 	if (!d)
 		return -ENOMEM;
+	d->sname16 = malloc(ms->se->name_len ? 2U * ms->se->name_len : 1);
+	if (!d->sname16)
+		return -ENOMEM;		/* counted: freed with the listing */
 	memcpy(d->sname16, ms->se->name, 2U * ms->se->name_len);
 	d->slen = ms->se->name_len;
 	d->ssize = ms->se->size;
@@ -783,12 +840,15 @@ static int mirror_list(struct node *n, struct dirlist *l)
 			ret = -ENOMEM;
 			break;
 		}
-		*d = *a;
+		*d = *a;		/* the names move to @l */
+		a->name16 = NULL;
+		a->name = NULL;
+		a->sname16 = NULL;
 		d->kind = kind;
 		d->e.name = NULL;
 		l->n++;
 	}
-	free(all.d);
+	dirlist_free(&all);
 	return ret;
 }
 
@@ -863,7 +923,7 @@ static void op_opendir(fuse_req_t req, fuse_ino_t ino,
 	return;
 err:
 	if (l)
-		free(l->d);
+		dirlist_free(l);
 	free(l);
 	fuse_reply_err(req, ret);
 }
@@ -962,7 +1022,7 @@ static void op_releasedir(fuse_req_t req, fuse_ino_t ino,
 		node_drop(n);
 	}
 	pthread_mutex_unlock(&fs.lock);
-	free(l->d);
+	dirlist_free(l);
 	free(l);
 	fuse_reply_err(req, 0);
 }
@@ -1179,7 +1239,7 @@ static void op_statfs(fuse_req_t req, fuse_ino_t ino)
 	sv.f_bsize = fs.cluster_size;
 	sv.f_frsize = fs.cluster_size;
 	sv.f_blocks = fs.vol->vbr.clusters;
-	sv.f_namemax = REFS_NS_NAME_MAX;
+	sv.f_namemax = 6 * REFS_NS_NAME_MAX;	/* bytes (review finding 22) */
 	sv.f_flag = ST_RDONLY;
 	pthread_mutex_unlock(&fs.lock);
 	fuse_reply_statfs(req, &sv);

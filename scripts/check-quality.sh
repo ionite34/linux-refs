@@ -44,6 +44,10 @@ echo "== checkpatch --strict (${#csrc[@]} files)"
 #   userspace/refs_qcow2.c   and zlib's (inflateInit2, ...): CAMELCASE
 #   userspace/tests/refs_efs_key_test.c  OpenSSL's API names
 #                            (X509_get_serialNumber, ...): CAMELCASE
+#   userspace/tools/refs-extract.c  also ENOSYS: renameat2() returns it
+#                            where the call is missing (seccomp, gVisor,
+#                            WSL1), the one meaning checkpatch allows, but
+#                            it flags every use (review R3)
 run_checkpatch() {
 	"$ksrc/scripts/checkpatch.pl" --strict --no-tree --terse --show-types "$@" 2>&1 |
 		grep -E ':[0-9]+: (ERROR|WARNING|CHECK):' || true
@@ -55,6 +59,8 @@ for f in "${csrc[@]}"; do
 		cp_out+=$(run_checkpatch --ignore PREFER_KERNEL_TYPES,PREFER_DEFINED_ATTRIBUTE_MACRO -f "$f") ;;
 	userspace/kunit/test.h)
 		cp_out+=$(run_checkpatch --ignore MACRO_ARG_PRECEDENCE -f "$f") ;;
+	userspace/tools/refs-extract.c)
+		cp_out+=$(run_checkpatch --ignore CAMELCASE,ENOSYS -f "$f") ;;
 	fuzz/*.c | userspace/tools/*.c | userspace/refs_tool.c | \
 	userspace/refs_codec.c | userspace/refs_qcow2.c | \
 	userspace/tests/refs_efs_key_test.c)

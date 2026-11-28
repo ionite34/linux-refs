@@ -445,6 +445,12 @@ enum rb_uc_fault {
 	RB_UC_COUNT,	/* row 1 holds another count */
 	RB_UC_SHORT,	/* the second piece one byte short */
 	RB_UC_EXTRA,	/* one piece too many */
+	/* contents against F-NS-040 (review finding 19) */
+	RB_UC_ASCII,	/* '.' maps to 'A' */
+	RB_UC_SURR,	/* 0xD800 maps to 0xD801 */
+	RB_UC_IDEM,	/* 0xE0 maps to 0xE1, which maps to 0xC1 */
+	RB_UC_THREE,	/* 0xE1 maps to 0xC0: 0xC0, 0xE0, 0xE1 fold together */
+	RB_UC_TO_ASCII,	/* 0x2024 maps to '.' (review N3) */
 };
 
 u32 rb_nconts(const struct refs_bparams *bp);

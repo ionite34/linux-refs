@@ -66,7 +66,9 @@ static void upcase_load_layouts(struct kunit *test)
 static void upcase_refusals(struct kunit *test)
 {
 	static const int faults[] = { RB_UC_GAP, RB_UC_TEXT, RB_UC_COUNT,
-				      RB_UC_SHORT, RB_UC_EXTRA };
+				      RB_UC_SHORT, RB_UC_EXTRA, RB_UC_ASCII,
+				      RB_UC_SURR, RB_UC_IDEM, RB_UC_THREE,
+				      RB_UC_TO_ASCII };
 	struct refs_bparams bp = ns_layout(2);
 	unsigned int i;
 	u16 *map;

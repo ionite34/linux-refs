@@ -123,9 +123,11 @@ static void report(FILE *f, bool json, const char *path,
 		   const struct refs_rr_result *r, const char *copied)
 {
 	if (!json) {
+		/* C1 controls pass safe_component(): escaped here (R4) */
 		fprintf(f, "%-11s %14llu  %s%s%s\n", refs_rr_status_name(r->status),
-			(unsigned long long)r->size, path,
-			copied ? "  -> " : "", copied ? copied : "");
+			(unsigned long long)r->size, refs_tool_text(path),
+			copied ? "  -> " : "",
+			copied ? refs_tool_text(copied) : "");
 		return;
 	}
 	fprintf(f, "{\"path\":");
@@ -261,8 +263,12 @@ int main(int argc, char **argv)
 			}
 		}
 		if (ret) {
-			fprintf(stderr, "refs-recover: %s: cannot copy: %s\n",
-				path, strerror(-ret));
+			/* no partial copy left behind (review finding 14) */
+			if (copied)
+				unlinkat(destfd, path, 0);
+			fprintf(stderr, "refs-recover: %s: cannot copy: %s%s\n",
+				refs_tool_text(path), strerror(-ret),
+				copied ? " (the partial copy removed)" : "");
 			rc = REFS_EXIT_SOME;
 			continue;
 		}
@@ -294,8 +300,18 @@ out:
 	refs_ns_close(ns);
 	refs_volume_close(vol);
 	refs_dev_put(dev);
-	if (rep && rep != stdout)
-		fclose(rep);
+	/* a report the disk did not take is an error (review finding 14) */
+	if (rep) {
+		bool bad = ferror(rep);
+
+		/* closed also after a write error */
+		bad |= rep != stdout ? fclose(rep) != 0 : fflush(rep) != 0;
+		if (bad) {
+			fprintf(stderr, "refs-recover: %s\n",
+				"the report could not be written completely");
+			rc = REFS_EXIT_SOME;
+		}
+	}
 	if (destfd >= 0)
 		close(destfd);
 	return rc;

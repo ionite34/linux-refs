@@ -8,6 +8,7 @@
 #include "refs_shim.h"
 
 int refs_filedev_open(const char *path, struct refs_dev **out);
+int refs_filedev_from_fd(int fd, struct refs_dev **out);
 int refs_slicedev_create(struct refs_dev *base, u64 off, struct refs_dev **out);
 int refs_slicedev_range(struct refs_dev *base, u64 off, u64 len,
 			struct refs_dev **out);

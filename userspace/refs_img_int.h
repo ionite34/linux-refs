@@ -188,6 +188,7 @@ int img_ov_finish(struct img *im);
 int img_open_parent(struct img_open *o, const char *const *cands, u32 ncand,
 		    bool raw, struct refs_dev **out,
 		    struct refs_img_info *pinfo);
+bool img_parent_given(const struct img_open *o);
 int img_parent_paths(const struct img_open *o, const char *stored,
 		     bool windows, struct img_path *out, u32 max);
 void img_guid_text(const u8 *g, char *out);

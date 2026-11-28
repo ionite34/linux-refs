@@ -46,6 +46,13 @@ for p in "$dir"/pool[0-9][0-9][0-9]; do
 	n=${p##*/}
 	disks=("$p"/disk*.raw)
 	stale=("$p"/stale-disk*.raw)
+	# refused by design, as in itest-spaces.sh: a mirror's dirty regions
+	# after a power cut (POOL-030), a pool with two spaces (POOL-032)
+	why=$("$SSPACES_DIR/build/sspaces-setup" --table "${disks[@]}" 2>&1 >/dev/null)
+	if grep -q "dirty regions; its copies may differ\|choose one with --space\|more than one virtual disk" <<<"$why"; then
+		echo "skip $n: refused by sspaces-setup: $why"
+		continue
+	fi
 	add "$n" "$p/manifest.json" "${disks[@]}"
 	[ -e "${stale[0]}" ] &&
 		add "$n-stale" "$p/manifest.json" "${disks[@]}" "${stale[@]}"

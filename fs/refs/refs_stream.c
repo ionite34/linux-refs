@@ -97,6 +97,7 @@ struct refs_stream {
 	bool checksummed;
 	struct refs_layer *lay;	/* all layers of the set */
 	u32 nlay;
+	u32 laycap;		/* room in lay */
 	u32 *chain;		/* indexes into @lay, start layer first */
 	u32 nchain;
 	bool have_hdr;
@@ -139,23 +140,29 @@ static int add_layer(struct refs_stream *s, u64 elem, u64 parent,
 		     const u8 *val, u32 len)
 {
 	struct refs_layer *n;
-	u32 i;
 
 	/* element 8 is never a layer (F-FEAT-016) */
 	if (elem == ELEM_NONE)
 		return st_bad(s, "a layer with element ID 8");
-	for (i = 0; i < s->nlay; i++)
-		if (s->lay[i].elem == elem)
-			return st_bad(s, "two layers with one element ID");
-	if (s->nlay >= U32_MAX / sizeof(*n) - 1)
-		return -ENOMEM;
-	n = refs_zalloc((s->nlay + 1) * sizeof(*n));
-	if (!n)
-		return -ENOMEM;
-	if (s->nlay)
-		memcpy(n, s->lay, s->nlay * sizeof(*n));
-	refs_free(s->lay);
-	s->lay = n;
+	/*
+	 * Grown by doubling; duplicates are found after the sort in
+	 * sort_layers() (was a copy and a scan per layer, quadratic in a
+	 * count only the volume bounds: review finding 13)
+	 */
+	if (s->nlay == s->laycap) {
+		u32 cap = s->laycap ? 2 * s->laycap : 4;
+
+		if (cap <= s->laycap || cap > U32_MAX / sizeof(*n))
+			return -ENOMEM;
+		n = refs_zalloc((size_t)cap * sizeof(*n));
+		if (!n)
+			return -ENOMEM;
+		if (s->nlay)
+			memcpy(n, s->lay, s->nlay * sizeof(*n));
+		refs_free(s->lay);
+		s->lay = n;
+		s->laycap = cap;
+	}
 	n = &s->lay[s->nlay];
 	n->elem = elem;
 	n->parent = parent;
@@ -237,11 +244,64 @@ static int streamset_attr(void *ctx, const struct refs_attr *a)
 	return set_row(s, a);
 }
 
+/* Heapsort of the layers by element ID: no recursion, no allocation */
+static void sift_down(struct refs_layer *a, u32 root, u32 end)
+{
+	struct refs_layer t;
+	u32 child;
+
+	while ((child = 2 * root + 1) < end) {
+		if (child + 1 < end && a[child + 1].elem > a[child].elem)
+			child++;
+		if (a[root].elem >= a[child].elem)
+			return;
+		t = a[root];
+		a[root] = a[child];
+		a[child] = t;
+		root = child;
+	}
+}
+
+/*
+ * All layers are in: sort them by element ID (their order carries no
+ * meaning; the chain is built from IDs) and refuse a repeated ID
+ */
+static int sort_layers(struct refs_stream *s)
+{
+	struct refs_layer t, *a = s->lay;
+	u32 i;
+
+	for (i = s->nlay / 2; i-- > 0;)
+		sift_down(a, i, s->nlay);
+	for (i = s->nlay; i > 1; i--) {
+		t = a[0];
+		a[0] = a[i - 1];
+		a[i - 1] = t;
+		sift_down(a, 0, i - 1);
+	}
+	for (i = 1; i < s->nlay; i++)
+		if (a[i].elem == a[i - 1].elem)
+			return st_bad(s, "two layers with one element ID");
+	return 0;
+}
+
+/* Binary search: the layers are sorted (sort_layers()) */
 static int find_layer(const struct refs_stream *s, u64 elem, u32 *i)
 {
-	for (*i = 0; *i < s->nlay; (*i)++)
-		if (s->lay[*i].elem == elem)
+	u32 lo = 0, hi = s->nlay;
+
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (s->lay[mid].elem == elem) {
+			*i = mid;
 			return 0;
+		}
+		if (s->lay[mid].elem < elem)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
 	return -ENOENT;
 }
 
@@ -556,7 +616,7 @@ static int check_set(struct refs_stream *s)
 	if (s->simple ? s->have_hdr || s->nlay != 1 :
 			!s->have_hdr || s->hdr_count != s->nlay)
 		return st_bad(s, "stream set header and layers disagree");
-	return 0;
+	return sort_layers(s);
 }
 
 static int open_data(struct refs_stream *s, const struct refs_recval *rv,

@@ -380,6 +380,14 @@ int refs_ns_row_entry_ex(const struct refs_row *row, u64 dir_id, bool v1x,
 						  REFS_REC_FILE, v1x, &e->rec);
 		if (!e->rec_err)
 			e->file_number = e->rec.file_number;
+		/*
+		 * 0 is a directory's number (files count from 1 or 2 in the
+		 * write-side facts of 2.0; no lab file has 0): refused, as such
+		 * a file would take its folder's
+		 * identity in refs-fuse and the dcache (review finding 21)
+		 */
+		if (!e->rec_err && !e->file_number)
+			e->rec_err = ns_bad(dir_id, "file record with file number 0");
 		return 0;
 	}
 	if (sub != NAME_REF)
@@ -865,7 +873,8 @@ static bool is_dot(const u8 *c, u16 len, int dots)
 int refs_ns_resolve(struct refs_ns *ns, const u8 *path, u16 path_len,
 		    struct refs_entry *out, u8 *namebuf)
 {
-	u64 *stack = refs_zalloc(REFS_NS_MAX_COMPONENTS * sizeof(u64));
+	/* the root, then at most one directory per component */
+	u64 *stack = refs_zalloc((REFS_NS_MAX_COMPONENTS + 1) * sizeof(u64));
 	u32 depth = 0, comps = 0, j, pos = 0;	/* pos is 32-bit: no wrap */
 	int ret = 0;
 

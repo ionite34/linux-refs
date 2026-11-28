@@ -9,7 +9,10 @@
 # Exit status: 0 all passed, 1 a test failed.
 
 set -u
-B="${1:-userspace/build}"
+# synthetic volumes have small containers (refs_vbr_any_container_size;
+# honoured by the test build only, -DREFS_TEST_HOOKS)
+export REFS_TEST_ANY_CONTAINER_SIZE=1
+B="${1:-userspace/build/test}"	# the test build (make test)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fails=0

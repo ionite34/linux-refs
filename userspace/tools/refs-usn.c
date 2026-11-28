@@ -54,14 +54,14 @@ struct dir {
 
 struct dirs {
 	struct dir *d;
-	u32 n;
+	u32 n, cap;
 };
 
 struct walk {
 	struct dirs *ds;
 	u64 cur;
 	u64 *sub;
-	u32 nsub;
+	u32 nsub, subcap;
 };
 
 static int dir_entry(void *ctx, const struct refs_entry *e)
@@ -73,34 +73,49 @@ static int dir_entry(void *ctx, const struct refs_entry *e)
 
 	if (!e->is_dir || w->ds->n >= MAX_DIRS)
 		return 0;
-	d = realloc(w->ds->d, (w->ds->n + 1) * sizeof(*d));
-	s = realloc(w->sub, (w->nsub + 1) * sizeof(*s));
-	if (d)
+	/* grown by doubling (was one element per directory) */
+	if (w->ds->n == w->ds->cap) {
+		u32 cap = w->ds->cap ? 2 * w->ds->cap : 64;
+
+		d = realloc(w->ds->d, (size_t)cap * sizeof(*d));
+		if (!d)
+			return -ENOMEM;
 		w->ds->d = d;
-	if (s)
+		w->ds->cap = cap;
+	}
+	if (w->nsub == w->subcap) {
+		u32 cap = w->subcap ? 2 * w->subcap : 16;
+
+		s = realloc(w->sub, (size_t)cap * sizeof(*s));
+		if (!s)
+			return -ENOMEM;
 		w->sub = s;
-	if (!d || !s)
-		return -ENOMEM;
+		w->subcap = cap;
+	}
+	d = w->ds->d;
+	s = w->sub;
 	refs_utf16_to_display(e->name, e->name_len, name, sizeof(name));
 	d[w->ds->n].id = e->dir_id;
 	d[w->ds->n].parent = w->cur;
 	d[w->ds->n].name = strdup(name);
-	d[w->ds->n].seq = 0;
+	d[w->ds->n].seq = w->ds->n;	/* a stable order for ties */
 	w->ds->n++;
 	s[w->nsub++] = e->dir_id;
 	return 0;
 }
 
-static void walk_dirs(struct refs_ns *ns, struct dirs *ds, u64 dir, u32 depth)
+static void walk_dirs(struct refs_ns *ns, struct dirs *ds, u64 dir, u32 depth,
+		      struct refs_idset *seen)
 {
 	struct walk w = { .ds = ds, .cur = dir };
 	u32 i;
 
-	if (depth > 256)
+	/* every directory listed once (review finding 23) */
+	if (depth > 256 || refs_idset_add(seen, dir) <= 0)
 		return;
 	refs_ns_list(ns, dir, 0, dir_entry, &w);
 	for (i = 0; i < w.nsub; i++)
-		walk_dirs(ns, ds, w.sub[i], depth + 1);
+		walk_dirs(ns, ds, w.sub[i], depth + 1, seen);
 	free(w.sub);
 }
 
@@ -282,7 +297,8 @@ static int each(void *vctx, const struct refs_usn_rec *r)
 		return 0;
 	}
 	printf("%10llu %s  %-34s %s%s%s\n", (unsigned long long)r->usn, t,
-	       reasons, dir, *dir ? "/" : "", name);
+	       reasons, refs_tool_text(dir), *dir ? "/" : "",
+	       refs_tool_text(name));
 	return 0;
 }
 
@@ -449,7 +465,12 @@ int main(int argc, char **argv)
 		rc = REFS_EXIT_START;
 		goto out;
 	}
-	walk_dirs(ns, &ds, REFS_NS_ROOT, 0);
+	{
+		struct refs_idset seen = {};
+
+		walk_dirs(ns, &ds, REFS_NS_ROOT, 0, &seen);
+		refs_idset_free(&seen);
+	}
 	refs_stream_stat(s, &si);
 	jr = (struct journal){ .s = s, .size = si.size, .buf = buf };
 	if (journal_segs(&jr, &vol->ck)) {

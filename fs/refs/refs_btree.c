@@ -28,41 +28,81 @@ static int tree_bad(const struct refs_tree *t, const char *what)
 	return -REFS_EFSCORRUPTED;
 }
 
-/* Visited set: open addressing over the first LCN of each page */
+/*
+ * Visited set: open addressing over the first LCN of each page. It grows
+ * with the pages actually visited (at most half full), not with the root's
+ * page count, which is on-disk data (review finding 9).
+ */
+#define VSET_MIN	16
+
 struct vset {
 	u64 *slot;
 	u32 mask;
+	u32 used;
 };
 
-static int vset_init(struct vset *s, u64 n)
+static int vset_init(struct vset *s)
 {
-	u64 size = 16;
-
-	while (size < 2 * n)
-		size <<= 1;
-	if (size > U32_MAX / sizeof(u64))
-		return -ENOMEM;
-	s->mask = size - 1;
-	s->slot = refs_zalloc(size * sizeof(u64));
+	s->mask = VSET_MIN - 1;
+	s->used = 0;
+	s->slot = refs_zalloc(VSET_MIN * sizeof(u64));
 	return s->slot ? 0 : -ENOMEM;
 }
 
-/* Returns false when @lcn was already in the set (or cannot be stored) */
-static bool vset_add(struct vset *s, u64 lcn)
+static void vset_put(u64 *slot, u32 mask, u64 key)
+{
+	u32 i = (u32)((key * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
+
+	while (slot[i])
+		i = (i + 1) & mask;
+	slot[i] = key;
+}
+
+static int vset_grow(struct vset *s)
+{
+	u64 size = 2 * ((u64)s->mask + 1);
+	u64 *slot;
+	u32 i;
+
+	if (size > U32_MAX / sizeof(u64))
+		return -ENOMEM;
+	slot = refs_zalloc(size * sizeof(u64));
+	if (!slot)
+		return -ENOMEM;
+	for (i = 0; i <= s->mask; i++)
+		if (s->slot[i])
+			vset_put(slot, size - 1, s->slot[i]);
+	refs_free(s->slot);
+	s->slot = slot;
+	s->mask = size - 1;
+	return 0;
+}
+
+/* 1 when added, 0 when @lcn was already in the set, or a negative errno */
+static int vset_add(struct vset *s, u64 lcn)
 {
 	u64 key = lcn + 1;	/* 0 marks a free slot */
 	u32 i;
+	int ret;
 
 	if (!key)
-		return false;
+		return 0;
 	i = (u32)((key * 0x9E3779B97F4A7C15ULL) >> 32) & s->mask;
 	while (s->slot[i]) {
 		if (s->slot[i] == key)
-			return false;
+			return 0;
 		i = (i + 1) & s->mask;
 	}
-	s->slot[i] = key;
-	return true;
+	if (2 * ((u64)s->used + 1) > (u64)s->mask + 1) {
+		ret = vset_grow(s);
+		if (ret)
+			return ret;
+		vset_put(s->slot, s->mask, key);
+	} else {
+		s->slot[i] = key;
+	}
+	s->used++;
+	return 1;
 }
 
 /*
@@ -219,13 +259,17 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 	 */
 	if (t->pc->v->v1x)
 		tree_rows = U64_MAX;
-	ret = vset_init(&vs, max_pages);
+	ret = vset_init(&vs);
 	if (!ret && t->cmp) {
 		last_key = refs_zalloc(t->pc->v->page_size);
 		if (!last_key)
 			ret = -ENOMEM;
 	}
-	if (ret || (!t->emb && !vset_add(&vs, t->root->lcn[0]))) {
+	if (!ret && !t->emb) {
+		ret = vset_add(&vs, t->root->lcn[0]);
+		ret = ret < 0 ? ret : 0;
+	}
+	if (ret) {
 		refs_page_put(root);
 		goto out;
 	}
@@ -284,8 +328,10 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 				  &ref);
 		if (ret)
 			break;
-		if (!vset_add(&vs, ref.lcn[0])) {
-			ret = tree_bad(t, "page reached twice");
+		ret = vset_add(&vs, ref.lcn[0]);
+		if (ret <= 0) {
+			if (!ret)
+				ret = tree_bad(t, "page reached twice");
 			break;
 		}
 		if (++ti.pages > max_pages) {

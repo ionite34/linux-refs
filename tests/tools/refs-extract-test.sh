@@ -12,7 +12,10 @@
 # Exit status: 0 all passed, 1 a test failed.
 
 set -u
-B="${1:-userspace/build}"
+# synthetic volumes have small containers (refs_vbr_any_container_size;
+# honoured by the test build only, -DREFS_TEST_HOOKS)
+export REFS_TEST_ANY_CONTAINER_SIZE=1
+B="${1:-userspace/build/test}"	# the test build (make test)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fails=0
@@ -57,6 +60,14 @@ expect 2 'volume cannot be opened|no ReFS volume' "$X" "$tmp/file" / "$tmp/d0"
 # a missing PATH: exit 1, nothing written
 expect 1 'Nope: not found' "$X" "$tmp/v.img" /Nope "$tmp/d1"
 [[ -z "$(ls -A "$tmp/d1")" ]] || fail "missing PATH wrote something"
+
+# review finding 15: "." and ".." in PATH never leave DEST
+mkdir -p "$tmp/box/d"
+for p in .. Docs/.. ./Docs Docs/./x; do
+	expect 1 'are not accepted in PATH' "$X" "$tmp/v.img" "$p" "$tmp/box/d"
+done
+[[ "$(ls -A "$tmp/box")" == d && -z "$(ls -A "$tmp/box/d")" ]] ||
+	fail "a dot path wrote outside or into DEST: $(ls -A "$tmp/box")"
 
 # the whole volume: directories with their times, every file reported
 expect 1 '0 files, 3 directories, 0 links' "$X" "$tmp/v.img" / "$tmp/d2"

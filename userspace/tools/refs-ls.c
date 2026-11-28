@@ -32,27 +32,12 @@ static bool first_json = true;
 static int status;
 
 /* Directory IDs already listed with -R: no directory twice, no cycles */
-static u64 *visited;
-static size_t nvisited, maxvisited;
+static struct refs_idset visited;
 
+/* Every directory once (a crafted volume can reference one twice) */
 static bool visit(u64 id)
 {
-	size_t i;
-
-	for (i = 0; i < nvisited; i++)
-		if (visited[i] == id)
-			return false;
-	if (nvisited == maxvisited) {
-		size_t m = maxvisited ? 2 * maxvisited : 64;
-		u64 *v = realloc(visited, m * sizeof(*v));
-
-		if (!v)
-			return false;
-		visited = v;
-		maxvisited = m;
-	}
-	visited[nvisited++] = id;
-	return true;
+	return refs_idset_add(&visited, id) > 0;
 }
 
 /* FILETIME (100 ns since 1601) as UTC ISO 8601 with 100 ns */
@@ -85,6 +70,59 @@ static void json_str(const char *s)
 			printf("\\u%04x", (unsigned char)*s);
 		else
 			putchar(*s);
+	}
+	putchar('"');
+}
+
+/* Length of a valid UTF-8 sequence at @b (shortest form, no surrogate) */
+static size_t utf8_len(const u8 *b, size_t left)
+{
+	u32 c;
+	size_t n, i;
+
+	if (b[0] < 0xC2 || b[0] > 0xF4)
+		return 0;
+	n = b[0] >= 0xF0 ? 4 : b[0] >= 0xE0 ? 3 : 2;
+	if (n > left)
+		return 0;
+	c = b[0] & (0x7F >> n);
+	for (i = 1; i < n; i++) {
+		if ((b[i] & 0xC0) != 0x80)
+			return 0;
+		c = c << 6 | (b[i] & 0x3F);
+	}
+	if ((n == 3 && (c < 0x800 || (c >= 0xD800 && c <= 0xDFFF))) ||
+	    (n == 4 && (c < 0x10000 || c > 0x10FFFF)))
+		return 0;
+	return n;
+}
+
+/*
+ * JSON string of raw bytes from the volume (an EA name), not in display
+ * form: quote, backslash and controls escaped (review finding 8), valid
+ * UTF-8 kept as it is (review N8), any other byte as \u00XX
+ */
+static void json_bytes(const u8 *b, size_t len)
+{
+	size_t i = 0, n;
+
+	putchar('"');
+	while (i < len) {
+		if (b[i] == '"' || b[i] == '\\') {
+			printf("\\%c", b[i++]);
+		} else if (b[i] < 0x20 || b[i] == 0x7F) {
+			printf("\\u%04x", b[i++]);
+		} else if (b[i] < 0x80) {
+			putchar(b[i++]);
+		} else {
+			n = utf8_len(b + i, len - i);
+			if (n && !(n == 2 && b[i] == 0xC2 && b[i + 1] < 0xA0)) {
+				fwrite(b + i, 1, n, stdout);	/* no C1 */
+				i += n;
+			} else {
+				printf("\\u%04x", b[i++]);
+			}
+		}
 	}
 	putchar('"');
 }
@@ -194,7 +232,7 @@ static void get_details(const char *path, const struct refs_entry *e,
 		ret = refs_reparse_read(gns, e, &d->rp);
 		if (ret) {
 			fprintf(stderr, "refs-ls: %s: reparse point: %s (%d)\n",
-				path, refs_tool_errtext(ret), ret);
+				refs_tool_text(path), refs_tool_errtext(ret), ret);
 			status = 1;
 		} else if (d->rp.subst) {
 			d->link = true;
@@ -206,14 +244,14 @@ static void get_details(const char *path, const struct refs_entry *e,
 	}
 	ret = refs_stream_list(gns, e, count_stream, d);
 	if (ret) {
-		fprintf(stderr, "refs-ls: %s: named streams: %s (%d)\n", path,
-			refs_tool_errtext(ret), ret);
+		fprintf(stderr, "refs-ls: %s: named streams: %s (%d)\n",
+			refs_tool_text(path), refs_tool_errtext(ret), ret);
 		status = 1;
 	}
 	ret = refs_ea_read(gns, e, &d->eas);
 	if (ret) {
 		fprintf(stderr, "refs-ls: %s: extended attributes: %s (%d)\n",
-			path, refs_tool_errtext(ret), ret);
+			refs_tool_text(path), refs_tool_errtext(ret), ret);
 		status = 1;
 	}
 }
@@ -228,12 +266,9 @@ static void json_eas(const struct refs_ea_set *s)
 	printf(",\"eas\":[");
 	for (i = 0; i < s->n; i++) {
 		const struct refs_ea *e = &s->e[i];
-		char name[256];
 
-		memcpy(name, e->name, e->name_len);
-		name[e->name_len] = 0;
 		printf("%s{\"name\":", i ? "," : "");
-		json_str(name);
+		json_bytes((const u8 *)e->name, e->name_len);
 		printf(",\"flags\":%u,\"value\":\"", e->flags);
 		for (k = 0; k < e->val_len; k += 3) {
 			u32 v = e->val[k] << 16, n = e->val_len - k;
@@ -262,7 +297,10 @@ static void put_target(const char *s)
 	for (; *s; s++) {
 		if (s[0] == '\\' && s[1] == '\\')
 			s++;
-		putchar(*s);
+		if ((unsigned char)*s < 0x20 || *s == 0x7F)	/* finding 12 */
+			printf("\\x%02x", (unsigned char)*s);
+		else
+			putchar(*s);
 	}
 }
 
@@ -276,8 +314,8 @@ static void print_entry(const char *path, const char *name,
 	int i;
 
 	if (e->rec_err) {
-		fprintf(stderr, "refs-ls: %s: cannot be read (%d)\n", path,
-			e->rec_err);
+		fprintf(stderr, "refs-ls: %s: cannot be read (%d)\n",
+			refs_tool_text(path), e->rec_err);
 		status = 1;
 	}
 	if (json || long_fmt) {
@@ -331,12 +369,12 @@ static void print_entry(const char *path, const char *name,
 		goto out;
 	}
 	if (!long_fmt) {
-		printf("%s\n", recursive ? path : name);
+		printf("%s\n", refs_tool_text(recursive ? path : name));
 		goto out;
 	}
 	if (e->rec_err) {
 		printf("%-4s %s (unreadable)\n", e->is_dir ? "dir" : "file",
-		       recursive ? path : name);
+		       refs_tool_text(recursive ? path : name));
 		goto out;
 	}
 	filetime(r->t.creation, t[0], sizeof(t[0]));
@@ -352,7 +390,7 @@ static void print_entry(const char *path, const char *name,
 		       r->reparse_tag ? r->reparse_tag : e->ref_reparse_tag);
 	if (d.eas.n)
 		printf(" eas=%u", d.eas.n);	/* spec 015 T005 */
-	printf(" %s", recursive ? path : name);
+	printf(" %s", refs_tool_text(recursive ? path : name));
 	if (d.link) {
 		fputs(" -> ", stdout);
 		put_target(d.subst);
@@ -414,14 +452,14 @@ static void list_dir(struct refs_ns *ns, u64 dir_id, const char *path,
 
 	if (!visit(dir_id)) {
 		fprintf(stderr, "refs-ls: %s: directory reached twice, skipped\n",
-			path);
+			refs_tool_text(path));
 		status = 1;
 		return;
 	}
 	ret = refs_ns_list(ns, dir_id, REFS_NS_INFO, on_entry, &lc);
 	if (ret) {
 		fprintf(stderr, "refs-ls: %s: cannot be listed (%d)\n",
-			*path ? path : "/", ret);
+			*path ? refs_tool_text(path) : "/", ret);
 		status = 1;
 	}
 	for (i = 0; i < lc.nkids; i++) {
@@ -530,7 +568,7 @@ int main(int argc, char **argv)
 	if (json)
 		printf("%s\n", first_json ? "[]" : "\n]");
 
-	free(visited);
+	refs_idset_free(&visited);
 	refs_ns_close(ns);
 	refs_volume_close(vol);
 	refs_dev_put(dev);

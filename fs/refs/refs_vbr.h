@@ -55,6 +55,8 @@ struct refs_vbr {
 	u64 v1x_blocks;
 };
 
+extern bool refs_vbr_any_container_size;
+
 u16 refs_vbr_checksum(const u8 *vbr, size_t len);
 int refs_vbr_parse(const u8 *sector, size_t len, u64 dev_size,
 		   bool force_version, struct refs_vbr *v);

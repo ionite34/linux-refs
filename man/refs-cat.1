@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-CAT 1 2026-11-27 "linux-refs 1.5.0" "User Commands"
+.TH REFS-CAT 1 2026-11-27 "linux-refs 1.5.1" "User Commands"
 .nh
 .SH NAME
 refs-cat \- write a file, named stream or snapshot of a ReFS volume to
@@ -105,6 +105,8 @@ Use
 as the parent (VHDX, VHD) or backing file (qcow2) of a differencing
 .IR IMAGE ,
 instead of the path stored in the image.
+A parent or backing file stored outside the image's folder (or a qcow2
+backing file stored as raw) is read only when given this way.
 Repeat it for each level, the image's own parent first.
 .TP
 .BI \-\-checkpoint " WHICH"

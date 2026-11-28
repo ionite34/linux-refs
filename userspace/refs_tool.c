@@ -203,6 +203,130 @@ void refs_tool_args(struct refs_tool *t, int argc, char **argv, int min,
 		refs_tool_usage(t);
 }
 
+static size_t idset_slot(u64 key, size_t mask)
+{
+	return (size_t)((key * 0x9E3779B97F4A7C15ULL) >> 20) & mask;
+}
+
+/**
+ * refs_idset_add() - add an ID to a set (directories reached; the walks of
+ *	refs-ls, refs-extract and refs-usn, review finding 23)
+ * @s: the set, zeroed at first
+ * @id: the ID
+ *
+ * Return: 1 when added, 0 when it was in the set, -ENOMEM.
+ */
+int refs_idset_add(struct refs_idset *s, u64 id)
+{
+	u64 key = id + 1;	/* 0 marks a free slot */
+	size_t i;
+
+	if (!key)
+		key = 1;	/* U64_MAX and 0 share a slot key: harmless */
+	if (!s->slot || 2 * (s->used + 1) > s->mask + 1) {
+		size_t size = s->slot ? 2 * (s->mask + 1) : 64, j;
+		u64 *n = calloc(size, sizeof(*n));
+
+		if (!n)
+			return -ENOMEM;
+		for (j = 0; s->slot && j <= s->mask; j++) {
+			if (!s->slot[j])
+				continue;
+			i = idset_slot(s->slot[j], size - 1);
+			while (n[i])
+				i = (i + 1) & (size - 1);
+			n[i] = s->slot[j];
+		}
+		free(s->slot);
+		s->slot = n;
+		s->mask = size - 1;
+	}
+	i = idset_slot(key, s->mask);
+	while (s->slot[i]) {
+		if (s->slot[i] == key)
+			return 0;
+		i = (i + 1) & s->mask;
+	}
+	s->slot[i] = key;
+	s->used++;
+	return 1;
+}
+
+/**
+ * refs_idset_free() - release a set
+ * @s: the set
+ */
+void refs_idset_free(struct refs_idset *s)
+{
+	free(s->slot);
+	memset(s, 0, sizeof(*s));
+}
+
+#define TEXT_SLOTS	4
+#define TEXT_BYTES	16384
+
+/**
+ * refs_tool_text() - a name for text output: control characters (C0,
+ *	DEL and C1) as \\xHH per byte, as ls -b does
+ * @s: a display-form name or path
+ *
+ * A stored name may hold a newline or an escape sequence; printed as it is
+ * it forges lines for scripts reading the output, or reaches the terminal
+ * (review finding 12). The display form itself is unchanged: \\x is not
+ * one of its escapes, so the result is unambiguous. JSON output escapes
+ * on its own.
+ *
+ * Return: @s, or one of a few static buffers (enough for the arguments of
+ * one printf); cut at TEXT_BYTES.
+ */
+/*
+ * Bytes to escape at @p: 1 for C0 controls and DEL, 2 for a C1 control in
+ * UTF-8 (U+0080 to U+009F, C2 80 to C2 9F: CSI is among them; review N4)
+ */
+static size_t text_control(const char *p)
+{
+	unsigned char c = (unsigned char)p[0];
+
+	if (c < 0x20 || c == 0x7F)
+		return 1;
+	if (c == 0xC2 && (unsigned char)p[1] >= 0x80 &&
+	    (unsigned char)p[1] <= 0x9F)
+		return 2;
+	return 0;
+}
+
+const char *refs_tool_text(const char *s)
+{
+	static char buf[TEXT_SLOTS][TEXT_BYTES];
+	static unsigned int slot;
+	const char *p;
+	char *o;
+	size_t n = 0;
+
+	for (p = s; *p; p++)
+		if (text_control(p))
+			break;
+	if (!*p)
+		return s;
+	o = buf[slot++ % TEXT_SLOTS];
+	for (p = s; *p && n + 9 < TEXT_BYTES; p++) {
+		size_t k = text_control(p);
+
+		if (!k) {
+			o[n++] = *p;
+			continue;
+		}
+		while (k--) {
+			n += snprintf(o + n, TEXT_BYTES - n, "\\x%02x",
+				      (unsigned char)*p);
+			if (k)
+				p++;
+		}
+	}
+	o[n] = 0;
+	return o;
+}
+
 /**
  * refs_tool_errtext() - the reason in a message, for a negative errno
  * @err: the error
@@ -284,7 +408,7 @@ void refs_part_print(FILE *out, const char *image, const struct refs_disk *d)
 			fprintf(out, "not followed");
 		else
 			fprintf(out, "not ReFS");
-		fprintf(out, "%s%s\n", *name ? "  " : "", name);
+		fprintf(out, "%s%s\n", *name ? "  " : "", refs_tool_text(name));
 	}
 }
 

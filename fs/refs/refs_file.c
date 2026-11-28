@@ -219,6 +219,9 @@ static int refs_file_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/* Extents looked at between checks for a fatal signal (finding 11) */
+#define SEEK_BATCH	1024
+
 /* SEEK_DATA and SEEK_HOLE from the extent map (FR-020), as refs-fuse */
 static loff_t refs_seek_data_hole(struct file *file, loff_t off, int whence)
 {
@@ -228,6 +231,7 @@ static loff_t refs_seek_data_hole(struct file *file, loff_t off, int whence)
 	loff_t size = i_size_read(inode);
 	u64 pos = off, start, len;
 	struct refs_stream *s;
+	u32 steps = 0;
 	int ret;
 
 	if (off < 0 || off >= size)
@@ -235,6 +239,20 @@ static loff_t refs_seek_data_hole(struct file *file, loff_t off, int whence)
 	mutex_lock(&sbi->lock);
 	ret = refs_stream_get(inode, &s);
 	while (!ret) {
+		/*
+		 * A file of millions of extents: killable, and the volume lock
+		 * is let go now and then (review finding 11); the stream stays
+		 * on the inode, which the open file holds
+		 */
+		if (!(++steps % SEEK_BATCH)) {
+			if (fatal_signal_pending(current)) {
+				ret = -EINTR;
+				break;
+			}
+			mutex_unlock(&sbi->lock);
+			cond_resched();
+			mutex_lock(&sbi->lock);
+		}
 		ret = refs_stream_map(s, pos, &start, &len, &mapped);
 		if (ret == -ENXIO) {	/* the end: a hole there, no data */
 			ret = want_data ? -ENXIO : 0;
@@ -246,7 +264,7 @@ static loff_t refs_seek_data_hole(struct file *file, loff_t off, int whence)
 		pos += len;
 	}
 	mutex_unlock(&sbi->lock);
-	if (ret == -ENXIO)
+	if (ret == -ENXIO || ret == -EINTR)
 		return ret;
 	if (ret)
 		return refs_user_err(ret);
@@ -341,12 +359,26 @@ out:
  */
 u32 refs_dentry_depth(struct dentry *dentry)
 {
-	u32 depth = 0;
+	struct dentry *d;
+	unsigned int seq;
+	u32 depth;
 
-	/* the volume is read-only: nothing is ever renamed */
-	for (dentry = dentry->d_parent; !IS_ROOT(dentry);
-	     dentry = dentry->d_parent)
-		depth++;
+	/*
+	 * The volume is read-only, but the dcache still moves a directory's
+	 * dentry when a second name of it is looked up (d_splice_alias():
+	 * __d_unalias(), __d_move()), so its parent may change and be freed
+	 * meanwhile: walk under RCU and retry when a move happened (review
+	 * finding 5), as dentry_path() does
+	 */
+	rcu_read_lock();
+	do {
+		seq = read_seqbegin(&rename_lock);
+		depth = 0;
+		for (d = READ_ONCE(dentry->d_parent); !IS_ROOT(d);
+		     d = READ_ONCE(d->d_parent))
+			depth++;
+	} while (read_seqretry(&rename_lock, seq));
+	rcu_read_unlock();
 	return depth;
 }
 

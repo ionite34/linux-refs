@@ -43,15 +43,29 @@ all: lib test tools kmod
 lib tools fuzz:
 	$(MAKE) -C userspace -j$(JOBS) $@
 
+# The tool tests run a test build of the tools (userspace/build/test): only
+# it honours REFS_TEST_ANY_CONTAINER_SIZE, for the synthetic volumes
+# (review N5); the installed tools never do
+TESTB := userspace/build/test
+
 test:
 	$(MAKE) -C userspace -j$(JOBS) test tools
-	tests/tools/refs-info-test.sh userspace/build
-	tests/tools/refs-ls-test.sh userspace/build
-	tests/tools/refs-cat-test.sh userspace/build
-	tests/tools/refs-part-test.sh userspace/build
-	tests/tools/refs-extract-test.sh userspace/build
-	tests/tools/refs-fuse-test.sh userspace/build
+	$(MAKE) -C userspace -j$(JOBS) B=build/test \
+		CFLAGS="-O2 -g -DREFS_TEST_HOOKS" tools
+	tests/tools/refs-info-test.sh $(TESTB)
+	tests/tools/refs-ls-test.sh $(TESTB)
+	tests/tools/refs-cat-test.sh $(TESTB)
+	tests/tools/refs-part-test.sh $(TESTB)
+	tests/tools/refs-extract-test.sh $(TESTB)
+	tests/tools/refs-fuse-test.sh $(TESTB)
 	tests/tools/install-test.sh
+	@# the review findings' own tests (exit 77: skipped, e.g. no lab cache)
+	@for t in tests/review/*.sh; do \
+		out=$$("$$t" $(TESTB) 2>&1); rc=$$?; \
+		case $$rc in 0) echo "$$t: pass" ;; 77) echo "$$t: skipped" ;; \
+		*) echo "$$t: FAILED ($$rc)"; echo "$$out" | tail -15; \
+		   exit 1 ;; esac; \
+	done
 
 # spec 006 FR-042: tools and manual pages only, nothing else
 install: tools

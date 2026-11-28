@@ -492,25 +492,44 @@ static int refs_d_hash(const struct dentry *dir, struct qstr *str)
 	return 0;
 }
 
+/**
+ * refs_display_eq() - two display-form names equal as the dcache sees them
+ * @upcase: the volume's upcase table
+ * @ci: the directory is case-insensitive
+ * @a: first name
+ * @alen: its length in bytes
+ * @b: second name
+ * @blen: its length in bytes
+ *
+ * Return: true when equal (the rule of refs_d_compare()).
+ */
+bool refs_display_eq(const u16 *upcase, bool ci, const char *a, size_t alen,
+		     const char *b, size_t blen)
+{
+	size_t i = 0, j = 0;
+	u32 ca, cb;
+	bool ma, mb;
+
+	if (!ci)
+		return alen == blen && !memcmp(a, b, alen);
+	for (;;) {
+		ma = refs_display_next(a, alen, &i, &ca);
+		mb = refs_display_next(b, blen, &j, &cb);
+		if (!ma || !mb)
+			return ma == mb;
+		if (refs_up(upcase, ca) != refs_up(upcase, cb))
+			return false;
+	}
+}
+
 static int refs_d_compare(const struct dentry *dentry, unsigned int len,
 			  const char *str, const struct qstr *name)
 {
 	const struct dentry *dir = READ_ONCE(dentry->d_parent);
 	const u16 *upcase = REFS_SB(dentry->d_sb)->ns->upcase;
-	size_t a = 0, b = 0;
-	u32 ca, cb;
-	bool ma, mb;
 
-	if (!refs_dir_ci(dir))
-		return len != name->len || memcmp(str, name->name, len);
-	for (;;) {
-		ma = refs_display_next(str, len, &a, &ca);
-		mb = refs_display_next(name->name, name->len, &b, &cb);
-		if (!ma || !mb)
-			return ma != mb;
-		if (refs_up(upcase, ca) != refs_up(upcase, cb))
-			return 1;
-	}
+	return !refs_display_eq(upcase, refs_dir_ci(dir), str, len,
+				name->name, name->len);
 }
 
 const struct dentry_operations refs_dentry_ops = {

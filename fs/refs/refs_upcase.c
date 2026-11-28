@@ -66,6 +66,47 @@ static int upcase_row(void *ctx, const struct refs_row *row)
 	return 0;
 }
 
+/*
+ * The contents of a table (F-NS-040; review finding 19): Windows' two
+ * tables (3.x, 1.x) map ASCII to itself except a to z, the surrogates to
+ * themselves, are idempotent, and fold at most two units together. A table
+ * that does not would make distinct names equal (and '.', '/' or NUL equal
+ * to a letter), so it is refused like a damaged one. No rule on which
+ * units change: 3.x maps uppercase letters to lowercase too (F-NS-040).
+ */
+static int check_map(const u16 *map)
+{
+	u8 *count;
+	u32 c;
+	int ret = 0;
+
+	for (c = 0; c < 0x80; c++)
+		if (map[c] != (c >= 'a' && c <= 'z' ? c - 0x20 : c))
+			return upcase_bad("ASCII not mapped as Windows maps it");
+	for (c = 0xD800; c <= 0xDFFF; c++)
+		if (map[c] != c)
+			return upcase_bad("a surrogate is mapped");
+	/*
+	 * Nothing from 0x80 up onto ASCII (review N3: U+2024 onto '.' would
+	 * otherwise pass, two units being allowed per value); F-NS-040: every
+	 * change is a cased letter onto its case partner, never ASCII
+	 */
+	for (c = 0x80; c < REFS_UPCASE_ENTRIES; c++)
+		if (map[c] < 0x80)
+			return upcase_bad("a unit from 0x80 up maps onto ASCII");
+	count = refs_zalloc(REFS_UPCASE_ENTRIES);
+	if (!count)
+		return -ENOMEM;
+	for (c = 0; c < REFS_UPCASE_ENTRIES && !ret; c++) {
+		if (map[map[c]] != map[c])
+			ret = upcase_bad("not idempotent");
+		else if (++count[map[c]] > 2)
+			ret = upcase_bad("more than two units fold together");
+	}
+	refs_free(count);
+	return ret;
+}
+
 static int load_copy(struct refs_volume *vol, u64 id, u16 *map)
 {
 	struct upcase_ctx u = {};
@@ -92,7 +133,7 @@ static int load_copy(struct refs_volume *vol, u64 id, u16 *map)
 		for (i = 0; i < REFS_UPCASE_ENTRIES; i++)
 			map[i] = refs_le16(u.buf + 2 * i);
 	refs_free(u.buf);
-	return ret;
+	return ret ? ret : check_map(map);
 }
 
 struct v1x_ctx {
@@ -147,7 +188,7 @@ static int load_v1x(struct refs_volume *vol, u16 *map)
 		for (i = 0; i < REFS_UPCASE_ENTRIES; i++)
 			map[i] = refs_le16(u.buf + 2 * i);
 	refs_free(u.buf);
-	return ret;
+	return ret ? ret : check_map(map);
 }
 
 /**

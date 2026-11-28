@@ -110,9 +110,10 @@ static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
  * @sname: REFS_K_SFILE, REFS_K_SNAPFILE: the stream or snapshot name as
  *	stored (kmalloc'd)
  * @slen: its length in code units
- * @mirror: REFS_K_MIRROR: its listing, built on the first open and shared
- *	by later ones (the volume does not change while mounted; spec 012
- *	T008); freed with the inode. Set under the volume lock.
+ * @mirror: a directory's or a REFS_K_MIRROR's listing, built on the first
+ *	open and shared by later ones (the volume does not change while
+ *	mounted; spec 012 T008, review finding 4); freed with the inode. Set
+ *	under the volume lock.
  * @vfs_inode: the VFS inode
  */
 struct refs_inode_info {
@@ -134,6 +135,8 @@ static inline struct refs_inode_info *REFS_I(struct inode *inode)
 
 extern struct file_system_type refs_fs_type;
 extern const struct dentry_operations refs_dentry_ops;
+bool refs_display_eq(const u16 *upcase, bool ci, const char *a, size_t alen,
+		     const char *b, size_t blen);
 extern const struct inode_operations refs_dir_iops;
 extern const struct file_operations refs_dir_fops;
 extern const struct address_space_operations refs_aops;

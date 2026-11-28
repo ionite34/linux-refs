@@ -16,6 +16,7 @@
 #include "refs_le.h"
 #include "refs_user.h"
 #include "refs_crc.h"
+#include "refs_vbr.h"
 
 static int fail_alloc_after = -1;
 static bool log_quiet;
@@ -25,6 +26,20 @@ void refs_user_fail_alloc_after(int n)
 {
 	fail_alloc_after = n;
 }
+
+#ifdef REFS_TEST_HOOKS
+/*
+ * The tool tests read synthetic volumes with small containers
+ * (refs_vbr_any_container_size, refs_vbr.c): only in the test build of
+ * the tools (make test: userspace/build/test, -DREFS_TEST_HOOKS), never in
+ * the tools that are installed or packaged (review N5)
+ */
+__attribute__((constructor)) static void refs_user_test_env(void)
+{
+	if (getenv("REFS_TEST_ANY_CONTAINER_SIZE"))
+		refs_vbr_any_container_size = true;
+}
+#endif
 
 void refs_user_set_log_quiet(bool quiet)
 {
@@ -264,10 +279,7 @@ static const struct refs_dev_ops filedev_ops = {
  */
 int refs_filedev_open(const char *path, struct refs_dev **out)
 {
-	struct filedev *f;
-	struct stat st;
-	u64 size;
-	int fd, err;
+	int fd;
 
 	if (!path || !out)
 		return -EINVAL;
@@ -276,6 +288,26 @@ int refs_filedev_open(const char *path, struct refs_dev **out)
 	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0)
 		return -errno;
+	return refs_filedev_from_fd(fd, out);
+}
+
+/**
+ * refs_filedev_from_fd() - a device over a file already open (the image
+ *	layer opens a parent once and checks that file, review N10)
+ * @fd: open for reading; owned from now on, also on failure
+ * @out: the device
+ *
+ * Return: 0, -EINVAL for anything but a regular file or block device, or
+ * a negative errno.
+ */
+int refs_filedev_from_fd(int fd, struct refs_dev **out)
+{
+	struct filedev *f;
+	struct stat st;
+	u64 size;
+	int err;
+
+	*out = NULL;
 	if (fstat(fd, &st) < 0)
 		goto fail_errno;
 	if ((S_ISREG(st.st_mode) || S_ISBLK(st.st_mode)) &&

@@ -8,6 +8,17 @@
 #include "refs_util.h"
 #include "refs_vbr.h"
 
+/*
+ * Synthetic test volumes only: accept any container size that is a
+ * multiple of the cluster size (the test builder makes small containers so
+ * a small volume holds several). Set by the test builder (unit tests, the
+ * kernel's KUnit tests, fuzzers), by the test build of the userspace tools
+ * when REFS_TEST_ANY_CONTAINER_SIZE is set (the tool tests), and in the
+ * kernel only by root through the read-only module parameter
+ * test_any_container_size (the test VMs).
+ */
+bool refs_vbr_any_container_size;
+
 /**
  * refs_vbr_checksum() - compute the VBR checksum
  * @vbr: the VBR
@@ -217,6 +228,17 @@ int refs_vbr_parse(const u8 *sector, size_t len, u64 dev_size,
 	}
 	if (!v->container_size) {
 		refs_err("container size is zero");
+		return -EOPNOTSUPP;
+	}
+	/*
+	 * 64 MiB is the only container size Windows writes (F-VBR-016: every
+	 * image of 3.1 to 3.14); others would size the container map and the
+	 * compression headers from a crafted value (review findings 3, 10)
+	 */
+	if (v->container_size != REFS_CONT_SIZE_31 &&
+	    !refs_vbr_any_container_size) {
+		refs_err("container size %llu; only 64 MiB is supported",
+			 (unsigned long long)v->container_size);
 		return -EOPNOTSUPP;
 	}
 	if (v->container_size % v->cluster_size) {

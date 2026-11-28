@@ -13,7 +13,10 @@
 # Exit status: 0 all passed (or skipped), 1 a test failed.
 
 set -u
-B="${1:-userspace/build}"
+# synthetic volumes have small containers (refs_vbr_any_container_size;
+# honoured by the test build only, -DREFS_TEST_HOOKS)
+export REFS_TEST_ANY_CONTAINER_SIZE=1
+B="${1:-userspace/build/test}"	# the test build (make test)
 T=tests/tools
 F="$B/refs-fuse"
 if [[ ! -x "$F" || ! -c /dev/fuse ]] || ! command -v fusermount3 >/dev/null; then

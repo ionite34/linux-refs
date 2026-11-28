@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-FUSE 1 2026-11-27 "linux-refs 1.5.0" "User Commands"
+.TH REFS-FUSE 1 2026-11-27 "linux-refs 1.5.1" "User Commands"
 .nh
 .SH NAME
 refs-fuse \- mount a ReFS volume read-only with FUSE
@@ -179,6 +179,8 @@ The parent or backing file of a differencing
 .IR IMAGE ,
 instead of the path stored in it (the image's own parent; further levels
 are found as stored).
+A parent or backing file stored outside the image's folder (or a qcow2
+backing file stored as raw) is read only when given this way.
 .TP
 .BI \-o " checkpoint=older"
 Mount the volume as of its older checkpoint (see

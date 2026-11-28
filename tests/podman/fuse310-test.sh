@@ -21,7 +21,7 @@ nice -n 19 podman run --rm --device /dev/fuse --cap-add SYS_ADMIN \
 	-v "$work/src.tar:/src.tar:ro" "$img" bash -c '
 	set -e
 	mkdir /src && tar -xf /src.tar -C /src && cd /src
-	make -C userspace -j8 tools >/tmp/build.log 2>&1 ||
-		{ tail -20 /tmp/build.log; exit 1; }
-	userspace/build/refs-fuse --version
-	bash tests/tools/refs-fuse-test.sh userspace/build'
+	make -C userspace -j8 B=build/test CFLAGS="-O2 -g -DREFS_TEST_HOOKS" \
+		tools >/tmp/build.log 2>&1 || { tail -20 /tmp/build.log; exit 1; }
+	userspace/build/test/refs-fuse --version
+	bash tests/tools/refs-fuse-test.sh userspace/build/test'

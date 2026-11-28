@@ -91,7 +91,10 @@ one() {	# NAME MANIFEST DISKS...
 	local pid=$! i
 	for i in $(seq 20); do [ -S "$sock" ] && break; sleep 0.5; done
 	if ! [ -S "$sock" ]; then
-		if grep -q "(Q-0\|outside the facts" "$tmp/export.err"; then
+		# refused by design too: a mirror's dirty regions after a power
+		# cut (POOL-030) and a pool with two spaces (POOL-032, needs
+		# --space)
+		if grep -q "(Q-0\|outside the facts\|dirty regions; its copies may differ\|choose one with --space" "$tmp/export.err"; then
 			echo "skip $name: refused by sspaces-export: $(head -1 "$tmp/export.err")"
 		else
 			echo "itest-spaces: FAIL $name: no export: $(head -2 "$tmp/export.err")"

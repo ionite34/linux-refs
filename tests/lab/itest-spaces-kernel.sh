@@ -33,12 +33,17 @@ export_one() {	# NAME MANIFEST DISKS...
 	local name=$1 man=$2 img=$work/$1.img pid i
 	shift 2
 	rm -f "$img" "$sock"
-	"$ss/build/sspaces-export" --socket "$sock" --once "$@" 2>/dev/null &
+	"$ss/build/sspaces-export" --socket "$sock" --once "$@" 2>"$work/export.err" &
 	pid=$!
 	for i in $(seq 20); do [ -S "$sock" ] && break; sleep 0.5; done
 	if qemu-img convert -f raw -O raw "nbd+unix:///?socket=$sock" \
 		"$img" 2>/dev/null; then
 		args+=("$img::manifest=$man")
+	elif grep -q "(Q-0\|outside the facts\|dirty regions; its copies may differ\|choose one with --space" "$work/export.err"; then
+		# refused by design (as in itest-spaces.sh): POOL-030's dirty
+		# region, POOL-032's two spaces
+		echo "skip $name: refused by sspaces-export: $(head -1 "$work/export.err")"
+		kill "$pid" 2>/dev/null
 	else
 		echo "itest-spaces-kernel: FAIL export of $name"
 		fails=$((fails + 1))

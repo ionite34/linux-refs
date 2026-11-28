@@ -249,9 +249,11 @@ int refs_display_to_utf16(const char *s, size_t len, u8 *out,
  * @s: the name in display form (refs_utf16_to_display())
  * @len: its length in bytes
  * @pos: position in @s, advanced past the character
- * @cp: set to the character: a code point, an escaped code unit
- *	("\\uXXXX"), a backslash ("\\\\"), or a byte that is not valid UTF-8
- *	with bit 31 set (so such names still compare and hash consistently)
+ * @cp: set to the character: a code point, an escaped surrogate
+ *	("\\uXXXX", lower-case hex), a backslash ("\\\\"), or with bit 31 set
+ *	a byte of anything else (not valid UTF-8, an overlong or surrogate
+ *	encoding, another escape), so such names still compare and hash
+ *	consistently but never equal a name in display form
  *
  * Allocates nothing and never sleeps: the kernel driver compares and
  * hashes names with it during path walk (spec 008 T007).
@@ -283,11 +285,20 @@ bool refs_display_next(const char *s, size_t len, size_t *pos, u32 *cp)
 			else
 				break;
 		}
-		if (i == 6) {
+		/* only what the display form produces: surrogates (finding 16) */
+		if (i == 6 && c >= 0xD800 && c <= 0xDFFF) {
 			*cp = c;
 			*pos += 6;
 			return true;
 		}
+		*cp = 0x80000000U | p[0];
+		*pos += 1;
+		return true;
+	}
+	if (p[0] == '\\') {		/* a lone backslash: never displayed */
+		*cp = 0x80000000U | p[0];
+		*pos += 1;
+		return true;
 	}
 	if (p[0] < 0x80) {
 		*cp = p[0];
@@ -303,7 +314,13 @@ bool refs_display_next(const char *s, size_t len, size_t *pos, u32 *cp)
 		}
 		c = c << 6 | (p[i] & 0x3F);
 	}
-	if (!n || p[0] > 0xF4) {
+	/*
+	 * Only the shortest form, and no surrogate or value past U+10FFFF:
+	 * lookup accepts nothing else (refs_display_to_utf16(), finding 16)
+	 */
+	if (!n || p[0] > 0xF4 || (n == 2 && c < 0x80) ||
+	    (n == 3 && (c < 0x800 || (c >= 0xD800 && c <= 0xDFFF))) ||
+	    (n == 4 && (c < 0x10000 || c > 0x10FFFF))) {
 		*cp = 0x80000000U | p[0];
 		*pos += 1;
 		return true;

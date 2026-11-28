@@ -225,7 +225,13 @@ user (new in 1.5), recognised by their contents:
 
 A differencing image is read with its parents: each is looked for where the
 image says (relative to the image's folder), then by its file name next to
-the image, and its identity is checked (VHDX, VHD). `--parent FILE` names
+the image, and its identity is checked (VHDX, VHD). A stored parent or
+backing path is followed only into the image's own folder or below (a
+parent elsewhere, also through a symbolic link, is not opened), and a qcow2
+backing file the image stores as raw is never read from its stored name:
+such a parent is given with `--parent`, which also keeps an image from
+naming other files on the host.
+`--parent FILE` names
 it by hand (repeat it for further levels; `-o parent=FILE` for
 `refs-fuse`). `--raw` reads a file as it is (`-o raw`). Images, parents
 and backing files are only ever opened read-only. Refused, with a message:

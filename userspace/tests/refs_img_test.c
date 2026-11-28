@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -1889,6 +1890,9 @@ static void vhdx_parent_lookup(struct kunit *test)
 	vx_pair(test, &d, G_DATA_A, ".\\parent.vhdx", NULL, true, NULL);
 	ret = open_file(&d, "child.vhdx", NULL, &dev, &info);
 	expect_refused(test, "parent_linkage mismatch", ret, dev, &info);
+	/* the message must not tell the parent's GUID (review finding 17) */
+	KUNIT_EXPECT_NULL(test, strcasestr(info.msg, G_DATA_A));
+	KUNIT_EXPECT_NULL(test, strcasestr(info.msg, G_DATA_B));
 	tdir_drop(&d);
 
 	/* no parent at all */
@@ -2726,7 +2730,13 @@ static void qcow2_backing_raw(struct kunit *test)
 	tdir_make(test, &d);
 	tput(test, &d, "base.raw", base, blen);
 	q2_put(test, &d, "child.qcow2", q);
+	/* a stored raw backing name alone is not followed (finding 2) */
 	ret = open_file(&d, "child.qcow2", NULL, &dev, &info);
+	expect_refused(test, "stored raw backing", ret, dev, &info);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(info.msg, "--parent"));
+	tpath(&d, "base.raw", alt, sizeof(alt));
+	o.parents[0] = alt;
+	ret = open_file(&d, "child.qcow2", &o, &dev, &info);
 	expect_open(test, ret, &info);
 	KUNIT_EXPECT_EQ(test, info.format, REFS_IMG_QCOW2);
 	KUNIT_EXPECT_EQ(test, info.vsize, 64 * KIB);
@@ -2759,6 +2769,8 @@ static void qcow2_backing_raw(struct kunit *test)
  */
 static void qcow2_backing_extended(struct kunit *test)
 {
+	struct refs_img_opts o = { .nparents = 1 };
+	char bpath[1024];
 	struct refs_img_info info;
 	struct refs_dev *dev;
 	struct tdir d;
@@ -2787,7 +2799,9 @@ static void qcow2_backing_extended(struct kunit *test)
 	tdir_make(test, &d);
 	tput(test, &d, "base.raw", base, blen);
 	q2_put(test, &d, "ext.qcow2", q);
-	ret = open_file(&d, "ext.qcow2", NULL, &dev, &info);
+	tpath(&d, "base.raw", bpath, sizeof(bpath));
+	o.parents[0] = bpath;
+	ret = open_file(&d, "ext.qcow2", &o, &dev, &info);
 	expect_open(test, ret, &info);
 	KUNIT_EXPECT_TRUE(test, info.extended_l2);
 	check_disk(test, dev, model, 64 * KIB);
@@ -2801,6 +2815,8 @@ static void qcow2_backing_extended(struct kunit *test)
 /* raw base, a qcow2 over it, a qcow2 over that, with other cluster sizes */
 static void qcow2_backing_chain(struct kunit *test)
 {
+	struct refs_img_opts o = { .nparents = 2 };
+	char bpath[1024];
 	struct refs_img_info info;
 	struct refs_dev *dev;
 	struct tdir d;
@@ -2825,7 +2841,9 @@ static void qcow2_backing_chain(struct kunit *test)
 	tput(test, &d, "base.raw", base, 16 * KIB);
 	q2_put(test, &d, "mid.qcow2", mid);
 	q2_put(test, &d, "top.qcow2", top);
-	ret = open_file(&d, "top.qcow2", NULL, &dev, &info);
+	tpath(&d, "base.raw", bpath, sizeof(bpath));
+	o.parents[1] = bpath;		/* mid's raw base by hand (finding 2) */
+	ret = open_file(&d, "top.qcow2", &o, &dev, &info);
 	expect_open(test, ret, &info);
 	KUNIT_EXPECT_EQ(test, info.depth, 3);
 	KUNIT_EXPECT_EQ(test, info.chain[0], REFS_IMG_QCOW2);
@@ -2837,6 +2855,144 @@ static void qcow2_backing_chain(struct kunit *test)
 	q2_free(top);
 	free(base);
 	free(model);
+}
+
+/*
+ * Review finding 17: a backing name stored in a qcow2 is followed only into
+ * the image's own folder or below; elsewhere it needs --parent
+ */
+static void q2_chain_file(struct kunit *test, const struct tdir *d,
+			  const char *name, const char *next);
+
+static void qcow2_backing_folder(struct kunit *test)
+{
+	struct refs_img_opts o = { .nparents = 1 };
+	struct refs_img_info info;
+	struct refs_dev *dev;
+	struct tdir d, far;
+	char path[1024], stored[1024];
+	int ret;
+
+	tdir_make(test, &d);
+	tdir_make(test, &far);
+	tpath(&d, "inner", path, sizeof(path));
+	KUNIT_ASSERT_EQ(test, mkdir(path, 0700), 0);
+	q2_chain_file(test, &d, "base.qcow2", NULL);
+	q2_chain_file(test, &far, "far.qcow2", NULL);
+
+	/* "../base.qcow2" from inner/: outside, refused; --parent opens it */
+	q2_chain_file(test, &d, "inner/up.qcow2", "../base.qcow2");
+	ret = open_file(&d, "inner/up.qcow2", NULL, &dev, &info);
+	expect_refused(test, "backing outside the folder", ret, dev, &info);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(info.msg, "outside the image's folder"));
+	tpath(&d, "base.qcow2", path, sizeof(path));
+	o.parents[0] = path;
+	ret = open_file(&d, "inner/up.qcow2", &o, &dev, &info);
+	expect_open(test, ret, &info);
+	close_dev(dev);
+
+	/* an absolute name of another folder: refused */
+	tpath(&far, "far.qcow2", stored, sizeof(stored));
+	q2_chain_file(test, &d, "abs.qcow2", stored);
+	ret = open_file(&d, "abs.qcow2", NULL, &dev, &info);
+	expect_refused(test, "absolute backing elsewhere", ret, dev, &info);
+
+	/* below the folder, relative or absolute: followed */
+	q2_chain_file(test, &d, "inner/low.qcow2", NULL);
+	q2_chain_file(test, &d, "down.qcow2", "inner/low.qcow2");
+	ret = open_file(&d, "down.qcow2", NULL, &dev, &info);
+	expect_open(test, ret, &info);
+	KUNIT_EXPECT_EQ(test, info.depth, 2);
+	close_dev(dev);
+	tpath(&d, "inner/low.qcow2", stored, sizeof(stored));
+	q2_chain_file(test, &d, "absdown.qcow2", stored);
+	ret = open_file(&d, "absdown.qcow2", NULL, &dev, &info);
+	expect_open(test, ret, &info);
+	close_dev(dev);
+
+	tpath(&d, "inner/up.qcow2", path, sizeof(path));
+	unlink(path);
+	tpath(&d, "inner/low.qcow2", path, sizeof(path));
+	unlink(path);
+	tpath(&d, "inner", path, sizeof(path));
+	rmdir(path);
+	tdir_drop(&d);
+	tdir_drop(&far);
+}
+
+/*
+ * Review N1 and N10: the folder rule for every format, and a symbolic link
+ * inside the folder that points out of it (the open file is checked, not
+ * the name)
+ */
+static void parent_folder_all_formats(struct kunit *test)
+{
+	struct refs_img_info info;
+	struct refs_dev *dev;
+	struct tdir d, far;
+	char path[1024], to[1024], prel[300];
+	const char *farname;
+	int ret;
+
+	/* VHDX: "..\<far>\parent.vhdx", the parent only there: refused */
+	tdir_make(test, &d);
+	tdir_make(test, &far);
+	farname = strrchr(far.path, '/') + 1;
+	snprintf(prel, sizeof(prel), "..\\%s\\parent.vhdx", farname);
+	vx_pair(test, &d, G_DATA_B, prel, NULL, true, NULL);
+	tpath(&d, "parent.vhdx", path, sizeof(path));
+	tpath(&far, "parent.vhdx", to, sizeof(to));
+	KUNIT_ASSERT_EQ(test, rename(path, to), 0);
+	ret = open_file(&d, "child.vhdx", NULL, &dev, &info);
+	expect_refused(test, "VHDX parent outside the folder", ret, dev, &info);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(info.msg, "outside the image's folder"));
+	tdir_drop(&d);
+	tdir_drop(&far);
+
+	/* qcow2: a link in the folder to an image outside: refused */
+	tdir_make(test, &d);
+	tdir_make(test, &far);
+	q2_chain_file(test, &far, "far.qcow2", NULL);
+	tpath(&far, "far.qcow2", to, sizeof(to));
+	tpath(&d, "link.qcow2", path, sizeof(path));
+	KUNIT_ASSERT_EQ(test, symlink(to, path), 0);
+	q2_chain_file(test, &d, "child.qcow2", "link.qcow2");
+	ret = open_file(&d, "child.qcow2", NULL, &dev, &info);
+	expect_refused(test, "link out of the folder", ret, dev, &info);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(info.msg, "outside the image's folder"));
+	/* a link to an image inside the folder: followed */
+	q2_chain_file(test, &d, "base.qcow2", NULL);
+	tpath(&d, "base.qcow2", to, sizeof(to));
+	tpath(&d, "inlink.qcow2", path, sizeof(path));
+	KUNIT_ASSERT_EQ(test, symlink(to, path), 0);
+	q2_chain_file(test, &d, "child2.qcow2", "inlink.qcow2");
+	ret = open_file(&d, "child2.qcow2", NULL, &dev, &info);
+	expect_open(test, ret, &info);
+	close_dev(dev);
+
+	/*
+	 * Review R1: a stored name that is not a regular file (here a FIFO;
+	 * a device or terminal the same) is never opened, only looked at
+	 * (O_PATH raises no inotify event, an open does)
+	 */
+	{
+		char ev[256];
+		int in, wd;
+
+		tpath(&d, "fifo.qcow2", path, sizeof(path));
+		KUNIT_ASSERT_EQ(test, mkfifo(path, 0600), 0);
+		in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+		KUNIT_ASSERT_TRUE(test, in >= 0);
+		wd = inotify_add_watch(in, path, IN_OPEN);
+		KUNIT_ASSERT_TRUE(test, wd >= 0);
+		q2_chain_file(test, &d, "child3.qcow2", "fifo.qcow2");
+		ret = open_file(&d, "child3.qcow2", NULL, &dev, &info);
+		expect_refused(test, "FIFO as parent", ret, dev, &info);
+		KUNIT_EXPECT_LT(test, read(in, ev, sizeof(ev)), 0);
+		close(in);
+	}
+	tdir_drop(&d);
+	tdir_drop(&far);
 }
 
 /* a file of the chain: eight 512-byte clusters, backing @next */
@@ -3130,6 +3286,8 @@ static struct kunit_case refs_img_test_cases[] = {
 	KUNIT_CASE(qcow2_backing_raw),
 	KUNIT_CASE(qcow2_backing_extended),
 	KUNIT_CASE(qcow2_backing_chain),
+	KUNIT_CASE(qcow2_backing_folder),
+	KUNIT_CASE(parent_folder_all_formats),
 	KUNIT_CASE(qcow2_chain_limits),
 	KUNIT_CASE(mutation_vhdx),
 	KUNIT_CASE(mutation_vhd),

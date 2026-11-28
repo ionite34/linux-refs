@@ -84,6 +84,40 @@ static void vbr_not_refs(struct kunit *test)
 }
 
 /* Geometry outside the verified values (FR-011) */
+/*
+ * Only the 64 MiB containers Windows writes (F-VBR-016; review findings 3
+ * and 10); other sizes only for synthetic volumes (the builder's switch)
+ */
+static void vbr_container_size(struct kunit *test)
+{
+	static const u64 bad[] = { 4096, 0x8000000, 0x4000000 + 4096 };
+	u8 s[REFS_VBR_SECTOR_SIZE];
+	struct refs_vbr v;
+	unsigned int i;
+	bool saved;
+
+	rb_vbr(s, &l314);		/* sets the switch: small containers */
+	saved = refs_vbr_any_container_size;
+	refs_vbr_any_container_size = false;
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), -EOPNOTSUPP);
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+		rb_put64(s + REFS_VBR_CONT_SIZE_OFF, bad[i]);
+		rb_vbr_fix_csum(s);
+		KUNIT_EXPECT_EQ_MSG(test, parse(s, &l314, false, &v),
+				    -EOPNOTSUPP, "size 0x%llx",
+				    (unsigned long long)bad[i]);
+	}
+	rb_put64(s + REFS_VBR_CONT_SIZE_OFF, REFS_CONT_SIZE_31);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v.container_size, REFS_CONT_SIZE_31);
+	refs_vbr_any_container_size = true;
+	rb_put64(s + REFS_VBR_CONT_SIZE_OFF, 4096);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, parse(s, &l314, false, &v), 0);
+	refs_vbr_any_container_size = saved;
+}
+
 static void vbr_geometry(struct kunit *test)
 {
 	static const u32 spcs[] = { 1, 4, 16, 32, 64, 256, 512 };
@@ -400,6 +434,7 @@ static struct kunit_case refs_vbr_test_cases[] = {
 	KUNIT_CASE(vbr_valid_layouts),
 	KUNIT_CASE(vbr_not_refs),
 	KUNIT_CASE(vbr_geometry),
+	KUNIT_CASE(vbr_container_size),
 	KUNIT_CASE(vbr_versions),
 	KUNIT_CASE(vbr_sizes),
 	KUNIT_CASE(vbr_cont_size_31),

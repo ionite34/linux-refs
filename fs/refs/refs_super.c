@@ -129,7 +129,11 @@ static int refs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_blocks = sbi->vol->vbr.clusters;
 	buf->f_bfree = 0;		/* read-only: nothing to allocate */
 	buf->f_bavail = 0;
-	buf->f_namelen = REFS_NS_NAME_MAX;
+	/*
+	 * In bytes of the display form: 255 units, up to 6 bytes each (an
+	 * escaped surrogate), as vfat and exfat count (review finding 22)
+	 */
+	buf->f_namelen = 6 * REFS_NS_NAME_MAX;
 	buf->f_fsid = u64_to_fsid(sbi->vol->vbr.serial);
 	return 0;
 }

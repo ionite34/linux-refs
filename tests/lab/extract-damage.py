@@ -135,8 +135,15 @@ def main():
         print(path)
         return 0
     bad = 0
-    for keep in (False, True):
+    # (keep, a NAME.partial already there: review finding 18, never replaced)
+    for keep, pre in ((False, False), (True, False), (True, True)):
         dest = os.path.join(work, "x-keep" if keep else "x")
+        marker = b"a file of the user's, not to be replaced\n"
+        if pre:
+            os.makedirs(os.path.dirname(os.path.join(dest, path)) or dest,
+                        exist_ok=True)
+            with open(os.path.join(dest, path) + ".partial", "wb") as f:
+                f.write(marker)
         r = subprocess.run([ext] + (["--keep-partial"] if keep else []) +
                            [copy, "/", dest], capture_output=True)
         err = r.stderr.decode("utf-8", "replace").splitlines()
@@ -152,8 +159,16 @@ def main():
             print(f"extract-damage: {path} was left behind")
             bad += 1
         partial = target + ".partial"
-        if keep and (not os.path.exists(partial) or
-                     os.path.getsize(partial) % unit):
+        if pre:
+            with open(partial, "rb") as f:
+                if f.read() != marker:
+                    print(f"extract-damage: {path}.partial of the user replaced")
+                    bad += 1
+            if "a .partial exists" not in fails[0] if fails else True:
+                print(f"extract-damage: no word of the existing .partial: {err[:2]}")
+                bad += 1
+        elif keep and (not os.path.exists(partial) or
+                       os.path.getsize(partial) % unit):
             print(f"extract-damage: {path}.partial missing or not whole units")
             bad += 1
         if not keep and os.path.lexists(partial):
