@@ -69,9 +69,8 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it does not do (yet)
 
-It cannot read ReFS 3.2 and 3.3 (early Windows 10) volumes (planned for
-1.5) or BitLocker volumes (unlock those first, for
-example with dislocker), and it never writes. EFS-encrypted files (Windows
+It cannot read BitLocker volumes (unlock those first, for example with
+dislocker), and it never writes. EFS-encrypted files (Windows
 Server 2025 and later) are refused, unless you give the tools or
 `refs-fuse` your own key, exported from Windows as a PFX file (new in 1.3,
 see [docs/USAGE.md](docs/USAGE.md)); the kernel driver never decrypts.
