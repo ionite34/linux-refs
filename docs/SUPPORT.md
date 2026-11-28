@@ -13,7 +13,7 @@ data it is not sure of.
 
 ## ReFS versions
 
-| ReFS version | Written by | 1.5.1 | Tested on |
+| ReFS version | Written by | Supported | Tested on |
 |---|---|---|---|
 | 1.1, 1.2 | Windows Server 2012, 2012 R2 | **Yes** (new in 1.2) | 64 KiB clusters (the only size Windows formats), base and feature volumes of both versions; 1.2 volumes used by Server 2016, 2019, 2022 and 2025 (they stay 1.2); a 1.1 volume Server 2025 wrote to (1.1 with 1.2 checkpoints and named streams); volumes not shut down cleanly (reported; renames of the last seconds can be missing) |
 | 3.1 | Windows Server 2016 | **Yes** (new in 1.1) | 4 KiB and 64 KiB clusters, base and feature volumes, and volumes captured before an upgrade, on 512- and 4096-byte sectors |
@@ -31,7 +31,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Volume layout
 
-| Item | 1.5.1 |
+| Item | Supported |
 |---|---|
 | Cluster size 4 KiB | Yes |
 | Cluster size 64 KiB | Yes |
@@ -45,7 +45,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Volume state
 
-| State | 1.5.1 |
+| State | Supported |
 |---|---|
 | Shut down cleanly | Yes |
 | Not shut down cleanly | Yes, read as of the last checkpoint: changes of about the last 30 seconds before the crash are not visible |
@@ -58,7 +58,7 @@ Insider (preview) builds of Windows are not followed.
 
 ## Disks and images
 
-| Item | 1.5.1 |
+| Item | Supported |
 |---|---|
 | A partition or whole disk (block device) | Yes |
 | Raw disk images | Yes |
@@ -127,7 +127,7 @@ refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
 
 ## Forensics (from 1.5)
 
-| Item | 1.5.1 |
+| Item | Supported |
 |---|---|
 | The older checkpoint | See "Volume state" |
 | Deleted files (`refs-recover`) | **Yes** on ReFS 3.4, 3.7 and 3.14, 4 KiB and 64 KiB clusters: found in the old copies of directory pages; status complete only with matching integrity checksums, otherwise unverified, partial or overwritten. Tested on 18 lab captures taken after deletes, new writes and filling to 95 %: every file whose row survived was found, and no copy said complete or unverified held wrong bytes |
@@ -137,7 +137,7 @@ refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
 
 ## Access
 
-| Item | 1.5.1 |
+| Item | Supported |
 |---|---|
 | Reading | Yes |
 | Writing, deleting, renaming, changing anything | No: every mount is read-only, every change fails with `EROFS` |
@@ -146,7 +146,7 @@ refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
 
 ## Platforms
 
-| Item | 1.5.1 |
+| Item | Supported |
 |---|---|
 | Kernel driver | Linux 6.18 and later; tested on 6.18.64, 7.0.14 and 7.3.5 (built in and as a module, and under KASAN and UBSAN), built and partly tested on 6.18.0 |
 | FUSE driver | libfuse 3.10 or later; tested with 3.10.5 and 3.18.3 |
