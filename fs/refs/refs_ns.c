@@ -89,7 +89,9 @@ void refs_ns_close(struct refs_ns *ns)
  * Key type of a directory row for comparisons. Every key has a 16-bit key
  * type; 0x20 and 0x40 keys hold the file number at +0x08 (F-NS-026); name
  * keys (0x30) are the type, the sub-type and UTF-16 units, also in the
- * shortened separators of inner nodes (F-BTREE-061).
+ * shortened separators of inner nodes (F-BTREE-061). -EOPNOTSUPP for
+ * another type still sets @type: inner-node separators can carry one that
+ * no row has (0x31 between the last name and the next leaf).
  */
 static int dirkey_type(const u8 *k, u16 len, u16 *type)
 {
@@ -111,18 +113,21 @@ static int dirkey_cmp(const u16 *map, const u8 *a, u16 alen, const u8 *b,
 		      u16 blen, bool raw_ties, int *res)
 {
 	u16 ta, tb, na, nb, n, i;
-	int ret;
+	int aerr, berr;
 
-	ret = dirkey_type(a, alen, &ta);
-	if (!ret)
-		ret = dirkey_type(b, blen, &tb);
-	if (ret)
-		return ret;
+	aerr = dirkey_type(a, alen, &ta);
+	berr = dirkey_type(b, blen, &tb);
+	if (aerr && aerr != -EOPNOTSUPP)
+		return aerr;
+	if (berr && berr != -EOPNOTSUPP)
+		return berr;
 	/* key type first, as a 16-bit number (F-NS-025) */
 	if (ta != tb) {
 		*res = ta < tb ? -1 : 1;
 		return 0;
 	}
+	if (aerr)
+		return aerr;
 	if (ta == KEY_OWN) {
 		*res = 0;
 		return 0;
@@ -265,7 +270,8 @@ static int key_cmp_v1x_nocase(const void *ctx, const u8 *a, u16 alen,
  * @res: set to <0, 0 or >0
  *
  * Return: 0, -REFS_EFSCORRUPTED for a key without the form of its key
- * type, -EOPNOTSUPP for an unknown key type.
+ * type, -EOPNOTSUPP for two keys of one unknown key type (keys of
+ * different types order by type alone).
  */
 int refs_ns_key_cmp(const void *ctx, const u8 *a, u16 alen, const u8 *b,
 		    u16 blen, int *res)

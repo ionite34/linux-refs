@@ -487,6 +487,8 @@ static void ns_key_order(struct kunit *test)
 		{ 'a', 'b' }, { 'a', '_' }, { 0xC4 }, { 0xE4 }, { 0xFF21 },
 		{ 0xFF41 } };
 	static const u16 none[1], one[2] = { 'x' };
+	static const u16 last[] = { 0xFFFF, 0xFFFF, 0 };
+	static const u8 sep[] = { 0x31, 0, 0, 0, 0xff, 0xff };
 	u16 *map = kunit_kzalloc(test, 2 * REFS_UPCASE_ENTRIES, GFP_KERNEL);
 	u8 a[32], b[32];
 	u16 al, bl;
@@ -537,9 +539,22 @@ static void ns_key_order(struct kunit *test)
 			-REFS_EFSCORRUPTED);
 	KUNIT_EXPECT_EQ(test, refs_ns_key_cmp(map, a, 2, a, al, &c),
 			-REFS_EFSCORRUPTED);
+	/* an unknown type orders by its number; two of one type cannot */
 	rb_put16(a, 0x50);
-	KUNIT_EXPECT_EQ(test, refs_ns_key_cmp(map, a, al, b, 24, &c),
+	KUNIT_ASSERT_EQ(test, refs_ns_key_cmp(map, a, al, b, 24, &c), 0);
+	KUNIT_EXPECT_GT(test, c, 0);
+	KUNIT_EXPECT_EQ(test, refs_ns_key_cmp(map, a, al, a, al, &c),
 			-EOPNOTSUPP);
+	/* a Windows separator after the last name of a leaf (F-BTREE-061) */
+	bl = dkey(b, 0x30, last);
+	KUNIT_ASSERT_EQ(test, refs_ns_key_cmp(map, b, bl, sep, sizeof(sep), &c),
+			0);
+	KUNIT_EXPECT_LT(test, c, 0);
+	memset(b, 0, 24);
+	rb_put16(b, 0x40);
+	KUNIT_ASSERT_EQ(test, refs_ns_key_cmp(map, sep, sizeof(sep), b, 24, &c),
+			0);
+	KUNIT_EXPECT_LT(test, c, 0);
 }
 
 /* Order faults and case duplicates without the flag are refused */
